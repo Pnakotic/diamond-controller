@@ -6,8 +6,7 @@ platform=${PLATFORM:-${ANDROID_HOME:-}/platforms/android-35/android.jar}
 work=$(mktemp -d)
 mkdir -p "$work"/{classes,dex,tests}
 compile() { java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 "$@"; }
-compile -d "$work/tests" src/Probe.java test/*.java
-java -ea -cp "$work/tests" app.asx.adaptercheck.ProbeTest
+./test.sh
 compile -source 8 -target 8 -Xlint:-options -bootclasspath "$platform:$bt/core-lambda-stubs.jar" -d "$work/classes" src/*.java
 "$bt/d8" --min-api 23 --lib "$platform" --output "$work/dex" "$work"/classes/app/asx/adaptercheck/*.class
 "$bt/aapt2" compile --dir res -o "$work/res.zip"

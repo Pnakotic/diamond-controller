@@ -2,11 +2,27 @@
 
 Diamond Controller is an independent Android app and offline planner for the 2012 Mitsubishi ASX. It is not affiliated with or endorsed by Mitsubishi Motors. The first goal is to investigate how to disable automatic mirror folding while keeping the cabin switch usable.
 
-**Current status** — Version 0.2.0 opens an offline mirror simulation. A separate screen checks a Bluetooth adapter. Neither tool reads ETACS or changes vehicle settings. Testing with a physical adapter and ASX is pending.
+**Current status** — Version 0.3.0 includes a virtual serial adapter, fault-code guide and mirror simulator. A separate Android screen checks a paired Bluetooth Classic adapter. Neither tool reads ETACS or changes vehicle settings. Testing with a physical adapter and ASX is pending.
+
+## Try diagnostics without a car
+
+Open [the standalone HTML demo](planner/index.html) locally in a current browser or launch the Android app.
+
+1. Choose **Normal replies** and tap **Run simulation**. Review the four adapter responses and their interpretation.
+2. Select **Missing prompt**. The first two replies remain visible. The check stops at ATDP and skips ATRV. Use **Show text report** to inspect the result.
+3. Try **Supply & CAN** under **ETACS fault guide**. This example combines B210A with U0100. You can also enter codes from an existing scan, separated by spaces or commas. Unknown codes stay unidentified.
+
+The code definitions come from the ASX workshop reference. Troubleshooting hints are general suggestions. Sample codes are independent of adapter readings. The app cannot scan or clear stored vehicle faults.
+
+### What the simulation covers
+
+- `VirtualAdapter.java` responds to serial requests in memory, modelling the stream behind a Bluetooth Classic serial connection. It supports normal, low and high voltage, unknown identity, unsupported description, malformed voltage, missing prompt, disconnect and corrupt data scenarios.
+- `Probe.java` runs the same queries and diagnostic checks on both virtual streams and a real paired adapter. It checks prompt framing and classifies the results. Readings below 12.0 V or above 15.0 V trigger screening messages. These are illustrative limits chosen for the app, not Mitsubishi service thresholds.
+- `Simulation.java` runs the scenarios at Android demo startup. The standalone HTML embeds the same results generated on the JVM. Both interfaces replay a selected case in short steps. A timeout is injected immediately on the virtual stream. Radio behaviour, pairing, OS permissions, real delays and vehicle communication require separate hardware tests.
 
 ## Explore the settings without a car
 
-Open the Android app or download [the standalone demo](planner/index.html) and open it in a current browser with JavaScript enabled.
+Select **Mirror lab** in the app or standalone demo.
 
 1. Select **Winter** and tap **Lock**. Both simulated mirrors stay open. Try **Cabin switch** to fold them.
 2. Select **Summer** and try **Lock** and **Unlock**. Switching profiles resets the simulated car to unlocked with mirrors open.
@@ -34,14 +50,14 @@ The script runs the simulated serial tests, builds `android/Diamond-Controller.a
 To run just the serial tests with a JDK, without the Android SDK, use
 
 ```sh
-classes=$(mktemp -d)
-javac -d "$classes" android/src/Probe.java android/test/ProbeTest.java
-java -ea -cp "$classes" app.asx.adaptercheck.ProbeTest
+./android/test.sh
 ```
+
+The test also checks that the standalone serial cases match the Java implementation. Run `./android/test.sh --update` after intentional case changes and review the generated changes in `planner/index.html`.
 
 ## Browser test
 
-With Node.js, Playwright and its Chromium browser installed, run `node planner/test.cjs`. Set `CHROMIUM` to a system Chromium path if needed. The test serves the bundled page through a local Playwright route. It checks all four mirror modes, profile persistence, comparison, layout, reference searches and export. It does not exercise the native Android activity.
+With Node.js, Playwright and its Chromium browser installed, run `node planner/test.cjs`. Set `CHROMIUM` to a system Chromium path if needed. The test serves the bundled page through a local Playwright route. It checks all nine adapter scenarios, cancellation, code lookup, all four mirror modes, profile persistence, comparison, layout, reference searches and export. It does not exercise the native Android activity.
 
 ## Next steps
 

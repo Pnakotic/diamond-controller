@@ -152,7 +152,7 @@ public final class MainActivity extends Activity {
             picker.setAdapter(list);
             picker.setSelection(devices.indexOf(previous)+1);
             picker.setVisibility(View.VISIBLE);
-            if (report.length() == 0) status.setText("Select only your OBD adapter.");
+            if (report.length() == 0 && session == null) status.setText("Select only your OBD adapter.");
         } catch (SecurityException e) {
             action.setEnabled(false); status.setText("Allow Nearby devices in app settings and reopen.");
         }
@@ -183,7 +183,7 @@ public final class MainActivity extends Activity {
         final BluetoothDevice device;
         volatile BluetoothSocket socket;
         volatile boolean cancelled;
-        final Runnable timeout = () -> stop("Timed out. Check power and close other OBD apps.");
+        final Runnable timeout = () -> stop(Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice);
         Session(BluetoothDevice d) {device = d;}
         void close() {
             BluetoothSocket s = socket;
@@ -207,9 +207,9 @@ public final class MainActivity extends Activity {
                 linked = true;
                 if (cancelled) return;
                 ui.post(() -> {if (session == this) status.setText("Reading adapter…");});
-                boolean known = Probe.run(socket.getInputStream(),socket.getOutputStream(),
+                Probe.Result check = Probe.run(socket.getInputStream(),socket.getOutputStream(),
                     text -> ui.post(() -> {if (session == this) showReport(text);}));
-                result = known ? "Adapter replied with a familiar ID." : "Check complete. Unrecognized ID.";
+                result = check.summary();
             } catch (IOException | SecurityException e) {
                 result = linked ? "Incomplete reply. Check power and try again." :
                     "Could not open a Classic serial connection. Check pairing and close other OBD apps.";

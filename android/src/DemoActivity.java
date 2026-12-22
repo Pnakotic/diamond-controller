@@ -37,7 +37,7 @@ public final class DemoActivity extends Activity {
         setContentView(root);
         LinearLayout.LayoutParams fill = new LinearLayout.LayoutParams(-1, 0, 1f);
         try {
-            String html = readDemo();
+            String html = Simulation.populate(readDemo());
             browser = new WebView(this);
             WebSettings prefs = browser.getSettings();
             prefs.setBlockNetworkLoads(true);
@@ -78,7 +78,7 @@ public final class DemoActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        if (browser != null) {
+        if (browser != null && browser.getParent() instanceof LinearLayout) {
             ((LinearLayout)browser.getParent()).removeView(browser);
             browser.destroy();
         }
