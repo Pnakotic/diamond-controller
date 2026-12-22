@@ -16,8 +16,8 @@ zip -qj "$work/base.apk" "$work/dex/classes.dex"
 "$bt/zipalign" -f 4 "$work/base.apk" "$work/aligned.apk"
 key=${ASX_TEST_KEY:-$work/test.p12}
 if [[ ! -e "$key" ]]; then
-    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=ASX Adapter Check Local Test"
+    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Diamond Controller Local Test"
 fi
-"$bt/apksigner" sign --ks "$key" --ks-pass pass:android --out ASX-Adapter-Check.apk "$work/aligned.apk"
-"$bt/apksigner" verify --verbose ASX-Adapter-Check.apk
-"$bt/aapt" dump badging ASX-Adapter-Check.apk | head -n 16
+"$bt/apksigner" sign --ks "$key" --ks-pass pass:android --out Diamond-Controller.apk "$work/aligned.apk"
+"$bt/apksigner" verify --verbose Diamond-Controller.apk
+"$bt/aapt" dump badging Diamond-Controller.apk | head -n 16

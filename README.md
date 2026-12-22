@@ -1,6 +1,6 @@
-# Mitsubishi Controller
+# Diamond Controller
 
-An independent Android and offline toolkit for the 2012 Mitsubishi ASX. The first goal is to investigate how to disable automatic mirror folding while keeping the cabin switch usable.
+Diamond Controller is an independent Android app and offline planner for the 2012 Mitsubishi ASX. It is not affiliated with or endorsed by Mitsubishi Motors. The first goal is to investigate how to disable automatic mirror folding while keeping the cabin switch usable.
 
 **Current status** — The Android app checks a Bluetooth adapter. The planner works offline. Neither tool reads ETACS or changes vehicle settings. Testing with a physical adapter and ASX is pending.
 
@@ -22,7 +22,7 @@ On Linux, install JDK 17 or 21, zip, Android SDK Platform 35 and Build Tools 35.
 ./android/build.sh
 ```
 
-The script runs the simulated serial tests, builds `android/ASX-Adapter-Check.apk` and verifies its test signature. See the [Android guide](android/README.md) for pairing, test instructions and signing details.
+The script runs the simulated serial tests, builds `android/Diamond-Controller.apk` and verifies its test signature. See the [Android guide](android/README.md) for pairing, test instructions and signing details.
 
 To run just the serial tests with a JDK, without the Android SDK, use
 

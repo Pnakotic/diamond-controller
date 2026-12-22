@@ -72,9 +72,9 @@ public final class MainActivity extends Activity {
         column.setPadding(dp(22), dp(24), dp(22), dp(32));
         scroll.addView(column);
         setContentView(scroll);
-        label("ASX   /   2012      •      BLUETOOTH CLASSIC", 12, TEAL, true, 0);
+        label("DIAMOND CONTROLLER   /   2012 ASX", 12, TEAL, true, 0);
         label("Adapter check", 30, NAVY, true, 4);
-        label("Park first. Power on the adapter, pair it in Android settings and close other OBD apps.", 16, GRAY, false, 8);
+        label("Park first. Power on the Bluetooth Classic adapter, pair it in Android settings and close other OBD apps.", 16, GRAY, false, 8);
         label("Paired device", 15, NAVY, true, 22);
         picker = new Spinner(this);
         picker.setMinimumHeight(dp(52)); picker.setBackground(panel(Color.WHITE));
@@ -93,7 +93,7 @@ public final class MainActivity extends Activity {
         report.setTextIsSelectable(true);
         copy = button("Copy results", false, v -> {
             ClipboardManager cm = getSystemService(ClipboardManager.class);
-            cm.setPrimaryClip(ClipData.newPlainText("ASX adapter check", status.getText()+"\n"+report.getText()));
+            cm.setPrimaryClip(ClipData.newPlainText("Diamond Controller adapter check", status.getText()+"\n"+report.getText()));
             if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
         });
         label("Adapter queries only. No ETACS access or mirror changes. A version string cannot prove compatibility.", 14, GRAY, false, 16);

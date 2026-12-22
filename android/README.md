@@ -1,4 +1,4 @@
-# ASX Adapter Check 0.1
+# Diamond Controller 0.1.1
 
 A test build for Android 6 or later. This checks an already paired Bluetooth Classic serial (SPP) adapter. The Bluetooth logo alone cannot distinguish Classic from BLE. No phone, dongle or vehicle was available for a hardware test.
 
@@ -6,7 +6,7 @@ A test build for Android 6 or later. This checks an already paired Bluetooth Cla
 
 1. Park safely with the engine off. Plug in your adapter and press its power button if needed. Check for the PWR light. The adapter only needs power for this test.
 2. Pair your adapter in Android Bluetooth settings using its own pairing instructions. Close other diagnostic apps that might hold the connection.
-3. Open ASX Adapter Check. On Android 12 or later grant Nearby devices access. Select only your OBD adapter, tap Check adapter and keep the app open. The connection times out after 20 seconds.
+3. Open Diamond Controller. On Android 12 or later grant Nearby devices access. Select only your OBD adapter, tap Check adapter and keep the app open. The connection times out after 20 seconds.
 4. Review the results before copying. The app omits the Bluetooth address and device name from copied results. The adapter can provide a custom description. Remove anything personal before sharing. Unplug the adapter after the test.
 
 If the adapter does not appear, tell us the Bluetooth name and whether it appears only inside a particular OBD app. BLE-only adapters need a different connection. A failed Classic connection alone doesn't establish the cause. A question mark usually means that query was unrecognized.
