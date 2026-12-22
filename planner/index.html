@@ -15,27 +15,194 @@ article{background:white;border:1px solid #d6e0df;border-radius:13px;overflow:hi
 footer{padding:18px 4px 38px}a{color:#006753;display:inline-block;margin:4px 16px 4px 0}
 #save{margin:12px 0}#info{font-size:15px;color:#36555a}select{width:100%}summary{cursor:pointer}details{margin-top:16px}
 @media(max-width:620px){.row{grid-template-columns:1fr;gap:9px;padding:14px}nav button{flex:1 0 42%}section,main{width:92%}}
+header{padding:18px 0 20px;border:0;background:#0d252f}
+header section{padding:0}header h1{font-size:clamp(23px,5vw,36px);margin:14px 0 16px;letter-spacing:-.7px}h1 span{color:#54717c}
+.badge{color:#e1edef;float:right;font-size:10px;font-weight:650;letter-spacing:.8px;border:1px solid #536c75;padding:4px 7px;border-radius:20px}
+small{font-size:11px;letter-spacing:1.2px}
+#profiles,.events{display:flex;gap:6px}
+#profiles{max-width:380px;background:#1a3742;border-radius:11px;padding:4px}
+#profiles button,.events button,#extra{background:transparent;color:#eaf4f5;flex:1}
+#profiles button{border:0}#profiles button[aria-pressed=true]{color:#102d38;background:#8ef1d4}
+#demo{width:100%;padding:0;margin:16px 0}
+.panel{display:grid;grid-template-columns:44% 1fr;align-items:center;background:radial-gradient(circle at 23% 45%,#294b57,#102833 56%);border-radius:18px;color:white;padding:16px}
+.visual{text-align:center}.visual svg{width:100%;max-width:295px;vertical-align:middle}
+.mirror{transition:transform .35s ease}.folded .mirror{transform:rotate(-73deg)}
+.readout{padding:10px 12px}.readout p{font-size:15px;min-height:3em;color:#d4e4e6}
+.readout h2{margin:0;font-size:25px;letter-spacing:-.5px}
+.events button,#extra{border-color:#54717c;padding:8px;font-size:14px}
+.events button:last-child{flex:1.6}#extra{width:100%;margin-top:8px}
+.events button:active,#extra:active{background:#356573}
+#demo label{display:block;font-weight:650;margin:15px 0 6px}
+#mode{color:#035d50;font-weight:600}nav button{flex:auto;font-size:14px}
+.compare{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:7px;padding:14px;font-size:14px;overflow-wrap:anywhere}
+.compare+.compare{border-top:1px solid #e1e9e9}.compare:first-child{background:#dfefec}
+textarea{width:100%;min-height:200px;font:14px/1.5 monospace;padding:10px}
+@media(max-width:680px){
+.panel{display:block;padding:6px 12px 14px;background:radial-gradient(circle at 50% 20%,#284b59,#102833 63%)}
+.visual svg{max-width:205px}.readout{padding:0;text-align:center}.readout p{font-size:14px;margin-top:3px}
+.events button{padding:5px}.compare{padding:9px;font-size:13px}#profiles{max-width:none}
+}
+@media(max-width:365px){small{font-size:10px;letter-spacing:.6px}.badge{font-size:9px}}
+@media(prefers-reduced-motion:reduce){.mirror{transition:none}}
 </style>
-<header><section><small>DIAMOND CONTROLLER &nbsp; / &nbsp; OFFLINE</small>
-<h1>2012 ASX ETACS planner</h1><p>Explore the workshop manual and make a list for your car. This page cannot connect to a vehicle. Equipment and market determine which options you’ll have.</p></section></header>
-<main><nav id="nav" aria-label="View"></nav>
+<header><section><small>◇ &nbsp; DIAMOND CONTROLLER</small><span class="badge">OFFLINE DEMO</span>
+<h1>2012 ASX <span> / </span> Mirror lab</h1>
+<div id="profiles"><button>Winter</button><button>Summer</button></div>
+</section></header>
+<main>
+<section id="demo">
+<div class="panel">
+  <div class="visual">
+  <svg aria-hidden="true" viewBox="0 0 300 298" id="vehicle">
+    <defs>
+      <linearGradient id="paint"><stop stop-color="#637b8c"/><stop offset=".08" stop-color="#e0e9ed"/><stop offset=".3" stop-color="#b6c8d0"/><stop offset=".72" stop-color="#e6edf2"/><stop offset=".94" stop-color="#b4c6cf"/><stop offset="1" stop-color="#5a6e78"/></linearGradient>
+      <linearGradient id="glass" x2="0.35" y2="1"><stop stop-color="#486474"/><stop offset=".65" stop-color="#162c3b"/><stop offset="1" stop-color="#10212a"/></linearGradient>
+      <g id="side">
+        <path d="M92 59h14v47H92zM92 201h14v47H92z" fill="#060f13"/>
+        <path d="M104 41Q112 27 133 25L127 34L104 50Z" fill="#f3ffff" stroke="#69808d"/>
+        <path d="M96 104L109 129L109 212L97 224Z" fill="url(#glass)" stroke="#273d4c" stroke-width="2"/>
+        <path d="M96 161L111 164M99 201L110 197" stroke="#899eaa" stroke-width="4"/>
+        <path d="M105 254L117 273L104 267L98 249Z" fill="#ef735e"/>
+        <path d="M112 135v74M118 73L126 39" stroke="#839ca6" stroke-width="2"/>
+        <g transform="translate(95 111)">
+          <g class="mirror"><path d="M3 0L-7 -2Q-22 -8 -29 -1L-30 6Q-25 11 -10 8L1 4Z" fill="#73f5cf" stroke="#084b49" stroke-width="2"/>
+          <path d="M-25 5Q-20 7 -10 5" stroke="#21665c" fill="none" stroke-width="2"/></g>
+        </g>
+      </g>
+    </defs>
+    <circle cx="150" cy="148" r="127" fill="none" stroke="#35515d" stroke-dasharray="2 7"/>
+    <path d="M41 78V31H80M220 31H259V78M41 222V269H80M220 269H259V222" fill="none" stroke="#45606c" stroke-width="2"/>
+    <path d="M150 14Q110 14 100 35Q91 50 93 100L92 229Q93 268 109 276Q150 287 191 276Q207 268 208 229L207 100Q209 50 200 35Q190 14 150 14Z" fill="url(#paint)" stroke="#79909d" stroke-width="2"/>
+    <path d="M98 91Q150 63 202 91L188 128Q150 115 112 128Z M110 221Q150 228 190 221L197 247Q150 265 103 247Z" fill="url(#glass)" stroke="#263b45" stroke-width="2"/>
+    <path d="M115 96L144 84L134 108L111 114Z" fill="#fff" opacity=".08"/>
+    <use href="#side"/><use href="#side" transform="translate(300 0) scale(-1 1)"/>
+    <path d="M111 267Q150 275 189 267" stroke="#f1fafb" fill="none" stroke-width="4"/>
+  </svg>
+  </div>
+  <div class="readout"><small id="door">UNLOCKED</small>
+    <h2 id="position">Mirrors open</h2>
+    <p id="reason" aria-live="polite"></p>
+    <div class="events"><button id="lock">Lock</button><button id="unlock">Unlock</button><button id="cabin">Cabin switch</button></div>
+    <button id="extra" hidden></button>
+  </div>
+</div>
+<label for="mode">Automatic mirror behaviour</label>
+<select id="mode">
+<option>Manual only · Not Auto</option><option>Unfold at speed</option><option>Follow ignition</option><option>Follow remote lock / unlock</option>
+</select>
+<div class="hint">Simulated actions only. The cabin switch assumes power is available. Remote multi-mode operation and vehicle-specific overrides are unverified.</div>
+</section>
+<nav id="nav" aria-label="View"></nav>
 <input type="search" aria-label="Search current view" id="search">
-<p id="info"></p><div id="body"></div>
+<div id="storage" class="hint"></div><p id="info"></p><div id="body"></div>
 <footer><b>2012 ASX workshop manual</b><br><a href="https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500250151600ENG.HTM" target="_blank" rel="noopener">Customisation ↗</a><a href="https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500130051600ENG.HTM" target="_blank" rel="noopener">Data items ↗</a><a href="https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500110132200ENG.HTM" target="_blank" rel="noopener">Fault codes ↗</a><a href="https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500100020300ENG.HTM" target="_blank" rel="noopener">Freeze frames ↗</a><a href="https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/51/html/M151102680071700ENG.HTM" target="_blank" rel="noopener">Mirror checks ↗</a><a href="https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/00/html/M100101500178100ENG.HTM" target="_blank" rel="noopener">Coding cautions ↗</a><a href="https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/00/html/M100101340093900ENG.HTM" target="_blank" rel="noopener">Diagnostic connector ↗</a>
-<p>These links need internet access. This independent reference works offline. Save a text copy of your plan before closing the page.</p></footer></main>
+<p>These links need internet access. This independent reference works offline. The workshop manual describes M.U.T.-III functions. The simulation does not predict every equipment-specific behaviour.</p></footer></main>
 <script>
 const [settings,notes,signals,faults]=[[["ACC power auto cut", ["Disable", "30 min", "60 min"]], ["Turn power source", ["ACC or IG1", "IG1"]], ["Comfort flasher", ["Disable", "Enable"]], ["Comfort flasher switch time", ["Normal", "Long"]], ["Hazard answer back", ["Lock:1, Unlock:2", "Lock:1, Unlock:0", "Lock:0, Unlock:2", "Lock:2, Unlock:1", "Lock:2, Unlock:0", "Lock:0, Unlock:1", "Lock:0, Unlock:0"]], ["Front wiper operation", ["Normal INT", "Variable INT", "Speed Sensitive", "Rain Sensitive"]], ["Front/rear wiper washer", ["Only Washer", "Washer & Wiper", "With after wipe"]], ["Intelligent/Comfort washer", ["Disable", "Enable"]], ["Intermittent time of rear wiper", ["0 sec", "4 sec", "8 sec", "16 sec"]], ["Rear wiper low speed mode", ["Disabled", "Enabled"]], ["Rear wiper(linked reverse gear)", ["Enable(R wip.ON)", "Enable(R/F wip.)"]], ["Auto fold mirror", ["Not Auto", "Open Vehicle SPD", "Open/Close by IG", "OPN/CLS Keyles"]], ["Sensitivity for auto lamp", ["Level 1 bright", "Level 2 bright", "Level 3", "Level 4 dark", "Level 5 dark"]], ["Coming home light", ["Disabled", "15 sec", "30 sec", "60 sec", "180 sec"]], ["Welcome light", ["Disabled", "Small lamp", "Head lamp"]], ["Room lamp delay timer with door", ["0 sec", "7.5 sec", "15 sec", "30 sec", "60 sec", "120 sec", "180 sec"]], ["Head lamp auto cut customise", ["Disable", "Enable (B-spec.)"]], ["Interior lamp auto cut timer", ["Disable", "3 min", "30 min", "60 min"]], ["Door unlock mode", ["All Doors Unlock", "Dr Door Unlock"]], ["Auto door unlock", ["Disabled", "Always (P pos)", "Always(Lock pos)"]], ["Timer lock timer", ["30 sec", "60 sec", "120 sec", "180 sec"]], ["Deadlock Button Operation", ["Twice", "Once"]], ["Sensitivity for security sensor", ["Level 1", "Level 2", "Level 3", "Level 4"]], ["Duration pre-alarm", ["10 sec", "6 sec"]], ["Alarm", ["Disable", "Enable"]], ["Multi mode", ["Disable", "D/M: O&C"]], ["KOS key detect out from window", ["Disable", "Enable"]], ["KOS feature", ["Both enable", "Door Entry enable", "ENG strt enable", "Both disabled"]]], ["Cut accessory power after the chosen time with the key in ACC.", "Allow indicators with accessory power or only with ignition on.", "Enable the brief indicator function for lane changes.", "Stalk activation time. Normal is 0.4 seconds and Long is 0.8 seconds. This does not set the flash count.", "Number of hazard flashes when locking and unlocking remotely.", "Choose fixed 4-second intervals, stalk adjustment, speed-sensitive or rain-sensitive wiping. Rain mode needs the sensor.", "The delayed finishing wipe applies to the front only.", "Enable or disable the comfort wash cycle.", "Set the rear wipe interval. Zero means no interval.", "Allow continuous rear wiping. Groups 51 and 54A disagree about its default.", "In reverse, trigger with the rear wiper on or with either wiper on. No fully off option is listed.", "Not Auto removes synchronisation. Other choices link unfolding to speed, folding and unfolding to ignition, or both to keyless entry. Verify the cabin button after any change.", "Five ambient brightness levels. Requires the lighting sensor.", "How long the headlights stay lit when this feature is triggered.", "Choose no welcome lighting, position and tail lamps, or headlights.", "Time before the interior light goes out after the door closes.", "Automatic headlight shutdown.", "Battery protection timer for interior lighting.", "Without deadlocks only. Driver first allows a second press within two seconds for the other doors.", "Unlock at ignition off on manual or CVT cars, or when shifted into Park on CVT only.", "Relock delay after remote unlocking if no door is opened.", "Vehicles with deadlocks only. Determines how many presses engage deadlocking.", "Requires the alarm sensor. Levels 1 to 4 correspond to 100%, 90%, 80% and 70%.", "South African specification only.", "Except South African specification. Equipment and market dependent.", "Separate remote mirror control for power-folding mirrors. D/M means door mirrors. Test whether this still works with Not Auto selected.", "Keyless operation system (KOS) only. Exterior key detection.", "KOS only. Entry and engine start permissions affect access. Review with a specialist."], [["1", "CAN-H voltage (CAN-C)", false], ["2", "CAN-L voltage (CAN-C)", false], ["200", "Original VIN writing status", false], ["201", "Current VIN writing status", false], ["202", "Internal error", false], ["203", "Process error", false], ["204", "Coding counter", false], ["205", "Coding counter Option", false], ["206", "Head lamp LO ON duty", false], ["207", "Fan control relay ON duty", false], ["208", "Room lamp ON duty", false], ["209", "Gate lamp ON duty", false], ["210", "IG key illumination", false], ["211", "Head lamp Hi", false], ["212", "Front fog lamp", false], ["213", "Horn theft horn", false], ["214", "Head lamp washer", false], ["215", "Security indicator", false], ["216", "IG1-2 fuel pump", false], ["218", "Tail lamp", false], ["219", "Turn RH/LH lamp", false], ["220", "Blower fan", false], ["221", "Defogger", false], ["222", "Interior lamp cut", false], ["224", "Door lock", false], ["227", "Door unlock", false], ["228", "Dr door unlock", false], ["230", "Trunk/gate opener", false], ["231", "Rear fog lamp", false], ["232", "ACC Relay", false], ["233", "Fan Lo", false], ["234", "Fan Hi", false], ["235", "Front wiper ACT", false], ["236", "Front wiper Lo/Hi", false], ["237", "Front washer", false], ["238", "Rear washer", false], ["239", "Rear wiper", false], ["240", "Power window", false], ["241", "Hold mirror open", false], ["242", "Hold mirror close", false], ["243", "Dead lock", true], ["244", "Independent DRL", true], ["251", "Auto light sensor", true], ["252", "Ambient temperature sensor", false], ["253", "Voltage sensing of IOD Line", false], ["254", "IG voltage", false], ["256", "Dr door ajar switch", false], ["257", "As door ajar switch", false], ["258", "RR door ajar switch", false], ["259", "RL door ajar switch", false], ["260", "Trunk/gate trunk ajar switch", false], ["262", "Room lamp center ON switch", true], ["263", "Room lamp center OFF switch", true], ["264", "Handle lock switch", false], ["265", "Hazard switch", false], ["266", "Hood switch", false], ["267", "Mirror switch", false], ["268", "Trunk/gate opener switch", true], ["270", "Dr door lock switch", false], ["271", "Dr door unlock switch", false], ["272", "As door unlock switch", false], ["273", "Except Dr/As door unlock switch", true], ["274", "Door key lock switch", true], ["275", "Dr door key unlock switch", true], ["276", "Door key unlock switch", true], ["277", "Power lock switch", false], ["278", "Power unlock switch", false], ["279", "Brake fluid switch", false], ["280", "Washer fluid/Trailer turn SW", true], ["281", "ASC/TCL OFF switch", false], ["283", "ESS cancel switch", true], ["287", "Starter switch", false], ["288", "ACC switch", false], ["289", "Backup lamp or shift reveres SW", false], ["290", "Brake switch", false], ["291", "Front wiper auto stop switch", false], ["292", "Rear wiper auto stop switch", false], ["293", "Process error information", false], ["294", "Process error", false], ["295", "Rear sunroof unlock", true], ["340", "Head lamp switch(tail)", false], ["341", "Head lamp switch", false], ["342", "Head lamp switch(Dimmer)", false], ["343", "Turn switch left", false], ["344", "Turn switch right", false], ["345", "Fog lamp ON", false], ["346", "Fog lamp OFF", false], ["347", "Switch type", false], ["348", "Head lamp switch(auto)", false], ["349", "Head lamp cleaner", true], ["350", "Head lamp switch(flasher)", false], ["351", "Column ECU sleep", false], ["352", "Front wiper(INT)", false], ["353", "Front wiper(LO)", false], ["354", "Front wiper(HI)", false], ["355", "Front wiper(washer)", false], ["356", "Rear wiper", false], ["357", "Rear wiper(washer)", false], ["358", "Front wiper(MIST)", false], ["359", "Front wiper(interval volume)", false], ["360", "Wiper switch lever fail", false], ["361", "Turn/Lamp switch lever fail", false], ["400", "Indirect lamp switch", false], ["401", "Indirect lamp", false], ["403", "Shift Lock solenoid fail flag", false]], [["U0001", "Bus off (CAN-C)"], ["U0019", "Bus off (CAN-B)"], ["U0100", "Engine CAN timeout"], ["U0101", "CVT/AT/TC-SST CAN timeout"], ["U1005", "Corner sensor/back sensor-ECU CAN timeout"], ["U0114", "4WD CAN timeout"], ["U0121", "ABS/ASC CAN timeout"], ["U0126", "Steering wheel sensor CAN timeout"], ["U0131", "EPS CAN timeout"], ["U0151", "SRS CAN timeout"], ["U0155", "Meter CAN timeout"], ["U0164", "A/C CAN timeout"], ["U0168", "KOS/WCM CAN timeout"], ["U0181", "Headlamp automatic levelling-ECU CAN timeout"], ["U0184", "Audio CAN timeout"], ["U0245", "Audio visual navigation unit CAN timeout"], ["U0331", "ECU internal error"], ["U1000", "OSS CAN timeout"], ["U1004", "AS&G CAN timeout"], ["U1108", "Additional CAN B ECU detected"], ["U1120", "Bus line (CAN-C) low input"], ["U1121", "Bus line (CAN-C) high input"], ["U0215", "P/W SW (DR) LIN timeout"], ["U0231", "Rain light sensor LIN timeout"], ["U1109", "Column SW LIN timeout"], ["U1006", "Security alarm siren LIN timeout"], ["U1007", "Security alarm sensor LIN timeout"], ["U150B", "Column SW checksum error"], ["U150C", "P/W SW (DR) checksum error"], ["U1512", "Rain light sensor checksum error"], ["U1514", "Bit error (LIN)"], ["U1515", "No-Bus activity error (LIN)"], ["U1539", "Security alarm siren LIN checksum error"], ["U1540", "Security alarm SNSR.LIN checksum error"], ["B1034", "Ambient air temperature sensor system (short circuit)"], ["B1035", "Ambient air temperature sensor system (open circuit)"], ["B120A", "Security alarm siren error"], ["B120B", "Security alarm sensor error"], ["B120C", "Security alarm siren Flat Battery"], ["B16A2", "Blown turn-signal lamp (LH) bulb"], ["B16A3", "Turn-signal lamp (LH) short circuit"], ["B16A4", "Blown turn-signal lamp (RH) bulb"], ["B16A5", "Turn-signal lamp (RH) short circuit"], ["B16A6", "Hazard warning lamp blown fuse"], ["B16A7", "Tail lamp (RH) circuit short"], ["B16A8", "Tail lamp (LH) circuit short"], ["B1761", "Chassis No. not programmed"], ["B210A", "+B power supply (low input)"], ["B210B", "+B power supply (high input)"], ["B2206", "Chassis No. mismatch"], ["B2215", "ECU internal error"], ["B222C", "Coding not completed"], ["B2350", "Lighting switch malfunction"], ["B2351", "Wiper/washer switch malfunction"], ["B2353", "Ignition power supply (low input)"], ["B2354", "Ignition power supply (high input)"]]];
 const groups={'Mirrors':[11,25],'Doors & remote':[18,19,20,4],'Lighting':[13,14,12,15,16,17],'Wipers & washers':[5,6,7,8,9,10],'Indicators & accessory power':[2,3,1,0],'Security & keyless operation · reference only':[21,22,23,24,26,27]};
 const $=id=>document.getElementById(id),body=$('body'),search=$('search'),info=$('info');
-let view=0, plan={11:'Not Auto'};
+const profiles=['Winter','Summer'];
+const defaults=[
+ {11:'Not Auto',13:'60 sec',14:'Head lamp',15:'30 sec',8:'8 sec'},
+ {11:'OPN/CLS Keyles',13:'15 sec',14:'Small lamp',15:'15 sec',8:'16 sec'}
+];
+const embedded=location.hostname==='demo.invalid';
+let plans=defaults.map(p=>({...p})), profile=0, persistent=true;
+const storeKey='diamond.profiles.v1';
+try {
+ const saved=JSON.parse(localStorage.getItem(storeKey));
+ if(saved){
+   if(saved.profile===1)profile=1;
+   plans.forEach((p,i)=>{
+     const input=saved.plans[i];
+     if(!input||!settings[11][1].includes(input[11]))return;
+     const valid={};
+     Object.keys(input).forEach(id=>{
+       if(settings[id] && settings[id][1].includes(input[id]))valid[id]=input[id];
+     });
+     plans[i]=valid;
+   });
+ }
+} catch(err){persistent=false}
+let view=0, plan=plans[profile], folded=false, locked=false, ignition=false;
+const mirrorModes=settings[11][1];
+function persist(){
+ try {localStorage.setItem(storeKey,JSON.stringify({profile,plans}));persistent=true}
+ catch(err){persistent=false}
+ $('storage').textContent=persistent?'Profiles saved on this device.':'Session only. Save a copy before closing.';
+}
+function renderCar(message){
+ const mode=mirrorModes.indexOf(plan[11]);
+ $('mode').selectedIndex=mode;
+ $('vehicle').classList.toggle('folded',folded);
+ $('door').textContent=locked?'LOCKED':'UNLOCKED';
+ $('position').textContent=folded?'Mirrors folded':'Mirrors open';
+ $('reason').textContent=message;
+ $('extra').hidden=mode!==1&&mode!==2;
+ $('extra').textContent=mode===1?'Simulate 30 km/h':ignition?'Ignition off + open driver door':'Ignition on + driver door closed';
+}
+function resetCar(){
+ folded=false;locked=false;ignition=false;
+ renderCar(['Try Lock. Mirrors stay open in manual mode.','Fold with the cabin switch, then simulate speed.','Try an ignition cycle with the driver door.','Try Lock to fold, then Unlock to open.'][mirrorModes.indexOf(plan[11])]);
+}
+function remote(lock){
+ locked=lock;
+ if(plan[11]===mirrorModes[3]){
+   folded=lock;
+   renderCar('The mirrors follow the remote in this mode.');
+ }else renderCar('The remote changed the locks only. Mirror position stayed the same.');
+}
+$('lock').onclick=()=>remote(true);
+$('unlock').onclick=()=>remote(false);
+$('cabin').onclick=()=>{
+ folded=!folded;
+ renderCar('Cabin switch pressed. Simulated '+(folded?'fold':'unfold')+' signal.');
+};
+$('extra').onclick=()=>{
+ if(plan[11]===mirrorModes[1]){
+   folded=false;renderCar('The workshop test checks for unfolding at 30 km/h or more.');
+ }else if(plan[11]===mirrorModes[2]){
+   ignition=!ignition;folded=!ignition;
+   renderCar(ignition?'Ignition on, driver door closed.':'Ignition off, then driver door opened.');
+ }
+};
+$('mode').onchange=()=>{
+ plan[11]=mirrorModes[$('mode').selectedIndex];persist();resetCar();draw();
+};
+document.querySelectorAll('#profiles button').forEach((b,i)=>{
+ b.onclick=()=>{if(profile===i)return;profile=i;plan=plans[i];persist();resetCar();draw()};
+});
+function update(){
+ document.querySelectorAll('#profiles button').forEach((b,i)=>b.setAttribute('aria-pressed',String(i===profile)));
+ document.querySelectorAll('nav button').forEach((b,i)=>{
+   b.setAttribute('aria-pressed',String(i===view));
+   if(i===3)b.textContent='My plan · '+Object.keys(plan).length;
+ });
+}
+function compare(){
+ const box=add(body,'article');
+ function line(fields,header=false){
+   const row=add(box,'div','','compare');
+   fields.forEach((f,i)=>add(row,header||!i?'strong':'span',f));
+ }
+ line(['Setting',...profiles],true);
+ settings.forEach(([name],i)=>{
+    if(plans[0][i]!==plans[1][i])line([name,...plans.map(p=>p[i]||'Unchanged')]);
+ });
+ if(box.children.length===1)add(body,'p','The profiles match.');
+}
+
 function add(p,tag,text='',cls=''){let e=document.createElement(tag);e.className=cls;e.textContent=text;p.append(e);return e}
-function update(){document.querySelectorAll('nav button').forEach((b,i)=>{b.setAttribute('aria-pressed',String(i===view));if(i===3)b.textContent='My plan · '+Object.keys(plan).length})}
 function draw(){
  body.replaceChildren();update();let found=0;
  const q=search.value.toLowerCase().trim(),matches=(...terms)=>terms.join(' ').toLowerCase().includes(q);
- search.hidden=view===3;
+ search.hidden=view>=3;
+ if(view===4){
+   info.textContent='Differences between your two local plans. Both start with example settings.';
+   compare();return;
+ }
  search.placeholder=['Search settings, e.g. mirror','Search item number or signal','Search code or fault, e.g. B210A'][view]||'';
- info.textContent=['The mirror preference is preselected for your project. All choices are proposals. No current settings have been read.','105 manual entries, including 14 marked unused. Item numbers identify M.U.T.-III display rows. They are not OBD commands.','56 ETACS codes. A code is a diagnostic clue. Check its status and freeze frame before drawing conclusions.','Review these preferences with a Mitsubishi technician. Record the original values and check equipment compatibility before making changes.'][view];
+ info.textContent=[profiles[profile]+' example profile. Edit preferences below. Nothing is sent to the car.','105 manual entries, including 14 marked unused. Item numbers identify M.U.T.-III display rows. They are not OBD commands.','56 ETACS codes. A code is a diagnostic clue. Check its status and freeze frame before drawing conclusions.','Review these preferences with a Mitsubishi technician. Record the original values and check equipment compatibility before making changes.'][view];
  if(view===0||view===3){
  for(const [title,ids] of Object.entries(groups)){
  let box;
@@ -48,13 +215,18 @@ function draw(){
  if(view===3){add(row,'strong',plan[id]);continue}
  if(title.startsWith('Security')){add(row,'div',opts.join(' / '),'hint');continue}
  const s=add(row,'select');s.setAttribute('aria-label',name);
- s.add(new Option('Leave unchanged',''));opts.forEach(o=>s.add(new Option(o,o)));s.value=plan[id]||'';
+ if(id!==11)s.add(new Option('Leave unchanged',''));opts.forEach(o=>s.add(new Option(o,o)));s.value=plan[id]||'';
  s.onchange=()=>{if(s.value)plan[id]=s.value;else delete plan[id];row.classList.toggle('chosen',!!s.value);update()};
  }}
  if(view===3&&found){
- let save=add(body,'button','Save plan as text');save.id='save';save.onclick=()=>{
- const lines=['2012 Mitsubishi ASX — proposed ETACS preferences','No vehicle settings have been read or changed.','',...Object.entries(plan).map(([id,v])=>settings[id][0]+' → '+v+'\n'+notes[id]+'\nOriginal value: __________\n'),'Verify cabin switch operation and both mirrors after changes.'];
- const a=add(body,'a');a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/plain;charset=utf-8'}));a.download='ASX-preferences.txt';a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),10000)};
+ let save=add(body,'button',embedded?'Show plan to copy':'Save plan as text');save.id='save';save.onclick=()=>{
+ const lines=[profiles[profile]+' • 2012 ASX — proposed ETACS preferences','No vehicle settings have been read or changed.','',...Object.entries(plan).map(([id,v])=>settings[id][0]+' → '+v+'\n'+notes[id]+'\nOriginal value: __________\n'),'Verify cabin switch operation and both mirrors after changes.'];
+ if(embedded){
+   const area=$('copyArea')||add(body,'textarea');area.id='copyArea';
+   area.readOnly=true;area.value=lines.join('\n');area.setAttribute('aria-label','Profile text');
+   area.focus();area.select();area.scrollIntoView();return;
+ }
+ const a=add(body,'a');a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/plain;charset=utf-8'}));a.download='ASX-preferences-'+profiles[profile]+'.txt';a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),10000)};
  add(body,'p','Changing ETACS variant or option coding can reset customisations. Keep a separate record of the original settings.','hint');
  }
  }else{
@@ -67,6 +239,7 @@ function draw(){
  }
  if(!found)add(body,'p',view===3?'Choose a preference under Settings to start a plan.':'No matches. Try a shorter search or switch views.');
 }
-['Settings · 28','Data · 105','Faults · 56','My plan'].forEach((t,i)=>{add($('nav'),'button',t).onclick=()=>{view=i;search.value='';draw()}});
-search.oninput=draw;draw();
+['Settings','Data · 105','Faults · 56','My plan','Compare'].forEach((t,i)=>{add($('nav'),'button',t).onclick=()=>{view=i;search.value='';draw()}});
+if(embedded)document.querySelector('footer').hidden=true;
+search.oninput=draw;persist();resetCar();draw();
 </script></html>

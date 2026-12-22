@@ -11,7 +11,9 @@ java -ea -cp "$work/tests" app.asx.adaptercheck.ProbeTest
 compile -source 8 -target 8 -Xlint:-options -bootclasspath "$platform:$bt/core-lambda-stubs.jar" -d "$work/classes" src/*.java
 "$bt/d8" --min-api 23 --lib "$platform" --output "$work/dex" "$work"/classes/app/asx/adaptercheck/*.class
 "$bt/aapt2" compile --dir res -o "$work/res.zip"
-"$bt/aapt2" link -I "$platform" --manifest AndroidManifest.xml -o "$work/base.apk" "$work/res.zip"
+mkdir -p "$work/assets"
+cp ../planner/index.html "$work/assets/index.html"
+"$bt/aapt2" link -A "$work/assets" -I "$platform" --manifest AndroidManifest.xml -o "$work/base.apk" "$work/res.zip"
 zip -qj "$work/base.apk" "$work/dex/classes.dex"
 "$bt/zipalign" -f 4 "$work/base.apk" "$work/aligned.apk"
 key=${ASX_TEST_KEY:-$work/test.p12}

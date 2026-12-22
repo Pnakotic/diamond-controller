@@ -2,11 +2,18 @@
 
 Diamond Controller is an independent Android app and offline planner for the 2012 Mitsubishi ASX. It is not affiliated with or endorsed by Mitsubishi Motors. The first goal is to investigate how to disable automatic mirror folding while keeping the cabin switch usable.
 
-**Current status** — The Android app checks a Bluetooth adapter. The planner works offline. Neither tool reads ETACS or changes vehicle settings. Testing with a physical adapter and ASX is pending.
+**Current status** — Version 0.2.0 opens an offline mirror simulation. A separate screen checks a Bluetooth adapter. Neither tool reads ETACS or changes vehicle settings. Testing with a physical adapter and ASX is pending.
 
 ## Explore the settings without a car
 
-Download [the offline ETACS planner](planner/index.html) and open the HTML file in a browser with JavaScript enabled. It runs locally without a web server.
+Open the Android app or download [the standalone demo](planner/index.html) and open it in a current browser with JavaScript enabled.
+
+1. Select **Winter** and tap **Lock**. Both simulated mirrors stay open. Try **Cabin switch** to fold them.
+2. Select **Summer** and try **Lock** and **Unlock**. Switching profiles resets the simulated car to unlocked with mirrors open.
+3. Try the ignition and speed modes. For the speed test, fold first, then simulate 30 km/h. This is the workshop test speed. The actual trigger threshold on a specific vehicle may vary.
+4. Choose **Compare** to see differing preferences. Only the automatic mirror mode controls the illustration. All other settings are for planning.
+
+Both profiles are editable examples. Changes save locally when browser storage is available. The app and browser have independent storage. Clearing app or browser data can remove profiles. The model assumes powered mirrors and a working cabin switch. It does not simulate obstructions, power timing, manual overrides or special remote sequences.
 
 - Browse 28 customisation settings, 105 diagnostic entries (14 marked unused) and 56 fault codes.
 - Choose preferences and open **My plan** to export a text checklist before closing the page.
@@ -14,7 +21,7 @@ Download [the offline ETACS planner](planner/index.html) and open the HTML file 
 
 The reference covers multiple markets and equipment levels. A listed feature may be unavailable on a specific car. Mitsubishi data item numbers are display references, not OBD commands.
 
-## Build the Android adapter checker
+## Build the Android preview
 
 On Linux, install JDK 17 or 21, zip, Android SDK Platform 35 and Build Tools 35.0.0. Set `ANDROID_HOME` to the SDK directory, then run
 
@@ -32,10 +39,14 @@ javac -d "$classes" android/src/Probe.java android/test/ProbeTest.java
 java -ea -cp "$classes" app.asx.adaptercheck.ProbeTest
 ```
 
+## Browser test
+
+With Node.js, Playwright and its Chromium browser installed, run `node planner/test.cjs`. Set `CHROMIUM` to a system Chromium path if needed. The test serves the bundled page through a local Playwright route. It checks all four mirror modes, profile persistence, comparison, layout, reference searches and export. It does not exercise the native Android activity.
+
 ## Next steps
 
 1. Test the Bluetooth Classic serial connection with a paired adapter while parked. Inspect the reported identity and supported adapter queries.
-2. Develop an offline Android demo with clearly labelled simulated data and saved preferences.
+2. Compare the simulated mirror behaviours with actual vehicle behaviour while parked.
 3. Verify model-specific diagnostic support before attempting any ETACS reads. An ELM version string alone cannot establish compatibility.
 4. Require verified original settings, backup, recovery and read-back checks before offering any changes. Option or variant coding can reset customisations.
 
