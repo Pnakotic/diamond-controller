@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.asx.adaptercheck" android:versionCode="11" android:versionName="0.8.1">
+    package="app.asx.adaptercheck" android:versionCode="12" android:versionName="0.9.0">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35"/>
     <uses-feature android:name="android.hardware.bluetooth" android:required="true"/>
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>

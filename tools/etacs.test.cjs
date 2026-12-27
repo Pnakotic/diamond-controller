@@ -1,5 +1,5 @@
 'use strict';
-const {compare} = require('./etacs.js');
+const {compare, decodeCustom, compareDecoded} = require('./etacs.js');
 
 // Synthetic bytes. Never copy a configuration backup into the repository.
 const zero = '00'.repeat(25);
@@ -30,6 +30,19 @@ check(diff.length === 2, 'Only changes');
 check(diff[0].offset === 0 && diff[0].bits.join() === '0,7', 'First byte');
 check(diff[1].offset === 24 && diff[1].after === 'AF', 'Last byte');
 check(compare(b, report('80' + '00'.repeat(24)))[0].xor === '01', 'XOR mask');
+
+// Decode 40 Custom fields & check Auto fold mirror at byte 3 high nibble (0xF0)
+const keylessHex = '00000030' + '00'.repeat(21);
+const decoded = decodeCustom(keylessHex);
+check(decoded.length === 40, 'Expected 40 Custom fields');
+const mirror = decoded.find(f => f.name === 'Auto fold mirror');
+check(mirror && mirror.byte === 3 && mirror.mask === 0xF0 && mirror.code === 3 && mirror.label === 'OPN/CLS Keyless',
+  'Mirror decode failed');
+const mirrorDiff = compareDecoded(report(keylessHex), a);
+check(mirrorDiff.length === 1 && mirrorDiff[0].name === 'Auto fold mirror'
+  && mirrorDiff[0].beforeLabel === 'OPN/CLS Keyless' && mirrorDiff[0].afterLabel === 'Not Auto',
+  'Decoded mirror diff failed');
+
 for (const bad of [
   '', a + '\n' + b, a.replace('Two matching reads.', 'Mismatch.'),
   a.replace('620', '621'), a.replace('504', '505'),
@@ -41,4 +54,4 @@ for (const bad of [
   try { compare(a, bad); } catch (e) { rejected = e instanceof Error; }
   check(rejected, 'Invalid report accepted');
 }
-console.log('ETACS comparison tests passed.');
+console.log('ETACS comparison and decode tests passed.');

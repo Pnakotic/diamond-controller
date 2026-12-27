@@ -35,10 +35,11 @@ For the APK, install zip, Android SDK Platform 35 and Build Tools 35.0.0. Set `A
 
 The build uses a temporary test key unless `ASX_TEST_KEY` points to a persistent local test keystore. Keep signing keys out of Git. A new key cannot update the original installation in place. Use a separate device or emulator and preserve the original installation and exported reports.
 
-## What to verify on a test device
+## What to verify on a test device (0.9.0 Phase 1)
 
 1. Pair the Bluetooth Classic serial adapter in Android settings. Close competing apps. Check Nearby devices permission on Android 12 and later. Select the paired adapter and run **Check adapter only**. Connection banners should never become identity or voltage data.
-2. While parked, check **Read snapshot**, **Start live** and **Read stored codes**. Live readings are sequential. Test Stop, timeout and app backgrounding. A missing reply must never be shown as zero faults. The 12–15 V warning is a screening aid.
-3. For either experimental ETACS read, set the parking brake, leave ignition on and the engine off. The check requires a CAN 11/500 response from `7E8`, advertised RPM and speed, and zero readings for both. **Identify ETACS** requests only the two module identification records. **Read ETACS custom data** also requires both exact profile records before comparing two `21 B2` reads. See [field notes](../docs/etacs.md).
-4. **Save text report** uses Android's document picker. **Compare with saved report** accepts the matching 25-byte report format including the 0.8.0 line-break variant. Android shows one-based byte numbers. The offline browser uses zero-based offsets. A difference does not identify a mirror setting.
-5. The app attempts to restore adapter defaults at a complete prompt. After cancellation or a lost connection, power-cycle the adapter before another session. Keep vehicle reports and backups private.
+2. **Offline inspection (no car needed)**: Tap **Inspect saved file (.kon / .cuf / .txt)** and load one of your saved 0.8.0/0.8.1 reports to confirm all 40 decoded Custom settings appear cleanly and can be filtered (e.g. search `mirror`).
+3. While parked, check **Read snapshot**, **Start live** and **Read stored codes**. Live readings are sequential. Test Stop, timeout and app backgrounding. A missing reply must never be shown as zero faults. The 12–15 V warning is a screening aid.
+4. For ETACS reads, set the parking brake, leave ignition ON and engine off. The check requires a CAN 11/500 response from `7E8`, advertised RPM and speed, and zero readings for both. **Identify ETACS** reads only the module and software IDs. **Read ETACS Variant + Custom** opens extended session `10 92`, confirms the `8637A640`–`8637A647` profile, compares duplicate Variant (`21 B0`) and Custom (`21 B2`) reads, checks ETACS DTCs (`18 00 FF 00`), and closes back to default session (`10 81`).
+5. Save both **Variant backup (`.kon`)** and **Custom backup (`.cuf`)** plus a **text report**, then reload them via **Inspect saved file** or **Compare with saved file** to verify CRC-16 integrity and decoded fields. Keep vehicle reports, VINs, and `.kon`/`.cuf` backups private and out of Git.
+6. The app attempts to restore adapter defaults (`ATD`) at a complete prompt. After cancellation or a lost connection, power-cycle the adapter before another session.

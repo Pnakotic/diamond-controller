@@ -1,32 +1,33 @@
 # Diamond Controller
 
-Diamond Controller is an independent, read-only Android diagnostic app for a 2012 Mitsubishi ASX. It is unaffiliated with Mitsubishi Motors. The research goal is to stop automatic mirror folding while keeping the cabin switch usable. **The mirror field is still undecoded.** There is no coding, fault clearing or mirror control command in the app.
+Diamond Controller is an independent Android diagnostic and ETACS coding tool for a 2012 Mitsubishi ASX (unaffiliated with Mitsubishi Motors). The goal is to safely inspect, back up, and eventually edit all supported ETACS **Variant** and **Custom** settings (including **Auto fold mirror**). **Phase 1 (`0.9.0`) is strictly read-only** — there is no fault clearing or coding write command in this build.
 
-## Android 0.8.1
+## Android 0.9.0 (Phase 1 — Read-only full Variant & Custom decoder)
 
-- [Original APK uploaded by the owner](https://github.com/Pnakotic/diamond-controller/blob/794b0be22a9f5b552523ece649feeec09b0de8d6/Diamond-Controller-0.8.1.apk) · 41,446 bytes. Sign in to this private repository and select **Download raw file**. This link is pinned to the original upload on `recover-081`.
-- [Reconstructed Java source](android/src) and [build, test and verification instructions](android/README.md). The original source ZIP was unavailable. The reconstruction uses the uploaded APK, the earlier Java source and the field reports. Its Android build and JVM tests still need verification. Keep the original APK for comparison.
+- **Full ETACS read**: Opens extended session `10 92`, identifies the ETACS part (`1A 87`), software (`1A 9C`), and VIN (`1A 90`), reads **Variant** (`21 B0`, preserving the 4-byte trailer) and **Custom** (`21 B2`) twice each to verify consistency, checks ETACS trouble codes (`18 00 FF 00`), and closes back to default session (`10 81`).
+- **Decoded inspector & backups**: Decodes all **172 Variant** and **40 Custom** settings for the `8637A640`–`8637A647` ETACS family with live search filtering, exports standard CRC-16 `.kon` (Variant) and `.cuf` (Custom) backups, and loads saved `.kon`/`.cuf`/`.txt` files offline.
+- [Build, test and verification instructions](android/README.md). Earlier archived APK: [0.8.1 upload](https://github.com/Pnakotic/diamond-controller/blob/794b0be22a9f5b552523ece649feeec09b0de8d6/Diamond-Controller-0.8.1.apk) on `recover-081`.
 
-The app connects to a paired Bluetooth Classic serial adapter. It checks the adapter, reads advertised engine data, shows sequential live readings, checks stored emissions codes, identifies the ETACS candidate and reads custom data for the matched profile. Reports can be copied, saved and compared locally. No simulator is packaged in this build.
+The app connects to a paired Bluetooth Classic serial adapter. It checks the adapter, reads advertised engine data, shows sequential live readings, checks stored emissions codes, identifies ETACS, reads/decodes Variant + Custom coding and ETACS DTCs, and exports/compares reports and `.kon`/`.cuf` backups locally. No simulator is packaged in this build.
 
 ## Research and comparison
 
-**The owner observed folding when locking the car.** Two sessions with builds 0.8.0 and 0.8.1 returned the same 25 ETACS customisation bytes on module `8637A644`, software `8637A644-B`, diagnostic version 19. MMC ELM Reader groups both identifiers under `GEN2`. That narrows the search for the mirror field. No vehicle changes were made.
+Two field sessions on the 2012 ASX returned identical 25-byte Custom payloads on module `8637A644`, software `8637A644-B`, diagnostic version 19 (`GEN2`). Offline inspection of public `MmcElmReader.apk` `0.256` established the full 172-field Variant (`21 B0`) and 40-field Custom (`21 B2`) coding map for the `8637A640`–`8637A647` family, including **Auto fold mirror** at Custom `byte[3]` high nibble (`0xF0`: `0 = Not Auto`, `1 = Open Vehicle SPD`, `2 = Open/Close by IG`, `3 = OPN/CLS Keyless`).
 
-- [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, ETACS replies, workshop codes and evidence needed to identify the mirror setting.
-- [MMC ELM Reader compatibility](docs/mmc-elm-reader.md) explains the `GEN2` match, lists the relevant APK assets and shows how to check the profile offline.
-- [MMCodingWriter 2.3 inspection](docs/mmcodingwriter.md) covers the built-in editor, the Enigma detection and the difference between variant and custom files.
-- [Compare two saved reports](tools/compare.html) locally. Download the repository and open `tools/compare.html` with `tools/etacs.js` alongside it. Use complete English reports from the same vehicle. Run `node tools/etacs.test.cjs` to check the comparison logic with synthetic data.
+- [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, ETACS replies, workshop codes and validation checklist.
+- [MMC ELM Reader compatibility](docs/mmc-elm-reader.md) documents the `GEN2` match, verified 0.256 Variant/Custom field map, protocol sequence, and hardware advisories.
+- [MMCodingWriter 2.3 inspection](docs/mmcodingwriter.md) covers the built-in editor, the Enigma detection and the difference between variant (`.kon`) and custom (`.cuf`) files.
+- [Decode and compare saved reports](tools/compare.html) locally. Open `tools/compare.html` with `tools/etacs.js` alongside it to decode all 40 Custom settings from a single report (or 50-char hex) or compare two reports. Run `node tools/etacs.test.cjs` to check the decoder and comparator with synthetic data.
 
-Android labels the first payload byte as byte 1. The browser comparison uses offset 0 for that same byte. Both exclude the two-byte `61 B2` prefix.
+Android's raw byte diff shows both 0-based and 1-based byte positions; the browser tool uses 0-based offsets after `61 B2`.
 
-The [historical browser planner](planner/index.html) has the 0.3.0 simulation and reference tables. It runs separately. The [previous Android source](https://github.com/Pnakotic/diamond-controller/tree/6ca883e49c005d8b8647eee0eeb618c19a414c61/android) remains available in Git history.
+The [historical browser planner](planner/index.html) has the 0.3.0 simulation and reference tables. It runs separately.
 
 ## Next steps
 
-1. Run the JVM tests and APK build. Compare the reconstruction with the archived APK before using a new build on a vehicle.
-2. Look for an explicit [GEN2 mirror field definition](docs/mmc-elm-reader.md#what-to-look-for-next) and compare independently labelled mirror settings on the same ETACS profile. The [validation plan](docs/etacs.md#how-to-establish-a-mirror-mapping) explains what would establish a candidate mapping.
-3. Require verified original settings, backup, recovery and read-back checks before offering any changes. Option or variant coding can reset customisations.
+1. Decode your saved 25-byte ASX report offline in [`tools/compare.html`](tools/compare.html) or Android's **Inspect saved file** to verify all 40 decoded Custom values match the car.
+2. Run **Read ETACS Variant + Custom** on the 2012 ASX (ignition ON, engine off), verify the 172 decoded Variant fields and ETACS DTCs, and save timestamped `.kon` and `.cuf` backups.
+3. Proceed to **Phase 2**: interactive Custom + Variant editor with `GEN2` safety warnings, mandatory backup gate, segmented ISO-TP writes (`3B B2` and `3B B0` with `27 01`/`27 02` SecurityAccess, `85 02` DTC suppression, `11 01` reboot), read-back verification, and one-tap restore.
 
 Keep vehicle identifiers, diagnostic logs, signing keys and configuration backups out of Git.
 

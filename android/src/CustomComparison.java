@@ -1,11 +1,13 @@
 package app.asx.adaptercheck;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class CustomComparison {
     private static final String MARKER = "\n\nETACS comparison\n";
-    // Accept the missing line break before 21B2 in 0.8.0 exports.
+    // Accept 0.8.0 (missing line break before 21B2), 0.8.1 ("undecoded"), and 0.9.0 decoded mirror lines.
     private static final Pattern RECORD = Pattern.compile(
             "(?m)^ETACS check · ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4})\n" +
             "Experimental · 620 → 504\n" +
@@ -13,9 +15,9 @@ final class CustomComparison {
             "Diagnostic version · 19\n" +
             "Software part · 8637A644-B\n" +
             "\n" +
-            "Custom data · 25 bytes\n" +
+            "Custom data · 25 bytes(?: \\(CRC [0-9A-F]{4}\\))?\n" +
             "([0-9A-F]{50})\n" +
-            "Mirror setting · undecoded\n" +
+            "Mirror setting · [^\n]+\n" +
             "\n" +
             "Diagnostic log\n" +
             "ATSH620  OK\n" +
@@ -28,6 +30,13 @@ final class CustomComparison {
             "1A9C  504 · 5A9C0104820013FF3A020338363337413634342D42\n" +
             "?21B2  504 · 61B2 · 25 bytes\n" +
             "21B2  504 · 61B2 · matched$");
+    private static final Pattern FLEX_PART = Pattern.compile("(?m)^ETACS profile matched · (8637[A-Z][0-9]{3})$");
+    private static final Pattern FLEX_SW = Pattern.compile("(?m)^Software part · (8637[A-Z][0-9]{3}(?:-[A-Z0-9]+)?)$");
+    private static final Pattern FLEX_DIAG = Pattern.compile("(?m)^Diagnostic version · ([0-9]+)$");
+    private static final Pattern FLEX_VARIANT = Pattern.compile("(?m)^Variant data · [0-9]+ bytes[^\n]*\n([0-9A-F]{80,256})$");
+    private static final Pattern FLEX_TRAILER = Pattern.compile("(?m)^Variant trailer · ([0-9A-F]{8})$");
+    private static final Pattern FLEX_CUSTOM = Pattern.compile("(?m)^Custom data · [0-9]+ bytes[^\n]*\n([0-9A-F]{16,128})$");
+
     private final String time, data;
 
     private CustomComparison(String time, String data) {
@@ -36,7 +45,7 @@ final class CustomComparison {
     }
 
     private static CustomComparison parse(String report) {
-        if (report.length() > 8192) return null;
+        if (report == null || report.length() > 16384) return null;
         String s = report.replace("\r\n", "\n").trim();
         if (s.indexOf("Custom data ·") != s.lastIndexOf("Custom data ·")
                 || s.indexOf("ETACS check ·") != s.lastIndexOf("ETACS check ·")) return null;
@@ -61,6 +70,64 @@ final class CustomComparison {
             if (!from.equals(to)) out.append("\nByte ").append(i / 2 + 1)
                     .append(" · ").append(from).append(" → ").append(to);
         }
-        return out.append("\nChanges alone cannot identify the mirror setting.").toString();
+        String decoded = EtacsCatalog.formatDiff(
+                EtacsCatalog.Bank.CUSTOM,
+                EtacsCatalog.parseHex(a.data),
+                EtacsCatalog.parseHex(b.data));
+        return out.append("\n\n").append(decoded).toString();
+    }
+
+    /**
+     * Loads a saved .kon (Variant), .cuf (Custom), or Diamond Controller text report into an offline Capture.
+     */
+    static Etacs.Capture loadSavedFile(byte[] rawBytes, String fileName) {
+        if (rawBytes == null || rawBytes.length == 0) {
+            throw new IllegalArgumentException("Empty file.");
+        }
+        String lower = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
+        if (CodingFile.looksLikeCodingFile(rawBytes)) {
+            CodingFile.Record rec = CodingFile.decode(rawBytes);
+            boolean isVariant = lower.endsWith(".kon")
+                    || (!lower.endsWith(".cuf") && rec.coding.length >= EtacsCatalog.MIN_VARIANT_BYTES);
+            String note = "Loaded " + (isVariant ? "Variant (.kon)" : "Custom (.cuf)")
+                    + (rec.crcValid ? " · CRC OK" : " · CRC mismatch (" + rec.declaredCrc + " vs " + rec.computedCrc + ")")
+                    + (rec.copiesMatch ? "" : " · primary/backup copies differ");
+            return new Etacs.Capture(
+                    rec.part,
+                    "",
+                    -1,
+                    rec.vin,
+                    isVariant ? rec.coding : null,
+                    null,
+                    isVariant ? null : rec.coding,
+                    null,
+                    note);
+        }
+        String text = new String(rawBytes, StandardCharsets.UTF_8).replace("\r\n", "\n");
+        String part = matchGroup(FLEX_PART, text);
+        String sw = matchGroup(FLEX_SW, text);
+        String diagStr = matchGroup(FLEX_DIAG, text);
+        int diag = diagStr.isEmpty() ? -1 : Integer.parseInt(diagStr);
+        String varHex = matchGroup(FLEX_VARIANT, text);
+        String trailerHex = matchGroup(FLEX_TRAILER, text);
+        String cusHex = matchGroup(FLEX_CUSTOM, text);
+        if (varHex.isEmpty() && cusHex.isEmpty()) {
+            throw new IllegalArgumentException("File is neither a valid .kon/.cuf backup nor an ETACS report.");
+        }
+        return new Etacs.Capture(
+                part.isEmpty() ? "8637A644" : part,
+                sw,
+                diag,
+                "",
+                varHex.isEmpty() ? null : EtacsCatalog.parseHex(varHex),
+                trailerHex.isEmpty() ? null : EtacsCatalog.parseHex(trailerHex),
+                cusHex.isEmpty() ? null : EtacsCatalog.parseHex(cusHex),
+                null,
+                "Loaded text report");
+    }
+
+    private static String matchGroup(Pattern p, String text) {
+        Matcher m = p.matcher(text);
+        return m.find() ? m.group(1) : "";
     }
 }
