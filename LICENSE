@@ -1,0 +1,18 @@
+SPDX-License-Identifier: LicenseRef-Apache-2.0-NC AND LicenseRef-MITNC-1.1
+
+Copyright (c) 2026 Pnakotic
+
+This repository is licensed under BOTH of the following licenses, and use,
+reproduction, modification, and distribution of this work requires compliance
+with the terms and conditions of both:
+
+1. Apache 2.0 + NO CLAUDE License (Apache-2.0-NC)
+   Full text: LICENSE-APACHE-2.0-NC
+   Upstream: https://github.com/ThomsenDrake/Apache-2.0-NC
+
+2. MIT + No Capture License (MITNC-1.1)
+   Full text: LICENSE-MITNC-1.1
+   Upstream: https://github.com/the-shop/mitnc
+
+See LICENSE-APACHE-2.0-NC and LICENSE-MITNC-1.1 for the full terms,
+exclusions, and disclaimers.
