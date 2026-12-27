@@ -4,15 +4,14 @@ cd "$(dirname "$0")"
 bt=${BT:-${ANDROID_HOME:-}/build-tools/35.0.0}
 platform=${PLATFORM:-${ANDROID_HOME:-}/platforms/android-35/android.jar}
 work=$(mktemp -d)
-mkdir -p "$work"/{classes,dex,tests}
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work"/{classes,dex}
 compile() { java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 "$@"; }
 ./test.sh
 compile -source 8 -target 8 -Xlint:-options -bootclasspath "$platform:$bt/core-lambda-stubs.jar" -d "$work/classes" src/*.java
 "$bt/d8" --min-api 23 --lib "$platform" --output "$work/dex" "$work"/classes/app/asx/adaptercheck/*.class
 "$bt/aapt2" compile --dir res -o "$work/res.zip"
-mkdir -p "$work/assets"
-cp ../planner/index.html "$work/assets/index.html"
-"$bt/aapt2" link -A "$work/assets" -I "$platform" --manifest AndroidManifest.xml -o "$work/base.apk" "$work/res.zip"
+"$bt/aapt2" link -I "$platform" --manifest AndroidManifest.xml -o "$work/base.apk" "$work/res.zip"
 zip -qj "$work/base.apk" "$work/dex/classes.dex"
 "$bt/zipalign" -f 4 "$work/base.apk" "$work/aligned.apk"
 key=${ASX_TEST_KEY:-$work/test.p12}
@@ -21,4 +20,4 @@ if [[ ! -e "$key" ]]; then
 fi
 "$bt/apksigner" sign --ks "$key" --ks-pass pass:android --out Diamond-Controller.apk "$work/aligned.apk"
 "$bt/apksigner" verify --verbose Diamond-Controller.apk
-"$bt/aapt" dump badging Diamond-Controller.apk | head -n 16
+"$bt/aapt" dump badging Diamond-Controller.apk | sed -n '1,16p'
