@@ -11,6 +11,7 @@ import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
@@ -23,7 +24,7 @@ import app.asx.adaptercheck.VehicleCheck.Mode;
 import java.util.*;
 
 public final class MainActivity extends Activity {
-    private static final String VERSION = "1.1.0";
+    private static final String VERSION = "1.1.1";
     private static final UUID SPP = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
     private static final int NAVY = 0xff102d3b, TEAL = 0xff006857, GRAY = 0xff465e68, MINT = 0xffdef2ed;
     private static final int AMBER_BG = 0xfffff3dc, AMBER_TEXT = 0xff8a4b00, RUST = 0xff9e321a, CARD_BG = 0xffffffff;
@@ -578,29 +579,78 @@ public final class MainActivity extends Activity {
                 .setMessage(msg.toString())
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton(isVariant ? "Write Variant" : "Write Custom", (d, w) -> {
-                    saveInternalAutoBackup();
                     startOrCancel(isVariant ? Mode.WRITE_VARIANT : Mode.WRITE_CUSTOM,
                             new VehicleCheck.WriteRequest(part, targetBytes));
                 })
                 .show();
     }
 
-    private void saveInternalAutoBackup() {
-        if (activeCapture == null || !activeCapture.hasCoding()) return;
+    private String savePreWriteAutoBackup(String vin, String part, EtacsCatalog.Bank bank, byte[] liveData) {
+        if (liveData == null || liveData.length == 0) return null;
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        String partTag = (part == null || part.isEmpty()) ? "ETACS" : part.trim().toUpperCase(Locale.ROOT);
+        boolean isVariant = bank == EtacsCatalog.Bank.VARIANT;
+        String ext = isVariant ? ".kon" : ".cuf";
+        String primaryName = "auto-" + partTag + "-" + stamp + ext;
+        String primaryPath = saveAutoBackupFile(primaryName, CodingFile.encode(vin, partTag, liveData));
+
+        if (isVariant) {
+            Etacs.Capture snap = activeCapture;
+            if (snap != null && snap.hasCustom()
+                    && (partTag.equals("ETACS") || snap.part.isEmpty() || partTag.equalsIgnoreCase(snap.part))) {
+                String cufName = "auto-" + partTag + "-" + stamp + ".cuf";
+                String cufPath = saveAutoBackupFile(cufName, CodingFile.encode(
+                        (vin != null && !vin.isEmpty()) ? vin : snap.vin, partTag, snap.customData));
+                if (primaryPath != null && cufPath != null) {
+                    return primaryPath + " + " + cufName;
+                }
+            }
+        }
+        return primaryPath;
+    }
+
+    private String saveAutoBackupFile(String fileName, byte[] data) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver cr = getContentResolver();
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            cv.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
+            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DiamondController");
+            cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri uri = null;
+            try {
+                uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri != null) {
+                    try (OutputStream out = cr.openOutputStream(uri)) {
+                        if (out == null) throw new IOException("Cannot open MediaStore stream");
+                        out.write(data);
+                    }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    cr.update(uri, done, null, null);
+                    return "Downloads/DiamondController/" + fileName;
+                }
+            } catch (IOException | RuntimeException e) {
+                if (uri != null) {
+                    try { cr.delete(uri, null, null); } catch (RuntimeException ignored) {}
+                }
+            }
+        }
+        try {
+            File extDir = getExternalFilesDir("backups");
+            if (extDir != null && (extDir.exists() || extDir.mkdirs())) {
+                writeBytes(new File(extDir, fileName), data);
+                return "Android/data/" + getPackageName() + "/files/backups/" + fileName;
+            }
+        } catch (IOException | RuntimeException ignored) {}
         try {
             File dir = new File(getFilesDir(), "backups");
-            if (!dir.exists()) dir.mkdirs();
-            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-            String partTag = activeCapture.part.isEmpty() ? "ETACS" : activeCapture.part;
-            if (activeCapture.hasVariant()) {
-                writeBytes(new File(dir, "auto-" + partTag + "-" + stamp + ".kon"),
-                        CodingFile.encode(activeCapture.vin, activeCapture.part, activeCapture.variantData));
+            if (dir.exists() || dir.mkdirs()) {
+                writeBytes(new File(dir, fileName), data);
+                return "internal/backups/" + fileName;
             }
-            if (activeCapture.hasCustom()) {
-                writeBytes(new File(dir, "auto-" + partTag + "-" + stamp + ".cuf"),
-                        CodingFile.encode(activeCapture.vin, activeCapture.part, activeCapture.customData));
-            }
-        } catch (IOException ignored) {}
+        } catch (IOException | RuntimeException ignored) {}
+        return null;
     }
 
     private static void writeBytes(File f, byte[] data) throws IOException {
@@ -1174,7 +1224,8 @@ public final class MainActivity extends Activity {
                     result = Probe.run(in, out, display, () -> cancelled).summary();
                 } else {
                     message(writeReq != null ? "Verifying safety gates & writing ETACS…" : "Checking adapter and reading vehicle…");
-                    VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled, writeReq, null);
+                    VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled, writeReq, null,
+                            MainActivity.this::savePreWriteAutoBackup);
                     result = check.run(mode);
                     cap = check.lastCapture();
                     outcome = check.lastWriteOutcome();

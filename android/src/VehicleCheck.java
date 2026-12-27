@@ -29,6 +29,7 @@ final class VehicleCheck {
     private final Probe.Cancellation cancel;
     private final WriteRequest writeRequest;
     private final Etacs.Sleeper sleeper;
+    private final Etacs.BackupSink backupSink;
     private final BitSet supported = new BitSet();
     private String current, source, heading;
     private boolean changed, atPrompt, partial;
@@ -41,17 +42,23 @@ final class VehicleCheck {
     }
 
     VehicleCheck(InputStream input, OutputStream output, Probe.Display display, Probe.Cancellation cancel) {
-        this(input, output, display, cancel, null, null);
+        this(input, output, display, cancel, null, null, null);
     }
 
     VehicleCheck(InputStream input, OutputStream output, Probe.Display display, Probe.Cancellation cancel,
                  WriteRequest writeRequest, Etacs.Sleeper sleeper) {
+        this(input, output, display, cancel, writeRequest, sleeper, null);
+    }
+
+    VehicleCheck(InputStream input, OutputStream output, Probe.Display display, Probe.Cancellation cancel,
+                 WriteRequest writeRequest, Etacs.Sleeper sleeper, Etacs.BackupSink backupSink) {
         this.input = input;
         this.output = output;
         this.display = display;
         this.cancel = cancel;
         this.writeRequest = writeRequest;
         this.sleeper = sleeper;
+        this.backupSink = backupSink;
     }
 
     Etacs.Capture lastCapture() { return capture; }
@@ -170,7 +177,7 @@ final class VehicleCheck {
         if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
             throw new Failure("Zero RPM and zero speed required. ETACS check skipped.");
 
-        Etacs etacs = new Etacs(this::query, this::queryCleanup, this::publish, sleeper);
+        Etacs etacs = new Etacs(this::query, this::queryCleanup, this::publish, sleeper, backupSink);
         String summary;
         if (mode == Mode.ETACS_FULL) {
             summary = etacs.runFull();
