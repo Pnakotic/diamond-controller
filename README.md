@@ -1,45 +1,119 @@
 # Diamond Controller
 
-Diamond Controller is an independent Android diagnostic and ETACS coding editor for a 2012 Mitsubishi ASX (unaffiliated with Mitsubishi Motors). It reads, decodes, backs up, edits, and safely writes all supported ETACS **Variant** (172 fields) and **Custom** (40 fields) settings for the `8637A640`–`8637A647` ETACS family over a Bluetooth Classic ELM327 adapter.
+[![CI](https://github.com/Pnakotic/diamond-controller/actions/workflows/ci.yml/badge.svg)](https://github.com/Pnakotic/diamond-controller/actions/workflows/ci.yml)
 
-## Android 1.0.1 (Full Custom & Variant ETACS Editor)
+**Diamond Controller** is a lightweight, zero-dependency Android diagnostic and **ETACS Variant & Custom coding editor** for Mitsubishi ASX / RVR / Outlander Sport vehicles using the `8637A640`–`8637A647` ETACS family. It communicates directly over a standard **Bluetooth Classic (SPP) ELM327** adapter — no Windows laptop, proprietary dongle, or third-party cloud service required.
 
-- **Full ETACS read & decode**: Opens extended session `10 92`, identifies module (`1A 87`), software (`1A 9C`), and VIN (`1A 90`), compares duplicate Variant (`21 B0`, preserving the 4-byte trailer) and Custom (`21 B2`) reads, and reads ETACS trouble codes (`18 00 FF 00`). Verified live on a 2012 EUR 4WD 1.8L DI-DC 6MT ASX (`8637A644-B`, diag version `19`, 50 Variant + 4 trailer bytes, 25 Custom bytes).
-- **Interactive Custom & Variant editor**: Tap any of the **40 Custom** or **172 Variant** setting cards to stage changes, search by keyword, filter to modified settings only, and view `GEN2` hardware/module advisories.
-- **Safe segmented ISO-TP writes & restore**:
-  - **Custom write (`3B B2`)**: Mandatory `.cuf` backup gate, staged diff confirmation, segmented ISO-TP TX (+ `ATCAF1` fallback), and automatic `21 B2` read-back verification.
-  - **Variant write (`3B B0`)**: Mandatory `.kon` + `.cuf` backup gate, `85 02` DTC suppression/re-enable (`finally`-guarded), `27 01`/`27 02` SecurityAccess, live 4-byte trailer preservation, `11 01` ETACS reboot, post-reboot reconnect + read-back, and an automatic prompt to restore your `.cuf` Custom backup afterward.
-  - **Safety gates**: Every write requires `0 RPM`, `0 km/h`, `11.5–15.5 V` battery voltage, live part-number and length verification, an automatic in-app snapshot backup, and one-tap **Restore backup (`.kon` / `.cuf`)** + **Clear ETACS trouble codes (`14 FF 00`)**.
-- [Build, test and verification instructions](android/README.md). Earlier archived APK: [0.8.1 upload](https://github.com/Pnakotic/diamond-controller/blob/794b0be22a9f5b552523ece649feeec09b0de8d6/Diamond-Controller-0.8.1.apk) on `recover-081`.
+Verified end-to-end on a 2012 EUR LHD 4WD 1.8L DI-DC 6MT Mitsubishi ASX (`8637A644` / `8637A644-B`, diagnostic version `19`), including full 172-field Variant & 40-field Custom decoding, CRC-16 `.kon`/`.cuf` backup export, and live Custom coding writes (`Auto fold mirror` → `Not Auto`).
 
-## Research and comparison
+---
 
-- [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, verified CAN/KWP2000 protocol, `.kon`/`.cuf` backups, and coding safety checklist.
-- [Decode and compare saved reports](tools/compare.html) locally. Open `tools/compare.html` with `tools/etacs.js` alongside it to decode all 40 Custom settings from a single report (or 50-char hex) or compare two reports. Run `node tools/etacs.test.cjs` to check the decoder and comparator with synthetic data.
+## Download & Requirements
 
-Android's raw byte diff shows both 0-based and 1-based byte positions; the browser tool uses 0-based offsets after `61 B2`.
+Download the latest CI-built APK and SHA-256 checksum from **[Releases (`v1.0.1`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
 
-## Safe field workflow
+- **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, ~78 KB native Java APK).
+- **Adapter**: Paired **Bluetooth Classic (SPP)** ELM327 v1.5 adapter supporting ISO 15765-4 CAN 11-bit / 500 kbit/s (`ATTP6`). *(BLE-only adapters are not supported.)*
+- **Vehicle state**: Parked safely, parking brake ON, **ignition ON**, **engine OFF** (`0 RPM`, `0 km/h`), and battery voltage between **11.5 V and 15.5 V**.
 
-1. Run **Read ETACS Variant + Custom** with parking brake on, ignition ON, and engine off.
-2. Tap **Save Variant backup (`.kon`)** and **Save Custom backup (`.cuf`)** and keep both files safe and out of Git.
-3. Start with a **Custom-only** change (for example, `Auto fold mirror` → `Not Auto` at Custom `B3 &0xF0`), confirm the staged diff, write via `3B B2`, and verify read-back + physical vehicle behaviour.
-4. For any **Variant** change, confirm both `.kon` and `.cuf` backups are saved first, expect ETACS to reboot (`11 01`), restore your `.cuf` Custom backup if reset, and check/clear ETACS DTCs afterward.
+---
 
-Keep vehicle identifiers, diagnostic logs, signing keys and configuration backups out of Git.
+## Supported ETACS Modules
 
-## Workshop references
+Diamond Controller verifies live module identification (`1A 87`) before reading or writing coding tables and strictly gates coding operations to the mapped family:
 
-References from the 2012 ASX workshop manual hosted by JDMFSM. Mitsubishi describes these functions using M.U.T.-III diagnostic equipment.
+`8637A640` · `8637A641` · `8637A642` · `8637A643` · **`8637A644`** *(verified on-car)* · `8637A645` · `8637A646` · `8637A647` · `8637A914` · `8637A915` · `8637A920`
 
-- [ETACS customisation table](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500250151600ENG.HTM)
-- [Data list](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500130051600ENG.HTM) and [diagnostic codes](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500110132200ENG.HTM)
-- [Mirror settings](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/51/html/M151102740179300ENG.HTM) and [coding precautions](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/00/html/M100101500178100ENG.HTM)
+Unsupported ETACS part numbers can still be identified (`Identify ETACS`) and checked for OBD-II engine data, but coding reads and writes are refused rather than guessing byte offsets.
+
+---
+
+## Features
+
+- **Full ETACS Read & Decode**: Opens extended KWP2000 session (`10 92`), reads module ID (`1A 87`), software (`1A 9C`), VIN (`1A 90`), duplicate **Variant** (`21 B0`, preserving the 4-byte trailer) and **Custom** (`21 B2`) payloads, and **ETACS DTCs** (`18 00 FF 00`).
+- **Interactive Custom & Variant Editor**:
+  - Decodes all **40 Custom** settings and **172 Variant** settings into searchable, tap-to-edit cards.
+  - Filter by keyword (e.g. `mirror`, `wiper`, `drl`, `lock`) or toggle **Show modified settings only**.
+  - Highlights `GEN2` hardware/module advisories inline before you stage a change.
+- **Safe Custom (`3B B2`) & Variant (`3B B0`) Writes**:
+  - Manual 8-byte ISO-TP multi-frame TX over ELM327 (with `ATCAF1` fallback on Custom and `7F xx 78` ResponsePending / `3E 02` handling).
+  - Variant writes pause CAN DTC storage (`85 02`), unlock KWP2000 SecurityAccess (`27 01`/`27 02`), preserve the live 4-byte trailer, re-enable DTC storage in `finally`, reboot ETACS (`11 01`), verify post-reboot read-back, and prompt to restore your `.cuf` Custom backup afterward.
+- **Standard `.kon` & `.cuf` Backups + Offline Mode**:
+  - Exports and imports standard 1,233-byte UTF-8 BOM Mitsubishi `.kon` (Variant) and `.cuf` (Custom) files with CRC-16/X25 (`0x8408`) verification, interoperable with MMCodingWriter / MUT Coding Mitsubishi.
+  - Inspect, edit, and compare saved `.kon`, `.cuf`, and `.txt` reports completely **offline** without Bluetooth.
+- **Engine OBD-II & DTC Tools**: Adapter verification (`Check adapter only`), 26-PID engine snapshot, sequential live data, Mode `03` stored emissions codes, and ETACS DTC read/clear (`18 00 FF 00` / `14 FF 00`).
+
+---
+
+## Built-In Safety Gates
+
+Every write path is guarded by multiple independent checks (verified by virtual-adapter JVM tests):
+
+| Safeguard | How it protects your vehicle |
+| --- | --- |
+| **Stationary & voltage gate** | Blocks all writes if engine `RPM != 0`, speed `!= 0`, ECU `7E8` missing, or battery `< 11.5 V` / `> 15.5 V`. |
+| **Mandatory backup gate** | Requires exporting `.cuf` before Custom writes and **both `.kon` and `.cuf`** before Variant writes, plus saves an automatic internal snapshot before every write. |
+| **Live identity & length check** | Re-reads `1A 87` and `21 B2`/`21 B0` immediately before writing; aborts on any part or payload-length mismatch. |
+| **Trailer preservation** | Slices and re-attaches the live 4-byte ETACS trailer untouched on every Variant (`3B B0`) write. |
+| **Staged diff confirmation** | Displays every modified setting (`Old → New`), raw byte changes, CRC-16, and `GEN2` warnings before transmitting. |
+| **Guaranteed DTC re-enable** | Variant write DTC suppression (`85 02 FF 00 02`) is always paired with re-enable (`85 02 FF 00 01`) in a `finally` block. |
+| **Read-back verification & restore** | Verifies written bytes via live read-back and validates CRC-16 + dual-copy integrity on every `.kon`/`.cuf` restore. |
+
+---
+
+## Safe Field Workflow
+
+1. **Read & back up**: Park safely (parking brake ON, ignition ON, engine OFF), run **Read ETACS Variant + Custom**, and save both **Variant (`.kon`)** and **Custom (`.cuf`)** backups. Keep backups, VINs, and logs private and out of Git.
+2. **Start with a Custom change**: Open the **Custom** tab, edit a setting (for example, `Auto fold mirror` at `B3 &0xF0` from `OPN/CLS Keyless` → `Not Auto` to stop automatic lock/unlock folding while keeping the cabin switch active), tap **Write Custom changes to car**, confirm the diff, and wait for read-back verification.
+3. **Variant changes**: Confirm both `.kon` and `.cuf` backups are saved first, review any `GEN2` hardware warnings, expect ETACS to reboot (`11 01`), and use the post-reboot prompt to restore your `.cuf` Custom backup if ETACS reset Custom settings.
+4. **Verify**: Check ETACS DTCs (clear transient coding DTCs via **Clear ETACS trouble codes** if needed) and test the physical vehicle function.
+
+---
+
+## Repository Layout & Building from Source
+
+```text
+android/   Zero-dependency Java 8 Android app (src/, res/, test/, build.sh, test.sh)
+docs/      Technical ETACS protocol, field tables, .kon/.cuf format, and field notes
+tools/     Offline browser Custom decoder & report comparator (compare.html, etacs.js)
+.github/   GitHub Actions CI and automated Release APK workflows
+```
+
+### Build & test locally (Linux)
+
+Requires **JDK 17 or 21**, **`zip`**, **Node.js**, and **Android SDK Platform 35 + Build Tools 35.0.0** (`ANDROID_HOME` set).
+
+```sh
+# Run pure-JVM unit & virtual-adapter tests (no hardware or Android SDK needed)
+./android/test.sh
+
+# Run JVM tests, compile, dex, align, sign, and verify android/Diamond-Controller.apk
+./android/build.sh
+
+# Run offline browser decoder/comparator tests
+node tools/etacs.test.cjs
+```
+
+See [`android/README.md`](android/README.md) for signing-key (`ASX_TEST_KEY`) and device testing details.
+
+---
+
+## Documentation & References
+
+- **[ETACS Technical Reference & Field Notes](docs/etacs.md)** — supported hardware, complete 40-field Custom table, Variant overview, CAN/KWP2000/ISO-TP wire protocol, NRC codes, `.kon`/`.cuf` byte layout, and recovery checklist.
+- **[Android Build & Device Guide](android/README.md)** — build instructions and on-device verification checklist.
+- **[Offline Browser Decoder & Comparator](tools/compare.html)** — open locally alongside [`tools/etacs.js`](tools/etacs.js) to decode all 40 Custom settings from a saved report or 50-char hex string, or diff two reports.
+- **2012 Mitsubishi ASX Workshop Manual (JDMFSM)**:
+  - [ETACS customisation table](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500250151600ENG.HTM)
+  - [M.U.T.-III data list](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500130051600ENG.HTM) & [ETACS diagnostic codes](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500110132200ENG.HTM)
+  - [Mirror settings](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/51/html/M151102740179300ENG.HTM) & [coding precautions](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/00/html/M100101500178100ENG.HTM)
+
+---
 
 ## License & Disclaimer
 
 Licensed under [`Apache-2.0-NC`](LICENSE-APACHE-2.0-NC) **and** [`MITNC-1.1`](LICENSE-MITNC-1.1) (`SPDX-License-Identifier: LicenseRef-Apache-2.0-NC AND LicenseRef-MITNC-1.1`; see [`LICENSE`](LICENSE)).
 
-This project was largely **AI-assisted / vibe-coded** and validated with automated JVM tests and on-vehicle testing on a 2012 Mitsubishi ASX (`8637A644-B`). Diamond Controller is provided **as-is, without warranty of any kind**. Writing configuration bytes to vehicle ECUs carries risk; inspect the code, always keep verified `.kon` and `.cuf` backups, and use at your own risk.
+This project was largely **AI-assisted / vibe-coded** and validated with automated JVM tests and on-vehicle testing on a 2012 Mitsubishi ASX (`8637A644-B`). Diamond Controller is unaffiliated with Mitsubishi Motors and is provided **as-is, without warranty of any kind**. Writing configuration bytes to vehicle ECUs carries risk; inspect the code, always keep verified `.kon` and `.cuf` backups, and use at your own risk.
 
 Mitsubishi, ASX, RVR, Outlander, ETACS, and M.U.T.-III are trademarks of Mitsubishi Motors Corporation. ELM327 is a trademark of Elm Electronics. All other trademarks belong to their respective owners.
