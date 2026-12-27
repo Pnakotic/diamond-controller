@@ -37,6 +37,9 @@ final class EtacsDtc {
             return new Result(false, "ETACS trouble codes unavailable.", Collections.emptyList());
         }
         String upper = hexPayload.toUpperCase(Locale.ROOT);
+        if (!upper.matches("[0-9A-F]+")) {
+            return new Result(false, "Invalid ETACS trouble code reply.", Collections.emptyList());
+        }
         if (upper.startsWith("7F18")) {
             return new Result(false, "ETACS declined trouble code read (" + upper + ").", Collections.emptyList());
         }

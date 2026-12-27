@@ -43,15 +43,45 @@ check(mirrorDiff.length === 1 && mirrorDiff[0].name === 'Auto fold mirror'
   && mirrorDiff[0].beforeLabel === 'OPN/CLS Keyless' && mirrorDiff[0].afterLabel === 'Not Auto',
   'Decoded mirror diff failed');
 
+// Support full v1.1 Variant+Custom reports, other catalog parts (e.g. 8637A645), and post-write reports
+const fullV11 = [
+  'Diamond Controller 1.1.0',
+  'Variant and Custom reads verified. No changes made.',
+  'Experimental · 620 → 504',
+  'ETACS profile matched · 8637A645',
+  'Diagnostic version · 21',
+  'Software part · 8637A645-A',
+  'Variant data · 50 bytes (CRC 1234)',
+  '86'.repeat(50),
+  'Variant trailer · AABBCCDD',
+  'Custom data · 25 bytes (CRC 5678)',
+  keylessHex,
+].join('\n');
+check(decodeCustom(fullV11).find(f => f.name === 'Auto fold mirror').label === 'OPN/CLS Keyless',
+  'Full v1.1 multi-part report decode failed');
+
+const postWrite = [
+  'Diamond Controller 1.1.0',
+  'Custom coding written and verified by read-back.',
+  'Experimental · 620 → 504',
+  'ETACS profile matched · 8637A645',
+  'Diagnostic version · 21',
+  'Software part · 8637A645-A',
+  'Custom data · 25 bytes (CRC 0000)',
+  zero,
+].join('\n');
+const postDiff = compareDecoded(fullV11, postWrite);
+check(postDiff.length === 1 && postDiff[0].name === 'Auto fold mirror', 'Post-write report compare failed');
+
 for (const bad of [
   '', a + '\n' + b, a.replace('Two matching reads.', 'Mismatch.'),
   a.replace('620', '621'), a.replace('504', '505'),
-  a.replace('A644', 'A645'), a.replace('19', '20'), a.replace('-B', '-C'),
+  a.replace('A644', 'A322'), a.replace('version · 19', 'version · XX'), a.replace('8637A644-B', 'BAD-SW'),
   a.replace('25 bytes', '24 bytes'), report(zero.slice(2)), report(zero + '00'),
   report('61B2' + zero), report('GG' + zero.slice(2)), a + '\n' + zero
 ]) {
   let rejected = false;
   try { compare(a, bad); } catch (e) { rejected = e instanceof Error; }
-  check(rejected, 'Invalid report accepted');
+  check(rejected, 'Invalid report accepted: ' + bad.slice(0, 40));
 }
 console.log('ETACS comparison and decode tests passed.');

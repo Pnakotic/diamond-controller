@@ -15,9 +15,16 @@ compile -source 8 -target 8 -Xlint:-options -bootclasspath "$platform:$bt/core-l
 zip -qj "$work/base.apk" "$work/dex/classes.dex"
 "$bt/zipalign" -f 4 "$work/base.apk" "$work/aligned.apk"
 key=${ASX_TEST_KEY:-$work/test.p12}
+store_pass=${ASX_STORE_PASS:-android}
+key_pass=${ASX_KEY_PASS:-$store_pass}
+key_alias=${ASX_KEY_ALIAS:-test}
 if [[ ! -e "$key" ]]; then
-    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Diamond Controller Local Test"
+    keytool -genkeypair -keystore "$key" -storepass "$store_pass" -keypass "$key_pass" -alias "$key_alias" -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Diamond Controller Local Test"
 fi
-"$bt/apksigner" sign --ks "$key" --ks-pass pass:android --out Diamond-Controller.apk "$work/aligned.apk"
+sign_args=(--ks "$key" --ks-pass "pass:$store_pass" --key-pass "pass:$key_pass")
+if [[ -n "${ASX_KEY_ALIAS:-}" ]]; then
+    sign_args+=(--ks-key-alias "$ASX_KEY_ALIAS")
+fi
+"$bt/apksigner" sign "${sign_args[@]}" --out Diamond-Controller.apk "$work/aligned.apk"
 "$bt/apksigner" verify --verbose Diamond-Controller.apk
 "$bt/aapt" dump badging Diamond-Controller.apk | sed -n '1,16p'

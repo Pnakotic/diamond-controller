@@ -20,7 +20,7 @@ final class VehicleCheck {
 
     private static final double MIN_WRITE_VOLTS = 11.5;
     private static final double MAX_WRITE_VOLTS = 15.5;
-    private static final String[] SETUP = {"ATD", "ATM0", "ATTP6", "ATCAF1", "ATH1"};
+    private static final String[] SETUP = {"ATD", "ATE0", "ATM0", "ATTP6", "ATCAF1", "ATH1"};
     private static final String[] PAGES = {"0100","0120","0140","0160","0180","01A0","01C0","01E0"};
     private static final Parameter[] LIVE = {Parameter.MODULE, Parameter.RPM, Parameter.COOLANT, Parameter.SPEED};
     private final InputStream input;
@@ -65,7 +65,16 @@ final class VehicleCheck {
 
     private String query(String command) throws IOException {
         if (cancel.cancelled()) throw new InterruptedIOException();
-        current = command;
+        return exchange(command);
+    }
+
+    private String queryCleanup(String command) throws IOException {
+        if (!atPrompt) throw new InterruptedIOException();
+        return exchange(command);
+    }
+
+    private String exchange(String command) throws IOException {
+        current = command.startsWith("2702") ? "2702" : command;
         atPrompt = false;
         output.write((command + "\r").getBytes(StandardCharsets.US_ASCII));
         output.flush();
@@ -161,7 +170,7 @@ final class VehicleCheck {
         if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
             throw new Failure("Zero RPM and zero speed required. ETACS check skipped.");
 
-        Etacs etacs = new Etacs(this::query, this::publish, sleeper);
+        Etacs etacs = new Etacs(this::query, this::queryCleanup, this::publish, sleeper);
         String summary;
         if (mode == Mode.ETACS_FULL) {
             summary = etacs.runFull();

@@ -46,6 +46,11 @@ const Etacs = (() => {
     {byte: 22, mask: 0x0F, name: 'Rear wiper(linked reverse gear)', values: {0: 'Enable(R wip.ON)', 1: 'Enable(R/F wip.)', 15: 'Cannot select'}},
   ];
 
+  const SUPPORTED_PARTS = new Set([
+    '8637A640', '8637A641', '8637A642', '8637A643', '8637A644',
+    '8637A645', '8637A646', '8637A647', '8637A914', '8637A915', '8637A920'
+  ]);
+
   function parse(report) {
     const lines = report.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim());
     function field(prefix, expected) {
@@ -53,29 +58,47 @@ const Etacs = (() => {
       if (matches.length !== 1 || !expected.test(matches[0])) {
         throw new Error('Missing, duplicate or unexpected field — ' + prefix);
       }
+      return matches[0];
     }
-    const hasOldOk = lines.some(line => /^Two matching reads\. No changes made\.$/.test(line));
-    const hasFullOk = lines.some(line => /^Variant and Custom reads verified\. No changes made\.$/.test(line));
-    if (!hasOldOk && !hasFullOk) {
-      throw new Error('Missing, duplicate or unexpected field — Two matching reads');
+    const statusOk = lines.some(line =>
+      /^(Two matching reads\. No changes made\.|Variant and Custom reads verified\. No changes made\.|Partial ETACS coding read\. No changes made\.|Custom coding written and verified by read-back\.|Custom coding accepted \(7B B2\).*|Variant written.*ETACS rebooted.*|ETACS already has these (Custom|Variant) settings\. No write needed\.)$/.test(line)
+    );
+    if (!statusOk) {
+      throw new Error('Missing, duplicate or unexpected field — verified read/write status');
     }
     field('Experimental', /^Experimental\s*·\s*620\s*→\s*504$/);
-    field('ETACS profile', /^ETACS profile matched\s*·\s*8637A644$/);
-    field('Diagnostic version', /^Diagnostic version\s*·\s*19$/);
-    field('Software part', /^Software part\s*·\s*8637A644-B$/);
-    field('Custom data', /^Custom data\s*·\s*25 bytes(?:\s*\(CRC [0-9A-F]{4}\))?$/i);
+    const partLine = field('ETACS profile', /^ETACS profile matched\s*·\s*(8637[A-Z][0-9]{3})$/);
+    const part = partLine.match(/(8637[A-Z][0-9]{3})$/)[1];
+    if (!SUPPORTED_PARTS.has(part)) {
+      throw new Error('Unsupported ETACS part — ' + part);
+    }
+    field('Diagnostic version', /^Diagnostic version\s*·\s*[0-9]{1,5}$/);
+    field('Software part', /^Software part\s*·\s*(8637[A-Z][0-9]{3}(?:-[A-Z0-9]+)?|unavailable)$/);
+    const customHeader = field('Custom data', /^Custom data\s*·\s*([0-9]+) bytes(?:\s*\(CRC [0-9A-F]{4}\))?$/i);
+    const declaredBytes = parseInt(customHeader.match(/([0-9]+) bytes/i)[1], 10);
+    if (declaredBytes < 8 || declaredBytes > 64) {
+      throw new Error('Unexpected Custom byte length — ' + declaredBytes);
+    }
     const start = lines.findIndex(line => line.startsWith('Custom data'));
     const hex = lines[start + 1] || '';
-    if (!/^[\da-f]{50}$/i.test(hex) ||
-        lines.filter(line => /^[\da-f]{50}$/i.test(line)).length !== 1) {
-      throw new Error('Expected exactly one 25-byte hex line after Custom data.');
+    const hexPattern = new RegExp('^[\\da-f]{' + (declaredBytes * 2) + '}$', 'i');
+    if (!hexPattern.test(hex)) {
+      throw new Error('Expected a ' + declaredBytes + '-byte hex line immediately after Custom data.');
+    }
+    const strayHex = lines.some((line, idx) =>
+      idx !== start + 1
+      && /^[\da-f]{16,}$/i.test(line)
+      && !(idx > 0 && lines[idx - 1].startsWith('Variant data'))
+    );
+    if (strayHex) {
+      throw new Error('Unexpected extra raw hex line in report.');
     }
     return hex.match(/../g).map(pair => parseInt(pair, 16));
   }
 
   function parseHexOrReport(input) {
     const compact = String(input || '').replace(/\s+/g, '');
-    if (/^[\da-f]{50}$/i.test(compact)) {
+    if (/^[\da-f]{16,128}$/i.test(compact) && compact.length % 2 === 0) {
       return compact.match(/../g).map(pair => parseInt(pair, 16));
     }
     return parse(String(input || ''));
@@ -104,6 +127,9 @@ const Etacs = (() => {
   function compare(before, after) {
     const a = parse(before);
     const b = parse(after);
+    if (a.length !== b.length) {
+      throw new Error('Custom payload lengths differ (' + a.length + ' vs ' + b.length + ' bytes).');
+    }
     const hex = n => n.toString(16).toUpperCase().padStart(2, '0');
     const changes = [];
     a.forEach((value, offset) => {
