@@ -62,6 +62,7 @@ final class Etacs {
         "ATSH620", "ATCRA504", "ATCFC1", "ATFCSH620", "ATFCSD30000A", "ATFCSM1"
     };
     private final Exchange link;
+    private final Exchange cleanupLink;
     private final Probe.Display display;
     private final Sleeper sleeper;
     private final StringBuilder log = new StringBuilder();
@@ -70,11 +71,16 @@ final class Etacs {
     private WriteOutcome writeOutcome;
 
     Etacs(Exchange link, Probe.Display display) {
-        this(link, display, Thread::sleep);
+        this(link, link, display, Thread::sleep);
     }
 
     Etacs(Exchange link, Probe.Display display, Sleeper sleeper) {
+        this(link, link, display, sleeper);
+    }
+
+    Etacs(Exchange link, Exchange cleanupLink, Probe.Display display, Sleeper sleeper) {
         this.link = link;
+        this.cleanupLink = cleanupLink == null ? link : cleanupLink;
         this.display = display;
         this.sleeper = sleeper == null ? Thread::sleep : sleeper;
     }
@@ -97,15 +103,34 @@ final class Etacs {
     }
 
     private String send(String command) throws IOException {
+        return sendWith(link, command);
+    }
+
+    private String sendWith(Exchange ex, String command) throws IOException {
         log.append(command);
         show();
-        String reply = link.query(command);
+        String reply = ex.query(command);
         log.append("  ");
         return reply;
     }
 
+    private boolean sendExpectOk(Exchange ex, String command) throws IOException {
+        String reply = sendWith(ex, command);
+        boolean ok = "OK".equals(reply);
+        log.append(ok ? "OK\n" : (reply.isEmpty() ? "(empty)\n" : reply + "\n"));
+        return ok;
+    }
+
+    private void logAtReply(String reply) {
+        log.append("OK".equals(reply) ? "OK\n" : (reply.isEmpty() ? "(empty)\n" : reply + "\n"));
+    }
+
     private String read(String command) throws IOException {
-        String raw = send(command);
+        return readWith(link, command);
+    }
+
+    private String readWith(Exchange ex, String command) throws IOException {
+        String raw = sendWith(ex, command);
         try {
             String reply = IsoTp.assemble(raw, "504", command);
             if (reply == null) log.append("No reply from 504\n");
@@ -127,7 +152,7 @@ final class Etacs {
             else if (command.startsWith("1A") && reply.startsWith("5A" + command.substring(2))
                     && reply.length() <= 44) return reply;
             else log.append("Unexpected service or length\n");
-        } catch (IllegalArgumentException ex) {
+        } catch (IllegalArgumentException exn) {
             log.append(raw.matches("\\?|CAN ERROR|UNABLE TO CONNECT") ? raw : "Invalid or incomplete CAN frames")
                .append('\n');
         }
@@ -159,21 +184,20 @@ final class Etacs {
             log.append("OK\n");
         }
         if (allowLong) {
-            String al = send("ATAL");
-            log.append("OK".equals(al) ? "OK\n" : al + "\n");
+            logAtReply(send("ATAL"));
         }
         return null;
     }
 
-    private void restoreEtacsFilter() throws IOException {
+    private boolean restoreEtacsFilter(boolean cleanup) throws IOException {
+        Exchange ex = cleanup ? cleanupLink : link;
+        boolean ok = true;
         for (String cmd : SETUP) {
-            send(cmd);
-            log.append("OK\n");
+            ok &= sendExpectOk(ex, cmd);
         }
-        send("ATCAF1");
-        log.append("OK\n");
-        send("ATSTFF");
-        log.append("OK\n");
+        ok &= sendExpectOk(ex, "ATCAF1");
+        logAtReply(sendWith(ex, "ATSTFF"));
+        return ok;
     }
 
     private boolean openExtendedSession() throws IOException {
@@ -191,7 +215,7 @@ final class Etacs {
 
     private void closeExtendedSession() {
         try {
-            String closed = read("1081");
+            String closed = readWith(cleanupLink, "1081");
             if (closed != null) log.append("504 · ").append(closed).append('\n');
         } catch (IOException ignored) {
             log.append("Session close skipped\n");
@@ -383,8 +407,7 @@ final class Etacs {
         }
         String setupError = setupChannel(true);
         if (setupError != null) return finishWrite(false, false, false, setupError, null);
-        send("ATSTFF");
-        log.append("OK\n");
+        logAtReply(send("ATSTFF"));
 
         boolean extendedSession = false;
         try {
@@ -482,8 +505,7 @@ final class Etacs {
         }
         String setupError = setupChannel(true);
         if (setupError != null) return finishWrite(false, false, false, setupError, null);
-        send("ATSTFF");
-        log.append("OK\n");
+        logAtReply(send("ATSTFF"));
 
         boolean extendedSession = false;
         boolean dtcDisabled = false;
@@ -544,8 +566,11 @@ final class Etacs {
             }
 
             // Disable DTC storage across CAN buses while writing Variant.
-            setDtcStorage(false);
             dtcDisabled = true;
+            if (!setDtcStorage(false, false)) {
+                return finishWrite(false, false, false,
+                        "Adapter rejected CAN header/filter setup during DTC suppression. Nothing written.", null);
+            }
 
             if (!openExtendedSession()) {
                 return finishWrite(false, false, false, "ETACS did not re-open session 10 92 before SecurityAccess. Nothing written.", null);
@@ -577,7 +602,7 @@ final class Etacs {
             }
 
             // Re-enable DTC storage before rebooting ETACS.
-            setDtcStorage(true);
+            setDtcStorage(true, false);
             dtcDisabled = false;
 
             pause(50L);
@@ -635,7 +660,7 @@ final class Etacs {
         } finally {
             if (dtcDisabled) {
                 try {
-                    setDtcStorage(true);
+                    setDtcStorage(true, true);
                 } catch (IOException ignored) {
                     log.append("Warning: could not re-enable DTC storage\n");
                 }
@@ -650,8 +675,7 @@ final class Etacs {
     String clearDtcs() throws IOException {
         String setupError = setupChannel(true);
         if (setupError != null) return setupError;
-        send("ATSTFF");
-        log.append("OK\n");
+        logAtReply(send("ATSTFF"));
 
         boolean extendedSession = false;
         try {
@@ -705,26 +729,29 @@ final class Etacs {
         return summary.toString();
     }
 
-    private void setDtcStorage(boolean enable) throws IOException {
+    private boolean setDtcStorage(boolean enable, boolean cleanup) throws IOException {
+        Exchange ex = cleanup ? cleanupLink : link;
         String cmd = enable ? "8502FF0001" : "8502FF0002";
         log.append(enable ? "Enabling DTC storage\n" : "Disabling DTC storage\n");
-        send("ATSH7DF");
-        log.append("OK\n");
-        send("ATCRA001");
-        log.append("OK\n");
-        send(cmd);
-        log.append("sent\n");
-        pause(1000L);
+        boolean ok = true;
+        ok &= sendExpectOk(ex, "ATSH7DF");
+        ok &= sendExpectOk(ex, "ATCRA001");
+        if (ok || enable) {
+            sendWith(ex, cmd);
+            log.append("sent\n");
+            pause(1000L);
+        }
 
-        send("ATSH01C");
-        log.append("OK\n");
-        send("ATCRA001");
-        log.append("OK\n");
-        send(cmd);
-        log.append("sent\n");
-        pause(1000L);
+        boolean ok2 = sendExpectOk(ex, "ATSH01C");
+        ok2 &= sendExpectOk(ex, "ATCRA001");
+        if (ok2 || enable) {
+            sendWith(ex, cmd);
+            log.append("sent\n");
+            pause(1000L);
+        }
 
-        restoreEtacsFilter();
+        boolean restored = restoreEtacsFilter(cleanup);
+        return ok && ok2 && restored;
     }
 
     private boolean unlock(int family) throws IOException {
@@ -735,7 +762,7 @@ final class Etacs {
         try {
             seedReply = IsoTp.assemble(seedRaw, "504", "2701");
         } catch (IllegalArgumentException ex) {
-            seedReply = IsoTp.parseRawReply(seedRaw, "504");
+            seedReply = IsoTp.parseRawReply(seedRaw, "504", "2701");
         }
         if (seedReply == null || !seedReply.startsWith("6701") || seedReply.length() < 12) {
             log.append("Seed rejected").append(formatNrc(seedReply)).append('\n');
@@ -747,12 +774,13 @@ final class Etacs {
 
         log.append("2702  ");
         show();
-        String keyRaw = link.query("2702" + keyHex);
+        String keyCmd = "2702" + keyHex;
+        String keyRaw = link.query(keyCmd);
         String keyReply;
         try {
-            keyReply = IsoTp.assemble(keyRaw, "504", "2702" + keyHex);
+            keyReply = IsoTp.assemble(keyRaw, "504", keyCmd);
         } catch (IllegalArgumentException ex) {
-            keyReply = IsoTp.parseRawReply(keyRaw, "504");
+            keyReply = IsoTp.parseRawReply(keyRaw, "504", keyCmd);
         }
         boolean granted = keyReply != null && keyReply.startsWith("6702")
                 && keyReply.length() >= 6 && keyReply.substring(4, 6).equals("34");
@@ -764,36 +792,36 @@ final class Etacs {
         List<String> frames = IsoTp.segmentFrames(payload);
         String answer = null;
         try {
-            send("ATAT0");
-            log.append("OK\n");
-            send("ATCAF0");
-            log.append("OK\n");
-            send("ATST03");
-            log.append("OK\n");
-            send("ATR0");
-            log.append("OK\n");
+            logAtReply(send("ATAT0"));
+            if (!sendExpectOk(link, "ATCAF0")) {
+                log.append("Segmented TX aborted: adapter rejected ATCAF0\n");
+            } else {
+                logAtReply(send("ATST03"));
+                if (!sendExpectOk(link, "ATR0")) {
+                    log.append("Segmented TX aborted: adapter rejected ATR0\n");
+                } else {
+                    send(frames.get(0));
+                    log.append("FF\n");
+                    pause(10L);
+                    for (int i = 1; i < frames.size(); i++) {
+                        send(frames.get(i));
+                        log.append("CF").append(i).append('\n');
+                    }
 
-            send(frames.get(0));
-            log.append("FF\n");
-            pause(10L);
-            for (int i = 1; i < frames.size(); i++) {
-                send(frames.get(i));
-                log.append("CF").append(i).append('\n');
-            }
-
-            String atr1Raw = send("ATR1");
-            log.append("OK\n");
-            answer = IsoTp.parseRawReply(atr1Raw, "504");
-            if (answer == null || IsoTp.isPending(answer)) {
-                send("ATST73");
-                log.append("OK\n");
-                for (int tries = 0; tries < 6 && (answer == null || IsoTp.isPending(answer)); tries++) {
-                    String pingRaw = send("023E02");
-                    String parsed = IsoTp.parseRawReply(pingRaw, "504");
-                    log.append(parsed == null ? "waiting\n" : parsed + "\n");
-                    if (parsed != null && !IsoTp.isPending(parsed)) {
-                        answer = parsed;
-                        break;
+                    String atr1Raw = send("ATR1");
+                    log.append("OK\n");
+                    answer = IsoTp.parseRawReply(atr1Raw, "504", "ATR1");
+                    if (answer == null || IsoTp.isPending(answer)) {
+                        logAtReply(send("ATST73"));
+                        for (int tries = 0; tries < 6 && (answer == null || IsoTp.isPending(answer)); tries++) {
+                            String pingRaw = send("023E02");
+                            String parsed = IsoTp.parseRawReply(pingRaw, "504", "023E02");
+                            log.append(parsed == null ? "waiting\n" : parsed + "\n");
+                            if (parsed != null && !IsoTp.isPending(parsed)) {
+                                answer = parsed;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -805,11 +833,11 @@ final class Etacs {
             log.append("Retrying write with CAN auto-format\n");
             String hex = EtacsCatalog.toHex(payload);
             String raw = send(hex);
-            answer = IsoTp.parseRawReply(raw, "504");
+            answer = IsoTp.parseRawReply(raw, "504", hex);
             if (IsoTp.isPending(answer)) {
                 for (int tries = 0; tries < 6 && (answer == null || IsoTp.isPending(answer)); tries++) {
                     String pingRaw = send("3E02");
-                    String parsed = IsoTp.parseRawReply(pingRaw, "504");
+                    String parsed = IsoTp.parseRawReply(pingRaw, "504", "3E02");
                     log.append(parsed == null ? "waiting\n" : parsed + "\n");
                     if (parsed != null && !IsoTp.isPending(parsed)) {
                         answer = parsed;
@@ -826,7 +854,7 @@ final class Etacs {
     private void restoreFormatting() {
         for (String cmd : new String[]{"ATAT1", "ATFCSM1", "ATCAF1", "ATR1", "ATSTFF"}) {
             try {
-                link.query(cmd);
+                cleanupLink.query(cmd);
             } catch (IOException ignored) {}
         }
     }
@@ -841,11 +869,15 @@ final class Etacs {
     private static String formatNrc(String reply) {
         if (reply == null || reply.length() < 6 || !reply.startsWith("7F")) return "";
         String nrc = reply.substring(4, 6).toUpperCase(Locale.ROOT);
-        if (nrc.equals("31")) return " (NRC 0x31: value not supported by ETACS)";
+        if (nrc.equals("11")) return " (NRC 0x11: service not supported)";
+        if (nrc.equals("12")) return " (NRC 0x12: sub-function not supported)";
+        if (nrc.equals("13")) return " (NRC 0x13: incorrect message length)";
         if (nrc.equals("22")) return " (NRC 0x22: conditions not correct)";
+        if (nrc.equals("31")) return " (NRC 0x31: value not supported by ETACS)";
         if (nrc.equals("33")) return " (NRC 0x33: security access denied)";
         if (nrc.equals("35")) return " (NRC 0x35: invalid key)";
         if (nrc.equals("36")) return " (NRC 0x36: exceeded attempts)";
+        if (nrc.equals("37")) return " (NRC 0x37: required time delay not expired)";
         return " (NRC 0x" + nrc + ")";
     }
 }

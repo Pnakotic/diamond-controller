@@ -19,7 +19,7 @@ public final class VehicleTest {
     private static final String VARIANT_EDITED =
             "86180303000100086B0000000000000000000000000020000000000000000000000000000000000000000000000000000000";
     private static final String VARIANT_TRAILER = "AABBCCDD";
-    private static final String INIT = "ELM327 v1.5>OBDII>AUTO>12.4V>OK>OK>OK>OK>OK>6>7E806410000180000>";
+    private static final String INIT = "ELM327 v1.5>OBDII>AUTO>12.4V>OK>OK>OK>OK>OK>OK>6>7E806410000180000>";
     private static final String PARK = INIT + "7E804410C0000>7E803410D00>";
     private static final String SETUP = PARK + "OK>OK>OK>OK>OK>OK>";
     private static final String SETUP_FULL = SETUP + "OK>";
@@ -33,14 +33,18 @@ public final class VehicleTest {
     private Etacs.WriteOutcome writeOutcome;
 
     private VehicleTest(Mode mode, String input) {
-        this(mode, input, null);
+        this(mode, input, null, () -> false);
     }
 
     private VehicleTest(Mode mode, String input, VehicleCheck.WriteRequest writeReq) {
+        this(mode, input, writeReq, () -> false);
+    }
+
+    private VehicleTest(Mode mode, String input, VehicleCheck.WriteRequest writeReq, Probe.Cancellation cancel) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         VehicleCheck check = new VehicleCheck(
                 new ByteArrayInputStream(input.getBytes(StandardCharsets.US_ASCII)),
-                out, text -> report = text, () -> false, writeReq, NO_SLEEP);
+                out, text -> report = text, cancel, writeReq, NO_SLEEP);
         summary = check.run(mode);
         capture = check.lastCapture();
         writeOutcome = check.lastWriteOutcome();
@@ -77,7 +81,7 @@ public final class VehicleTest {
         assert ok.summary.equals("Two matching reads. No changes made.") : ok.summary;
         assert ok.report.contains(DATA) && ok.report.contains("OPN/CLS Keyless") : ok.report;
         assert ok.capture != null && ok.capture.hasCustom() && !ok.capture.hasVariant();
-        assert ok.commands.equals("ATI\rAT@1\rATDP\rATRV\rATD\rATM0\rATTP6\rATCAF1\rATH1\rATDPN\r"
+        assert ok.commands.equals("ATI\rAT@1\rATDP\rATRV\rATD\rATE0\rATM0\rATTP6\rATCAF1\rATH1\rATDPN\r"
             + "0100\r010C\r010D\rATSH620\rATCRA504\rATCFC1\rATFCSH620\rATFCSD30000A\rATFCSM1\r"
             + "1A87\r1A9C\r21B2\r21B2\rATD\r") : ok.commands;
         assert CustomComparison.supported(ok.report) : ok.report;
@@ -389,6 +393,122 @@ public final class VehicleTest {
         ProbeTest.simulate("+CONNECTING<<>? >ATI\rELM327 v1.5>OBD>AUTO>12.4V>",
                 "ATI\rAT@1\rATDP\rATRV\r");
         assert ProbeTest.simulate("ELM327>OBD>ATI ELM327>", "ATI\rAT@1\rATDP\r").outcome == Probe.Outcome.ORDER;
-        System.out.println("All Phase 1 & Phase 2 ETACS read/write/security/safety checks passed");
+
+        // 18. v1.1.0 audit regression tests
+        // 18a. Echo-enabled parseRawReply & inline ResponsePending IsoTp.assemble
+        assert "7BB0".equals(IsoTp.parseRawReply("023E02\r504027BB0", "504", "023E02"));
+        assert IsoTp.isPending(IsoTp.parseRawReply("023E02\r504037F3B78", "504", "023E02"));
+        assert "7BB2".equals(IsoTp.parseRawReply("3BB2" + DATA_NOT_AUTO + "\r504027BB2", "504", "3BB2" + DATA_NOT_AUTO));
+        assert "54FF00".equals(IsoTp.assemble("504037F1478\r5040354FF00", "504", "14FF00"));
+
+        // 18b. Variant write with echoed 023E02 polling line succeeds
+        String varEchoPollInput = varWriteInput.replace(
+                "OK>" + singleFrame("7BB0") + ">",
+                "OK>023E02\r" + singleFrame("7BB0") + ">");
+        VehicleTest vwEcho = new VehicleTest(Mode.WRITE_VARIANT, varEchoPollInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwEcho.writeOutcome != null && vwEcho.writeOutcome.ok && vwEcho.writeOutcome.wrote : vwEcho.summary;
+
+        // 18c. Custom ATCAF1 fallback with echoed 3BB2 command succeeds
+        String customEchoFallbackInput = customFallbackInput.replace(
+                RESTORE_FMT_OK + singleFrame("7BB2") + ">",
+                RESTORE_FMT_OK + "3BB2" + DATA_NOT_AUTO + "\r" + singleFrame("7BB2") + ">");
+        VehicleTest cwEchoFallback = new VehicleTest(Mode.WRITE_CUSTOM, customEchoFallbackInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwEchoFallback.writeOutcome != null && cwEchoFallback.writeOutcome.ok && cwEchoFallback.writeOutcome.wrote
+                : cwEchoFallback.summary;
+
+        // 18d. Adapter rejecting ATCAF0 aborts raw segmented Variant TX without sending 10383BB0 or rebooting
+        String varBadCaf0Input = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply
+                + DTC_TOGGLE_OK
+                + singleFrame("5092") + ">"
+                + singleFrame("670100010002") + ">"
+                + singleFrame("670234") + ">"
+                + "OK>?>" // ATAT0 OK, ATCAF0 rejected with ?
+                + RESTORE_FMT_OK
+                + variantReply // read-back unchanged
+                + DTC_TOGGLE_OK // finally re-enables DTC storage
+                + singleFrame("5081") + ">OK>";
+        VehicleTest vwBadCaf0 = new VehicleTest(Mode.WRITE_VARIANT, varBadCaf0Input,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwBadCaf0.writeOutcome != null && !vwBadCaf0.writeOutcome.ok && !vwBadCaf0.writeOutcome.wrote;
+        assert !vwBadCaf0.commands.contains("10383BB0") && !vwBadCaf0.commands.contains("1101\r");
+        assert vwBadCaf0.commands.contains("8502FF0001\r");
+
+        // 18e. Adapter rejecting ATSH7DF during DTC suppression aborts before SecurityAccess
+        String varBadDtcHeader = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply
+                + "?>OK>OK>OK>NO DATA>OK>OK>OK>OK>OK>OK>OK>OK>" // ATSH7DF fails, ATSH01C runs, restore filter OK
+                + DTC_TOGGLE_OK // finally re-enables DTC storage
+                + singleFrame("5081") + ">OK>";
+        VehicleTest vwBadDtc = new VehicleTest(Mode.WRITE_VARIANT, varBadDtcHeader,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwBadDtc.writeOutcome != null && !vwBadDtc.writeOutcome.ok && !vwBadDtc.writeOutcome.wrote;
+        assert !vwBadDtc.commands.contains("2701\r") && vwBadDtc.commands.contains("8502FF0001\r");
+
+        // 18f. Disconnect during 2702 SecurityAccess key must NOT leak key in error summary
+        String varDropOnKey = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply
+                + DTC_TOGGLE_OK
+                + singleFrame("5092") + ">"
+                + singleFrame("670100010002") + ">"
+                + "50403"; // truncated EOF during 2702 reply
+        VehicleTest vwDropKey = new VehicleTest(Mode.WRITE_VARIANT, varDropOnKey,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwDropKey.summary.contains("at 2702.") : vwDropKey.summary;
+        assert !vwDropKey.summary.contains("278B2810") && !vwDropKey.report.contains("278B2810") : vwDropKey.summary;
+
+        // 18g. Soft cancellation after DTC suppression still re-enables DTC storage in finally
+        final boolean[] softCancel = {false};
+        String varSoftCancelInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply
+                + DTC_TOGGLE_OK
+                + DTC_TOGGLE_OK // finally re-enables DTC storage despite softCancel=true
+                + singleFrame("5081") + ">";
+        ByteArrayOutputStream scOut = new ByteArrayOutputStream();
+        VehicleCheck scCheck = new VehicleCheck(
+                new ByteArrayInputStream(varSoftCancelInput.getBytes(StandardCharsets.US_ASCII)),
+                new FilterOutputStream(scOut) {
+                    private final StringBuilder seen = new StringBuilder();
+                    @Override public void write(byte[] b, int off, int len) throws IOException {
+                        out.write(b, off, len);
+                        seen.append(new String(b, off, len, StandardCharsets.US_ASCII));
+                        if (!softCancel[0] && seen.toString().contains("8502FF0002\r")
+                                && seen.toString().endsWith("ATSTFF\r")) {
+                            softCancel[0] = true;
+                        }
+                    }
+                },
+                text -> {}, () -> softCancel[0],
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)),
+                NO_SLEEP);
+        String scSummary = scCheck.run(Mode.WRITE_VARIANT);
+        String scCmds = new String(scOut.toByteArray(), StandardCharsets.US_ASCII);
+        assert scSummary.equals("Check cancelled.") : scSummary;
+        assert scCmds.contains("8502FF0002\r") && scCmds.contains("8502FF0001\r") : scCmds;
+        assert !scCmds.contains("2701\r");
+
+        // 18h. Defensive codec edge cases (non-hex DTC, oversized VIN, oversized diag version)
+        assert !EtacsDtc.decodePayload("58ZZ").ok;
+        assert !EtacsDtc.decodePayload("5801GG0080").ok;
+        String hugeVin = new String(new char[100]).replace('\0', 'A');
+        byte[] hugeVinKon = CodingFile.encode(hugeVin, "8637A644", EtacsCatalog.parseHex(VARIANT_DATA));
+        CodingFile.Record hugeVinRec = CodingFile.decode(hugeVinKon);
+        assert hugeVinRec.crcValid && hugeVinRec.copiesMatch && hugeVinRec.part.equals("8637A644");
+        Etacs.Capture badDiag = CustomComparison.loadSavedFile(
+                full.report.replace("Diagnostic version · 19", "Diagnostic version · 999999999999")
+                        .getBytes(StandardCharsets.UTF_8), "report.txt");
+        assert badDiag.diagVersion == -1 && badDiag.hasVariant();
+
+        System.out.println("All Phase 1, Phase 2 & v1.1.0 audit checks passed");
     }
 }

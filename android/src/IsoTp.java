@@ -37,6 +37,17 @@ final class IsoTp {
                     if (expected < 16 || expected > 1024) throw new IllegalArgumentException();
                     start = 4;
                 }
+            } else if (expected == 6 && data.length() == 6 && isPending(data.toString())) {
+                data.setLength(0);
+                expected = 0;
+                sequence = 1;
+                if (pci > 0 && pci < 8) expected = pci * 2;
+                else {
+                    if (pci < 0x10 || pci > 0x12 || hex.length() != 16) throw new IllegalArgumentException();
+                    expected = Integer.parseInt(hex.substring(1, 4), 16) * 2;
+                    if (expected < 16 || expected > 1024) throw new IllegalArgumentException();
+                    start = 4;
+                }
             } else if (data.length() == expected || pci != 0x20 + (sequence++ % 16)) {
                 throw new IllegalArgumentException();
             }
@@ -89,23 +100,35 @@ final class IsoTp {
 
     /**
      * Parses a raw single-frame CAN reply returned under ATCAF0 (with or without the 3-char CAN header).
-     * Skips TesterPresent (7E 02) echoes and ResponsePending (7F xx 78) frames when a final reply follows.
+     * Skips echoed requests, TesterPresent (3E/7E) frames, and ResponsePending (7F xx 78) frames when a final reply follows.
      * Returns null if no frame is present, or "7Fxx78" if only ResponsePending was seen.
      */
     static String parseRawReply(String raw, String source) {
+        return parseRawReply(raw, source, null);
+    }
+
+    static String parseRawReply(String raw, String source, String request) {
         if (raw == null) return null;
+        String srcClean = source == null ? "" : source.replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+        String reqClean = request == null ? "" : request.replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
         String pending = null;
         for (String line : raw.toUpperCase(Locale.ROOT).split("[\\r\\n]+")) {
             String s = line.replaceAll("\\s+", "")
                     .replace(">", "")
                     .replace("SEARCHING...", "")
                     .replace("SEARCHING", "");
+            if (!reqClean.isEmpty()) {
+                if (s.equals(reqClean)) continue;
+                if (s.startsWith(reqClean) && (srcClean.isEmpty() || !s.startsWith(srcClean))) {
+                    s = s.substring(reqClean.length());
+                }
+            }
             if (s.isEmpty() || s.equals("OK") || s.equals("NODATA") || s.equals("STOPPED")
                     || s.equals("?") || s.contains("ERROR") || s.contains("UNABLE")) {
                 continue;
             }
-            if (source != null && s.startsWith(source) && s.length() >= 7) {
-                s = s.substring(source.length());
+            if (!srcClean.isEmpty() && s.startsWith(srcClean) && s.length() >= srcClean.length() + 4) {
+                s = s.substring(srcClean.length());
             }
             if (s.length() == 17 && s.startsWith("8")) s = s.substring(1);
             if (!s.matches("[0-9A-F]+") || s.length() < 4 || s.length() % 2 != 0) continue;
@@ -116,7 +139,9 @@ final class IsoTp {
             } else {
                 body = s;
             }
-            if (body.startsWith("7E02") || body.equals("7E")) continue;
+            if (body.startsWith("7E02") || body.equals("7E") || body.startsWith("3E02") || body.equals("3E")) {
+                continue;
+            }
             if (body.length() >= 6 && body.startsWith("7F") && body.substring(4, 6).equals("78")) {
                 pending = body.substring(0, 6);
                 continue;

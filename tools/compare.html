@@ -19,12 +19,12 @@ pre{background:#102d3b;color:#e0fff8}
 </style>
 <strong>Diamond Controller · Offline decoder &amp; comparison</strong>
 <h1>Decode &amp; Compare ETACS reads</h1>
-<p>Paste a complete English Diamond Controller report (or a raw 50-hex-character Custom payload) for module <code>8637A644</code> to decode all 40 Custom settings locally, or paste two reports to see both setting-level and byte-level differences.</p>
+<p>Paste a complete English Diamond Controller report (or a raw Custom hex payload) for a supported ETACS module (<code>8637A640</code>–<code>8637A647</code>, <code>8637A914</code>/<code>915</code>/<code>920</code>) to decode Custom settings locally, or paste two reports to see both setting-level and byte-level differences.</p>
 <section>
 <label>Before (or single report to decode)<textarea id="before" rows="10" autocomplete="off" spellcheck="false"></textarea></label>
 <label>After<textarea id="after" rows="10" autocomplete="off" spellcheck="false"></textarea></label>
 </section>
-<button id="decode">Decode Before (40 Custom settings)</button><button id="compare">Compare 25 bytes</button><button id="clear">Clear both</button>
+<button id="decode">Decode Before (40 Custom settings)</button><button id="compare">Compare Custom bytes</button><button id="clear">Clear both</button>
 <pre id="result" role="status">Waiting for a report.</pre>
 <p>Offsets start at byte 0 after <code>61 B2</code> (Android 1-based byte = offset + 1). Bit 0 is the least significant bit. This page sends nothing and saves no reports.</p>
 <script src="etacs.js"></script>

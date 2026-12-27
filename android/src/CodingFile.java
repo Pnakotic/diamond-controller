@@ -53,14 +53,14 @@ final class CodingFile {
         out[0] = (byte) 0xEF;
         out[1] = (byte) 0xBB;
         out[2] = (byte) 0xBF;
-        writeAscii(out, VIN_OFFSET, vin == null ? "" : vin.trim().toUpperCase(Locale.ROOT));
-        writeAscii(out, YEAR_OFFSET, modelYearCode(vin));
-        writeAscii(out, DATE_OFFSET, new SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.ROOT).format(new Date()));
-        writeAscii(out, MARK_OFFSET, MARK_VALUE);
-        writeAscii(out, PART_OFFSET, part == null ? "" : part.trim().toUpperCase(Locale.ROOT));
-        writeAscii(out, CODING_OFFSET, hex);
-        writeAscii(out, CODING_COPY_OFFSET, hex);
-        writeAscii(out, CRC_OFFSET, crc16(hex));
+        writeAscii(out, VIN_OFFSET, YEAR_OFFSET - VIN_OFFSET - 1, vin == null ? "" : vin.trim().toUpperCase(Locale.ROOT));
+        writeAscii(out, YEAR_OFFSET, DATE_OFFSET - YEAR_OFFSET - 1, modelYearCode(vin));
+        writeAscii(out, DATE_OFFSET, MARK_OFFSET - DATE_OFFSET - 1, new SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.ROOT).format(new Date()));
+        writeAscii(out, MARK_OFFSET, PART_OFFSET - MARK_OFFSET - 1, MARK_VALUE);
+        writeAscii(out, PART_OFFSET, CODING_OFFSET - PART_OFFSET - 1, part == null ? "" : part.trim().toUpperCase(Locale.ROOT));
+        writeAscii(out, CODING_OFFSET, CODING_COPY_OFFSET - CODING_OFFSET, hex);
+        writeAscii(out, CODING_COPY_OFFSET, CRC_OFFSET - CODING_COPY_OFFSET, hex);
+        writeAscii(out, CRC_OFFSET, 4, crc16(hex));
         return out;
     }
 
@@ -132,9 +132,10 @@ final class CodingFile {
         return out.toString().trim();
     }
 
-    private static void writeAscii(byte[] dst, int offset, String value) {
+    private static void writeAscii(byte[] dst, int offset, int maxLen, String value) {
         if (value == null) return;
-        for (int i = 0; i < value.length() && offset + i < dst.length; i++) {
+        int limit = Math.min(value.length(), Math.max(0, maxLen));
+        for (int i = 0; i < limit && offset + i < dst.length; i++) {
             dst[offset + i] = (byte) value.charAt(i);
         }
     }

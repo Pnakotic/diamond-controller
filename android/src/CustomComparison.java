@@ -32,7 +32,7 @@ final class CustomComparison {
             "21B2  504 · 61B2 · matched$");
     private static final Pattern FLEX_PART = Pattern.compile("(?m)^ETACS profile matched · (8637[A-Z][0-9]{3})$");
     private static final Pattern FLEX_SW = Pattern.compile("(?m)^Software part · (8637[A-Z][0-9]{3}(?:-[A-Z0-9]+)?)$");
-    private static final Pattern FLEX_DIAG = Pattern.compile("(?m)^Diagnostic version · ([0-9]+)$");
+    private static final Pattern FLEX_DIAG = Pattern.compile("(?m)^Diagnostic version · ([0-9]{1,5})$");
     private static final Pattern FLEX_VARIANT = Pattern.compile("(?m)^Variant data · [0-9]+ bytes[^\n]*\n([0-9A-F]{80,256})$");
     private static final Pattern FLEX_TRAILER = Pattern.compile("(?m)^Variant trailer · ([0-9A-F]{8})$");
     private static final Pattern FLEX_CUSTOM = Pattern.compile("(?m)^Custom data · [0-9]+ bytes[^\n]*\n([0-9A-F]{16,128})$");

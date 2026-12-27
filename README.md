@@ -10,7 +10,7 @@ Verified end-to-end on a 2012 EUR LHD 4WD 1.8L DI-DC 6MT Mitsubishi ASX (`8637A6
 
 ## Download & Requirements
 
-Download the latest CI-built APK and SHA-256 checksum from **[Releases (`v1.0.1`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
+Download the latest CI-built APK and SHA-256 checksum from **[Releases (`v1.1.0`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
 
 - **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, ~78 KB native Java APK).
 - **Adapter**: Paired **Bluetooth Classic (SPP)** ELM327 v1.5 adapter supporting ISO 15765-4 CAN 11-bit / 500 kbit/s (`ATTP6`). *(BLE-only adapters are not supported.)*
