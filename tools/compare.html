@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
-<title>Compare ETACS reads · Diamond Controller</title>
+<title>Decode &amp; Compare ETACS reads · Diamond Controller</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0 auto;padding:clamp(16px,5vw,56px);max-width:980px;background:#f4f8f9;color:#102d3b;font:1rem/1.55 system-ui,sans-serif}
@@ -11,40 +11,65 @@ h1{margin:.25rem 0;font-size:clamp(1.7rem,5vw,2.4rem)}
 strong{color:#006857}
 section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:1em}
 label{font-weight:600}
-textarea,pre{font: .95rem/1.5 monospace;padding:1em;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:.6em}
+textarea,pre{font:.95rem/1.5 monospace;padding:1em;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:.6em}
 textarea{display:block;width:100%;margin-top:.4em;border:1px solid #728891;resize:vertical}
 button{margin:1rem .5rem 0 0;padding:.75em 1.25em;background:#006857;color:white;border:0;border-radius:.6em;font:inherit;cursor:pointer}
 button+button{background:#deefeb;color:#004b40}
 pre{background:#102d3b;color:#e0fff8}
 </style>
-<strong>Diamond Controller · Offline comparison</strong>
-<h1>Compare ETACS reads</h1>
-<p>Paste two complete English reports from the same ASX with module 8637A644, software 8637A644-B and diagnostic version 19. Each report must say that two reads matched.</p>
+<strong>Diamond Controller · Offline decoder &amp; comparison</strong>
+<h1>Decode &amp; Compare ETACS reads</h1>
+<p>Paste a complete English Diamond Controller report (or a raw 50-hex-character Custom payload) for module <code>8637A644</code> to decode all 40 Custom settings locally, or paste two reports to see both setting-level and byte-level differences.</p>
 <section>
-<label>Before<textarea id="before" rows="10" autocomplete="off" spellcheck="false"></textarea></label>
+<label>Before (or single report to decode)<textarea id="before" rows="10" autocomplete="off" spellcheck="false"></textarea></label>
 <label>After<textarea id="after" rows="10" autocomplete="off" spellcheck="false"></textarea></label>
 </section>
-<button id="compare">Compare 25 bytes</button><button id="clear">Clear both</button>
-<pre id="result" role="status">Waiting for two reports.</pre>
-<p>Offsets start at byte 0 after 61 B2. Bit 0 is the least significant bit. A difference alone cannot identify the mirror setting. This page sends nothing and saves no reports.</p>
+<button id="decode">Decode Before (40 Custom settings)</button><button id="compare">Compare 25 bytes</button><button id="clear">Clear both</button>
+<pre id="result" role="status">Waiting for a report.</pre>
+<p>Offsets start at byte 0 after <code>61 B2</code> (Android 1-based byte = offset + 1). Bit 0 is the least significant bit. This page sends nothing and saves no reports.</p>
 <script src="etacs.js"></script>
 <script>
 const byId = id => document.getElementById(id);
 const result = byId('result');
-function reset() { result.textContent = 'Waiting for two reports.'; }
+function reset() { result.textContent = 'Waiting for a report.'; }
 for (const id of ['before', 'after']) byId(id).oninput = reset;
 byId('clear').onclick = () => {
   byId('before').value = byId('after').value = '';
   reset();
   byId('before').focus();
 };
+byId('decode').onclick = () => {
+  try {
+    const items = Etacs.decodeCustom(byId('before').value);
+    result.textContent = items.map(item =>
+      item.name + '  =  ' + item.label +
+      '  [B' + item.byte + ' &0x' + item.mask.toString(16).toUpperCase().padStart(2, '0') +
+      ' = 0x' + item.code.toString(16).toUpperCase() + ']'
+    ).join('\n');
+  } catch (error) {
+    result.textContent = error.message;
+  }
+};
 byId('compare').onclick = () => {
   try {
-    const changes = Etacs.compare(byId('before').value, byId('after').value);
-    result.textContent = changes.length ? changes.map(c =>
+    const raw = Etacs.compare(byId('before').value, byId('after').value);
+    if (!raw.length) {
+      result.textContent = 'All 25 bytes match. No change observed.';
+      return;
+    }
+    const decoded = Etacs.compareDecoded(byId('before').value, byId('after').value);
+    const parts = [];
+    if (decoded.length) {
+      parts.push('Decoded setting changes (' + decoded.length + '):\n' + decoded.map(d =>
+        d.name + ' · ' + d.beforeLabel + ' → ' + d.afterLabel +
+        ' [B' + d.byte + ' &0x' + d.mask.toString(16).toUpperCase().padStart(2, '0') + ']'
+      ).join('\n'));
+    }
+    parts.push('Raw byte changes (' + raw.length + '):\n' + raw.map(c =>
       'Byte ' + c.offset + '   ' + c.before + ' → ' + c.after +
       '   XOR ' + c.xor + '   Changed bits ' + c.bits.join(', ')
-    ).join('\n') : 'All 25 bytes match. No change observed.';
+    ).join('\n'));
+    result.textContent = parts.join('\n\n');
   } catch (error) {
     result.textContent = error.message;
   }

@@ -6,7 +6,7 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 
 final class VehicleCheck {
-    enum Mode { ADAPTER, SNAPSHOT, LIVE, CODES, ETACS, CUSTOM }
+    enum Mode { ADAPTER, SNAPSHOT, LIVE, CODES, ETACS, CUSTOM, ETACS_FULL }
 
     private static final String[] SETUP = {"ATD", "ATM0", "ATTP6", "ATCAF1", "ATH1"};
     private static final String[] PAGES = {"0100","0120","0140","0160","0180","01A0","01C0","01E0"};
@@ -18,6 +18,7 @@ final class VehicleCheck {
     private final BitSet supported = new BitSet();
     private String current, source, heading;
     private boolean changed, atPrompt, partial;
+    private Etacs.Capture capture;
 
     private static final class Failure extends IOException {
         Failure(String message) { super(message); }
@@ -29,6 +30,8 @@ final class VehicleCheck {
         this.display = display;
         this.cancel = cancel;
     }
+
+    Etacs.Capture lastCapture() { return capture; }
 
     static String timestamp() {
         return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).format(new Date());
@@ -93,8 +96,8 @@ final class VehicleCheck {
         }
         heading += "  ·  CAN 11/500  ·  ECU " + source;
         if (first.size() > 1) heading += "\nResponders " + first.keySet();
-        if (mode == Mode.ETACS || mode == Mode.CUSTOM)
-            return checkEtacs(bitmap(first.get(source)), mode == Mode.CUSTOM);
+        if (mode == Mode.ETACS || mode == Mode.CUSTOM || mode == Mode.ETACS_FULL)
+            return checkEtacs(bitmap(first.get(source)), mode);
         if (mode == Mode.CODES) {
             String codes = StoredCodes.decode(query("03"), source);
             publish("Stored codes · " + timestamp() + "\n" + codes);
@@ -104,14 +107,17 @@ final class VehicleCheck {
         return readValues(mode);
     }
 
-    private String checkEtacs(BitSet first, boolean custom) throws IOException {
+    private String checkEtacs(BitSet first, Mode mode) throws IOException {
         heading = heading.replace("ECU " + source, "OBD " + source) + "\nETACS check · " + timestamp();
         publish("Checking engine and road speed…");
         if (!"7E8".equals(source) || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid))
             throw new Failure("Expected ASX engine response missing. ETACS check skipped.");
         if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
             throw new Failure("Zero RPM and zero speed required. ETACS check skipped.");
-        return new Etacs(this::query, this::publish).run(custom);
+        Etacs etacs = new Etacs(this::query, this::publish);
+        String summary = mode == Mode.ETACS_FULL ? etacs.runFull() : etacs.run(mode == Mode.CUSTOM);
+        capture = etacs.capture();
+        return summary;
     }
 
     private Map<String,String> read(String command, int count) throws IOException {

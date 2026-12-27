@@ -56,11 +56,20 @@ for group in rules["generations"]:
 PY
 ```
 
-## What to look for next
+## Verified findings from release 0.256
 
-1. Search the feature and field-note files for `mirror`, `fold`, `зеркал` and `складыв`. Keep the enclosing JSON path, identifier, option labels and any generation restrictions together. Look up matching identifiers in the compatibility rules.
-2. Distinguish the equipment capability from the **Custom** preference. Compare the candidate labels with the [ASX workshop options](etacs.md#asx-etacs-field-notes). The desired behaviour is **Not Auto** with the cabin switch retained.
-3. If an explicit field definition appears, record its units, numbering convention and applicable profile. Android byte 1 equals browser offset 0. Do not infer a value from the order of options in a menu.
-4. Validate any candidate with [independent labelled observations](etacs.md#how-to-establish-a-mirror-mapping). No vehicle write or change to Diamond Controller's profile checks follows from this finding.
+Inspection of the public release `0.256` APK (`SHA-256 ef357ff2ce39157a775d15deeaab4cd86aecc2209878d599881e59d54e3577f6`, kept outside Git) located the explicit ETACS coding tables and ELM327 CAN protocol for the `8637A640`–`8637A647` family (which directly includes `8637A644`):
+
+- **Custom coding (`21 B2` → `61 B2`)**: 40 nibble-packed fields across zero-based bytes `0..22` (masks `0x0F` and `0xF0`; value `15` / `0xF` = `Cannot select`). **Auto fold mirror** maps to zero-based `byte[3]` high nibble (`0xF0`, Android byte 4): `0 = Not Auto`, `1 = Open Vehicle SPD`, `2 = Open/Close by IG`, `3 = OPN/CLS Keyless`, `15 = Cannot select`.
+- **Variant coding (`21 B0` → `61 B0`)**: 172 bit-packed fields across bytes `0..40` (minimum 40 data bytes, followed by a 4-byte trailer preserved untouched on write; bytes `7..8` store 16-bit big-endian `Tire circumference` in mm). Mirror capability fields sit at `byte[19]` mask `0x04` (`Auto fold mirror`: `0 = SPD/Not present`, `1 = Keyless/KOS`) and `byte[22]` mask `0x20` (`Fold mirror`: `0 = Disable`, `1 = Enable`).
+- **Session & DTC commands (`620` → `504`)**: Extended session `10 92` (close with `10 81`), VIN `1A 90`, Variant `21 B0`, Custom `21 B2`, and ETACS trouble codes `18 00 FF 00` → `58 <count> [hi lo status]*`.
+- **Backup file format**: Standard 1,233-byte UTF-8 BOM fixed-offset `.kon` (Variant) / `.cuf` (Custom) format with duplicated uppercase ASCII hex payloads and a trailing CRC-16/X25 (`0x8408`).
+- **`GEN2` (`8637A644`) advisories**: `assets/etacs_compat.json` flags hardware/module dependencies (e.g. `ESS` on early ABS modules may log `U1417`, dimming DRL requires a dimmer relay/circuit, `RLS` auto-lamp/wiper modes require a windshield rain/light sensor, `AFS`/`leveler`/`remote-start` require physical hardware, and `KOS` walk-away lock targets later `8637B...` units).
+
+## What to verify next
+
+1. Decode the saved 2012 ASX Custom report offline in [the browser tool](../tools/compare.html) or the Android app's **Inspect saved file** action and confirm all 40 decoded Custom fields match the vehicle's observed behaviour (including `byte[3]` high nibble for **Auto fold mirror**).
+2. Run a read-only **Read ETACS Variant + Custom** session on the vehicle with ignition ON and engine off to capture and back up both `.kon` (Variant) and `.cuf` (Custom) files and verify the 172 decoded Variant fields and ETACS DTCs before enabling Phase 2 writes.
+3. Remember that writing Variant coding (`3B B0`) requires SecurityAccess (`27 01`/`27 02`), DTC suppression (`85 02`), trailer preservation, and an ETACS reboot (`11 01`), and resets Custom coding inside ETACS.
 
 Keep the APK, extracted third-party files and vehicle exports local. Record only the relevant observations and their provenance here.
