@@ -9,6 +9,7 @@ import java.util.Locale;
 final class Etacs {
     interface Exchange { String query(String command) throws IOException; }
     interface Sleeper { void pause(long ms) throws InterruptedException; }
+    interface BackupSink { String savePreWrite(String vin, String part, EtacsCatalog.Bank bank, byte[] liveData); }
 
     static final class Capture {
         final String part;
@@ -65,28 +66,44 @@ final class Etacs {
     private final Exchange cleanupLink;
     private final Probe.Display display;
     private final Sleeper sleeper;
+    private final BackupSink backupSink;
     private final StringBuilder log = new StringBuilder();
     private String result = "Identification pending", mirror = "unread";
     private Capture capture;
     private WriteOutcome writeOutcome;
 
     Etacs(Exchange link, Probe.Display display) {
-        this(link, link, display, Thread::sleep);
+        this(link, link, display, Thread::sleep, null);
     }
 
     Etacs(Exchange link, Probe.Display display, Sleeper sleeper) {
-        this(link, link, display, sleeper);
+        this(link, link, display, sleeper, null);
     }
 
     Etacs(Exchange link, Exchange cleanupLink, Probe.Display display, Sleeper sleeper) {
+        this(link, cleanupLink, display, sleeper, null);
+    }
+
+    Etacs(Exchange link, Exchange cleanupLink, Probe.Display display, Sleeper sleeper, BackupSink backupSink) {
         this.link = link;
         this.cleanupLink = cleanupLink == null ? link : cleanupLink;
         this.display = display;
         this.sleeper = sleeper == null ? Thread::sleep : sleeper;
+        this.backupSink = backupSink;
     }
 
     Capture capture() { return capture; }
     WriteOutcome writeOutcome() { return writeOutcome; }
+
+    private void recordPreWriteBackup(String vin, String part, EtacsCatalog.Bank bank, byte[] liveData) {
+        if (backupSink == null || liveData == null || liveData.length == 0) return;
+        String saved = backupSink.savePreWrite(vin, part, bank, Arrays.copyOf(liveData, liveData.length));
+        if (saved != null && !saved.isEmpty()) {
+            log.append("Auto-backup saved · ").append(saved).append('\n');
+        } else {
+            log.append("Auto-backup warning · could not save automatic backup\n");
+        }
+    }
 
     private void pause(long ms) throws IOException {
         try {
@@ -456,6 +473,8 @@ final class Etacs {
                 return finishWrite(true, false, false, "ETACS already has these Custom settings. No write needed.", same);
             }
 
+            recordPreWriteBackup(vin, partNo, EtacsCatalog.Bank.CUSTOM, fresh);
+
             byte[] message = join(new byte[]{0x3B, (byte) 0xB2}, targetCustom);
             log.append("Writing Custom · ").append(targetCustom.length)
                .append(" bytes (CRC ").append(CodingFile.crc16(EtacsCatalog.toHex(targetCustom))).append(")\n");
@@ -556,14 +575,16 @@ final class Etacs {
                         "Variant length mismatch (unit has " + Math.max(0, freshWhole.length - 4)
                                 + " data bytes, staged has " + targetVariant.length + "). Nothing written.", null);
             }
+            byte[] freshData = Arrays.copyOf(freshWhole, freshWhole.length - 4);
             byte[] liveTrailer = Arrays.copyOfRange(freshWhole, freshWhole.length - 4, freshWhole.length);
             byte[] desiredWhole = join(targetVariant, liveTrailer);
             if (Arrays.equals(freshWhole, desiredWhole)) {
-                byte[] freshData = Arrays.copyOf(freshWhole, freshWhole.length - 4);
                 Capture same = new Capture(partNo, swPart, diagVersion, vin, freshData, liveTrailer, null, null, "Live Variant (unchanged)");
                 result = formatCaptureSummary(result, freshData, liveTrailer, new byte[0], null);
                 return finishWrite(true, false, false, "ETACS already has these Variant settings. No write needed.", same);
             }
+
+            recordPreWriteBackup(vin, partNo, EtacsCatalog.Bank.VARIANT, freshData);
 
             // Disable DTC storage across CAN buses while writing Variant.
             dtcDisabled = true;

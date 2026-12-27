@@ -509,6 +509,43 @@ public final class VehicleTest {
                         .getBytes(StandardCharsets.UTF_8), "report.txt");
         assert badDiag.diagVersion == -1 && badDiag.hasVariant();
 
-        System.out.println("All Phase 1, Phase 2 & v1.1.0 audit checks passed");
+        // 18i. Pre-write BackupSink receives exact live ECU bytes on Custom & Variant writes (and skips when unchanged)
+        List<String> backupEvents = new ArrayList<>();
+        Etacs.BackupSink sink = (vin, part, bank, liveData) -> {
+            backupEvents.add(part + ":" + bank + ":" + EtacsCatalog.toHex(liveData) + ":" + vin);
+            return "Downloads/DiamondController/auto-" + part + (bank == EtacsCatalog.Bank.VARIANT ? ".kon" : ".cuf");
+        };
+        StringBuilder sinkReport = new StringBuilder();
+        VehicleCheck cwSink = new VehicleCheck(
+                new ByteArrayInputStream(customWriteInput.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> { sinkReport.setLength(0); sinkReport.append(text); },
+                () -> false,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)),
+                NO_SLEEP, sink);
+        assert cwSink.run(Mode.WRITE_CUSTOM).contains("written and verified");
+        assert backupEvents.size() == 1
+                && backupEvents.get(0).equals("8637A644:CUSTOM:" + DATA + ":JMBXNGA2WCZ000001") : backupEvents;
+        assert sinkReport.toString().contains("Auto-backup saved · Downloads/DiamondController/auto-8637A644.cuf") : sinkReport;
+
+        VehicleCheck cwSameSink = new VehicleCheck(
+                new ByteArrayInputStream(customSameInput.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA)),
+                NO_SLEEP, sink);
+        cwSameSink.run(Mode.WRITE_CUSTOM);
+        assert backupEvents.size() == 1 : "Unchanged write should not create redundant backup";
+
+        VehicleCheck vwSink = new VehicleCheck(
+                new ByteArrayInputStream(varWriteInput.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> { sinkReport.setLength(0); sinkReport.append(text); },
+                () -> false,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)),
+                NO_SLEEP, sink);
+        assert vwSink.run(Mode.WRITE_VARIANT).contains("Variant written, verified");
+        assert backupEvents.size() == 2
+                && backupEvents.get(1).equals("8637A644:VARIANT:" + VARIANT_DATA + ":JMBXNGA2WCZ000001") : backupEvents;
+        assert sinkReport.toString().contains("Auto-backup saved · Downloads/DiamondController/auto-8637A644.kon") : sinkReport;
+
+        System.out.println("All Phase 1, Phase 2 & v1.1.1 audit/backup checks passed");
     }
 }

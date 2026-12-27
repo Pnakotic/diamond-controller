@@ -227,7 +227,7 @@ Supported Mode 01 PIDs observed on the 2012 ASX 1.8L DI-DC engine ECU (`7E8`):
 ## 8. Safety, Troubleshooting & Recovery
 
 1. **Pre-write checklist**: Parking brake ON, ignition ON, engine OFF (`0 RPM`, `0 km/h`), headlights/heavy loads OFF, and battery voltage `11.5–15.5 V` (use a battery maintainer if doing multiple Variant writes).
-2. **Always back up first**: Export both `.kon` and `.cuf` before editing; Diamond Controller also saves an automatic timestamped copy in app-private storage before every write.
+2. **Always back up first**: Export both `.kon` and `.cuf` before editing; Diamond Controller also automatically saves timestamped live pre-write copies (`auto-<part>-<timestamp>.kon`/`.cuf`) to **`Downloads/DiamondController/`** on Android 10+ (or `Android/data/app.asx.adaptercheck/files/backups/` on Android 6–9) right before every write or restore so they remain accessible in any file manager and survive app uninstalls.
 3. **If a setting triggers a warning light or DTC** (e.g. `U1417` after enabling ESS or `B222C` coding incomplete):
    - Restore your original `.kon` (and `.cuf`) via **Restore backup (`.kon` / `.cuf`)**.
    - Run **Clear ETACS trouble codes** (`14 FF 00`) and verify `0` DTCs remain.
