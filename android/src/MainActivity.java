@@ -2,6 +2,7 @@ package app.asx.adaptercheck;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.*;
 import android.content.*;
 import android.content.pm.PackageManager;
@@ -22,29 +23,37 @@ import app.asx.adaptercheck.VehicleCheck.Mode;
 import java.util.*;
 
 public final class MainActivity extends Activity {
-    private static final String VERSION = "0.9.0";
+    private static final String VERSION = "1.0.0";
     private static final UUID SPP = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
     private static final int NAVY = 0xff102d3b, TEAL = 0xff006857, GRAY = 0xff465e68, MINT = 0xffdef2ed;
+    private static final int AMBER_BG = 0xfffff3dc, AMBER_TEXT = 0xff8a4b00, RUST = 0xff9e321a, CARD_BG = 0xffffffff;
     private static final String PERMISSION = Manifest.permission.BLUETOOTH_CONNECT;
     private static final int REQ_SAVE_REPORT = 2;
     private static final int REQ_COMPARE_FILE = 3;
     private static final int REQ_SAVE_KON = 4;
     private static final int REQ_SAVE_CUF = 5;
     private static final int REQ_LOAD_FILE = 6;
+    private static final int REQ_RESTORE_FILE = 7;
     private static final int TAB_SUMMARY = 0, TAB_CUSTOM = 1, TAB_VARIANT = 2;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> devices = new ArrayList<>();
-    private LinearLayout column, tabRow;
-    private TextView status, report;
+    private LinearLayout column, tabRow, stagedBox, editorList;
+    private TextView status, report, stagedLabel;
     private EditText filterBox;
-    private Button action, copy, settings, save, saveKon, saveCuf, compare, inspectFile;
+    private CheckBox modifiedOnlyBox;
+    private Button action, copy, settings, save, saveKon, saveCuf, compare, inspectFile, restoreFile;
+    private Button writeCustomBtn, writeVariantBtn, resetEditsBtn, clearDtcBtn;
     private Button tabSummary, tabCustom, tabVariant;
     private ScrollView scroll;
     private final List<Button> actions = new ArrayList<>();
     private String started = "", reportStatus = "", summaryText = "";
     private byte[] pendingBytes;
     private Etacs.Capture activeCapture;
+    private byte[] stagedCustom = new byte[0];
+    private byte[] stagedVariant = new byte[0];
+    private boolean liveSessionCapture;
+    private boolean exportedKon, exportedCuf;
     private int activeTab = TAB_SUMMARY;
     private Spinner picker;
     private Session session;
@@ -56,6 +65,12 @@ public final class MainActivity extends Activity {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(color);
         shape.setCornerRadius(dp(14));
+        return shape;
+    }
+
+    private GradientDrawable borderedPanel(int fill, int stroke) {
+        GradientDrawable shape = panel(fill);
+        shape.setStroke(dp(1), stroke);
         return shape;
     }
 
@@ -73,23 +88,23 @@ public final class MainActivity extends Activity {
         return v;
     }
 
-    private Button makeButton(String text, boolean primary, View.OnClickListener listener) {
+    private Button makeButton(String text, int bg, int fg, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setAllCaps(false); b.setText(text); b.setTextSize(15); b.setMinHeight(dp(48));
-        b.setTextColor(primary ? Color.WHITE : TEAL);
-        b.setBackground(panel(primary ? TEAL : MINT));
+        b.setTextColor(fg);
+        b.setBackground(panel(bg));
         b.setOnClickListener(listener);
         return b;
     }
 
     private Button button(String text, boolean primary, View.OnClickListener listener) {
-        Button b = makeButton(text, primary, listener);
+        Button b = makeButton(text, primary ? TEAL : MINT, primary ? Color.WHITE : TEAL, listener);
         add(b, 10);
         return b;
     }
 
     private Button tabButton(String text, int tabIndex) {
-        Button b = makeButton(text, false, v -> {
+        Button b = makeButton(text, MINT, TEAL, v -> {
             activeTab = tabIndex;
             renderReportView();
         });
@@ -115,33 +130,60 @@ public final class MainActivity extends Activity {
         }
         column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(dp(22), dp(24), dp(22), dp(32));
+        column.setPadding(dp(20), dp(22), dp(20), dp(36));
         scroll.addView(column);
         setContentView(scroll);
 
         label("DIAMOND CONTROLLER   /   " + VERSION, 12, TEAL, true, 0);
-        label("ASX ETACS diagnostics", 30, NAVY, true, 4);
-        label("Park safely and close other OBD apps. Switch the ignition on for vehicle readings.", 16, GRAY, false, 8);
-        label("Paired device", 15, NAVY, true, 20);
+        label("ASX ETACS editor", 28, NAVY, true, 4);
+        label("Park safely with ignition ON and engine off. Save .kon and .cuf backups before writing any ETACS change.", 15, GRAY, false, 8);
+        label("Paired device", 15, NAVY, true, 18);
 
         picker = new Spinner(this);
         picker.setMinimumHeight(dp(52)); picker.setBackground(panel(Color.WHITE));
         picker.setPrompt("Choose your OBD adapter");
         add(picker, 6);
 
-        action = button("Check adapter only", true, v -> startOrCancel(Mode.ADAPTER));
-        actions.add(button("Read snapshot", false, v -> startOrCancel(Mode.SNAPSHOT)));
-        actions.add(button("Start live", false, v -> startOrCancel(Mode.LIVE)));
-        actions.add(button("Read stored codes", false, v -> startOrCancel(Mode.CODES)));
-        actions.add(button("Identify ETACS", false, v -> confirmEtacs(Mode.ETACS)));
-        actions.add(button("Read ETACS Variant + Custom", false, v -> confirmEtacs(Mode.ETACS_FULL)));
-        inspectFile = button("Inspect saved file (.kon / .cuf / .txt)", false, v -> openDocument(REQ_LOAD_FILE));
+        action = button("Check adapter only", true, v -> startOrCancel(Mode.ADAPTER, null));
+        actions.add(button("Read ETACS Variant + Custom", true, v -> confirmEtacsRead(Mode.ETACS_FULL)));
+        actions.add(button("Read snapshot", false, v -> startOrCancel(Mode.SNAPSHOT, null)));
+        actions.add(button("Start live", false, v -> startOrCancel(Mode.LIVE, null)));
+        actions.add(button("Read stored codes", false, v -> startOrCancel(Mode.CODES, null)));
+        actions.add(button("Identify ETACS", false, v -> confirmEtacsRead(Mode.ETACS)));
+        restoreFile = button("Restore backup (.kon / .cuf)", false, v -> openDocument(REQ_RESTORE_FILE));
+        actions.add(restoreFile);
+        clearDtcBtn = button("Clear ETACS trouble codes", false, v -> confirmClearEtacsDtcs());
+        actions.add(clearDtcBtn);
+        inspectFile = button("Inspect / edit saved file offline", false, v -> openDocument(REQ_LOAD_FILE));
         settings = button("Bluetooth settings", false, v -> {
             try { startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); }
             catch (ActivityNotFoundException e) { status.setText("Open Bluetooth settings on your phone."); }
         });
 
-        status = label("", 16, NAVY, true, 18);
+        status = label("", 16, NAVY, true, 16);
+
+        // Staged changes banner (appears whenever Custom or Variant has edits)
+        stagedBox = new LinearLayout(this);
+        stagedBox.setOrientation(LinearLayout.VERTICAL);
+        stagedBox.setPadding(dp(14), dp(14), dp(14), dp(14));
+        stagedBox.setBackground(borderedPanel(AMBER_BG, AMBER_TEXT));
+        stagedLabel = new TextView(this);
+        stagedLabel.setTextSize(15);
+        stagedLabel.setTextColor(AMBER_TEXT);
+        stagedLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        stagedBox.addView(stagedLabel);
+
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
+        btnLp.topMargin = dp(8);
+        writeCustomBtn = makeButton("Write Custom changes to car", TEAL, Color.WHITE,
+                v -> requestWrite(EtacsCatalog.Bank.CUSTOM, stagedCustom, false));
+        stagedBox.addView(writeCustomBtn, btnLp);
+        writeVariantBtn = makeButton("Write Variant changes to car (reboots ETACS)", RUST, Color.WHITE,
+                v -> requestWrite(EtacsCatalog.Bank.VARIANT, stagedVariant, false));
+        stagedBox.addView(writeVariantBtn, btnLp);
+        resetEditsBtn = makeButton("Reset staged changes", Color.WHITE, NAVY, v -> resetStagedChanges());
+        stagedBox.addView(resetEditsBtn, btnLp);
+        add(stagedBox, 10);
 
         tabRow = new LinearLayout(this);
         tabRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -151,7 +193,7 @@ public final class MainActivity extends Activity {
         add(tabRow, 10);
 
         filterBox = new EditText(this);
-        filterBox.setHint("Filter settings (e.g. mirror, wiper, drl, lock…)");
+        filterBox.setHint("Search settings (e.g. mirror, wiper, drl, lock…)");
         filterBox.setSingleLine(true);
         filterBox.setTextSize(15);
         filterBox.setTextColor(NAVY);
@@ -161,19 +203,31 @@ public final class MainActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
-                if (activeTab != TAB_SUMMARY) renderReportView();
+                if (activeTab != TAB_SUMMARY) renderEditorList();
             }
         });
         add(filterBox, 8);
 
-        report = label("", 14, 0xffb3f6e5, false, 10);
+        modifiedOnlyBox = new CheckBox(this);
+        modifiedOnlyBox.setText("Show modified settings only");
+        modifiedOnlyBox.setTextColor(NAVY);
+        modifiedOnlyBox.setOnCheckedChangeListener((btn, checked) -> {
+            if (activeTab != TAB_SUMMARY) renderEditorList();
+        });
+        add(modifiedOnlyBox, 4);
+
+        editorList = new LinearLayout(this);
+        editorList.setOrientation(LinearLayout.VERTICAL);
+        add(editorList, 6);
+
+        report = label("", 14, 0xffb3f6e5, false, 8);
         report.setTypeface(Typeface.MONOSPACE);
         report.setPadding(dp(16), dp(16), dp(16), dp(16));
         report.setBackground(panel(NAVY));
         report.setTextIsSelectable(true);
 
-        saveKon = button("Save Variant backup (.kon)", false, v -> exportCodingBackup(true));
-        saveCuf = button("Save Custom backup (.cuf)", false, v -> exportCodingBackup(false));
+        saveKon = button("Save Variant backup (.kon)", false, v -> exportCodingBackup(true, false));
+        saveCuf = button("Save Custom backup (.cuf)", false, v -> exportCodingBackup(false, false));
         copy = button("Copy results", false, v -> {
             ClipboardManager cm = getSystemService(ClipboardManager.class);
             cm.setPrimaryClip(ClipData.newPlainText("Diamond Controller " + VERSION, fullReportText()));
@@ -181,31 +235,75 @@ public final class MainActivity extends Activity {
         });
         save = button("Save text report", false, v -> exportTextReport());
         compare = button("Compare with saved file", false, v -> openDocument(REQ_COMPARE_FILE));
-        label("Phase 1 read-only diagnostics & backups. No fault clearing or coding writes.", 14, GRAY, false, 16);
+        label("Writes require 0 RPM, 0 km/h, 11.5–15.5 V battery, and verified backups. Variant writes reboot ETACS and reset Custom coding.", 13, GRAY, false, 16);
 
         if (saved != null) {
             started = saved.getString("started", "");
             reportStatus = saved.getString("reportStatus", "");
             summaryText = saved.getString("summaryText", "");
             activeTab = saved.getInt("activeTab", TAB_SUMMARY);
+            liveSessionCapture = saved.getBoolean("liveCap", false);
+            exportedKon = saved.getBoolean("expKon", false);
+            exportedCuf = saved.getBoolean("expCuf", false);
             filterBox.setText(saved.getString("filter", ""));
+            modifiedOnlyBox.setChecked(saved.getBoolean("modOnly", false));
             activeCapture = restoreCapture(saved);
+            String sc = saved.getString("stagedCus", "");
+            String sv = saved.getString("stagedVar", "");
+            stagedCustom = sc.isEmpty() ? new byte[0] : EtacsCatalog.parseHex(sc);
+            stagedVariant = sv.isEmpty() ? new byte[0] : EtacsCatalog.parseHex(sv);
             status.setText(saved.getString("status", ""));
         }
         renderReportView();
     }
 
+    private void loadCaptureIntoEditor(Etacs.Capture cap, boolean isLive, boolean resetBackupFlags) {
+        activeCapture = cap;
+        liveSessionCapture = isLive;
+        if (resetBackupFlags) {
+            exportedKon = false;
+            exportedCuf = false;
+        }
+        stagedCustom = (cap != null && cap.hasCustom()) ? Arrays.copyOf(cap.customData, cap.customData.length) : new byte[0];
+        stagedVariant = (cap != null && cap.hasVariant()) ? Arrays.copyOf(cap.variantData, cap.variantData.length) : new byte[0];
+    }
+
+    private void resetStagedChanges() {
+        if (activeCapture == null) return;
+        stagedCustom = activeCapture.hasCustom() ? Arrays.copyOf(activeCapture.customData, activeCapture.customData.length) : new byte[0];
+        stagedVariant = activeCapture.hasVariant() ? Arrays.copyOf(activeCapture.variantData, activeCapture.variantData.length) : new byte[0];
+        modifiedOnlyBox.setChecked(false);
+        renderReportView();
+        Toast.makeText(this, "Staged changes reset to baseline.", Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean hasCustomEdits() {
+        return activeCapture != null && activeCapture.hasCustom()
+                && stagedCustom.length == activeCapture.customData.length
+                && !Arrays.equals(activeCapture.customData, stagedCustom);
+    }
+
+    private boolean hasVariantEdits() {
+        return activeCapture != null && activeCapture.hasVariant()
+                && stagedVariant.length == activeCapture.variantData.length
+                && !Arrays.equals(activeCapture.variantData, stagedVariant);
+    }
+
     private void renderReportView() {
         boolean hasCapture = activeCapture != null && activeCapture.hasCoding();
-        boolean showTabs = session == null && hasCapture;
+        boolean idle = session == null;
+        boolean showTabs = idle && hasCapture;
         tabRow.setVisibility(showTabs ? View.VISIBLE : View.GONE);
+
         if (showTabs) {
-            int customCount = activeCapture.hasCustom() ? EtacsCatalog.decode(EtacsCatalog.Bank.CUSTOM, activeCapture.customData).size() : 0;
-            int variantCount = activeCapture.hasVariant() ? EtacsCatalog.decode(EtacsCatalog.Bank.VARIANT, activeCapture.variantData).size() : 0;
+            int customCount = activeCapture.hasCustom() ? EtacsCatalog.decode(EtacsCatalog.Bank.CUSTOM, stagedCustom).size() : 0;
+            int variantCount = activeCapture.hasVariant() ? EtacsCatalog.decode(EtacsCatalog.Bank.VARIANT, stagedVariant).size() : 0;
+            int customMod = hasCustomEdits() ? EtacsCatalog.countChangedFields(EtacsCatalog.Bank.CUSTOM, activeCapture.customData, stagedCustom) : 0;
+            int variantMod = hasVariantEdits() ? EtacsCatalog.countChangedFields(EtacsCatalog.Bank.VARIANT, activeCapture.variantData, stagedVariant) : 0;
             tabCustom.setVisibility(activeCapture.hasCustom() ? View.VISIBLE : View.GONE);
             tabVariant.setVisibility(activeCapture.hasVariant() ? View.VISIBLE : View.GONE);
-            tabCustom.setText("Custom (" + customCount + ")");
-            tabVariant.setText("Variant (" + variantCount + ")");
+            tabCustom.setText(customMod > 0 ? "Custom (" + customMod + "*)" : "Custom (" + customCount + ")");
+            tabVariant.setText(variantMod > 0 ? "Variant (" + variantMod + "*)" : "Variant (" + variantCount + ")");
             if (activeTab == TAB_CUSTOM && !activeCapture.hasCustom()) activeTab = TAB_SUMMARY;
             if (activeTab == TAB_VARIANT && !activeCapture.hasVariant()) activeTab = TAB_SUMMARY;
             styleTab(tabSummary, activeTab == TAB_SUMMARY);
@@ -215,28 +313,281 @@ public final class MainActivity extends Activity {
             activeTab = TAB_SUMMARY;
         }
 
-        boolean showFilter = showTabs && activeTab != TAB_SUMMARY;
-        filterBox.setVisibility(showFilter ? View.VISIBLE : View.GONE);
-
-        String shown;
-        if (showTabs && activeTab == TAB_CUSTOM) {
-            shown = EtacsCatalog.formatDecoded(EtacsCatalog.Bank.CUSTOM, activeCapture.customData, filterBox.getText().toString());
-        } else if (showTabs && activeTab == TAB_VARIANT) {
-            shown = EtacsCatalog.formatDecoded(EtacsCatalog.Bank.VARIANT, activeCapture.variantData, filterBox.getText().toString());
-        } else {
-            shown = summaryText;
+        // Staged banner
+        boolean cusEdits = idle && hasCustomEdits();
+        boolean varEdits = idle && hasVariantEdits();
+        stagedBox.setVisibility((cusEdits || varEdits) ? View.VISIBLE : View.GONE);
+        if (cusEdits || varEdits) {
+            int cMod = cusEdits ? EtacsCatalog.countChangedFields(EtacsCatalog.Bank.CUSTOM, activeCapture.customData, stagedCustom) : 0;
+            int vMod = varEdits ? EtacsCatalog.countChangedFields(EtacsCatalog.Bank.VARIANT, activeCapture.variantData, stagedVariant) : 0;
+            StringBuilder sb = new StringBuilder("Staged changes · ");
+            if (cMod > 0) sb.append(cMod).append(" Custom");
+            if (cMod > 0 && vMod > 0) sb.append(", ");
+            if (vMod > 0) sb.append(vMod).append(" Variant");
+            if (liveSessionCapture) {
+                sb.append("\nBackups: ");
+                if (activeCapture.hasVariant()) sb.append(".kon ").append(exportedKon ? "saved" : "REQUIRED");
+                if (activeCapture.hasVariant() && activeCapture.hasCustom()) sb.append(" · ");
+                if (activeCapture.hasCustom()) sb.append(".cuf ").append(exportedCuf ? "saved" : "REQUIRED");
+            }
+            stagedLabel.setText(sb.toString());
+            writeCustomBtn.setVisibility(cusEdits ? View.VISIBLE : View.GONE);
+            writeVariantBtn.setVisibility(varEdits ? View.VISIBLE : View.GONE);
         }
 
-        report.setText(shown);
-        report.setVisibility(shown.isEmpty() ? View.GONE : View.VISIBLE);
+        boolean showEditor = showTabs && activeTab != TAB_SUMMARY;
+        filterBox.setVisibility(showEditor ? View.VISIBLE : View.GONE);
+        modifiedOnlyBox.setVisibility(showEditor ? View.VISIBLE : View.GONE);
+        editorList.setVisibility(showEditor ? View.VISIBLE : View.GONE);
 
-        boolean idleWithReport = session == null && !summaryText.isEmpty();
+        if (showEditor) {
+            report.setVisibility(View.GONE);
+            renderEditorList();
+        } else {
+            editorList.removeAllViews();
+            report.setText(summaryText);
+            report.setVisibility(summaryText.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+
+        boolean idleWithReport = idle && !summaryText.isEmpty();
         save.setVisibility(idleWithReport ? View.VISIBLE : View.GONE);
         copy.setVisibility(idleWithReport ? View.VISIBLE : View.GONE);
-        saveKon.setVisibility(session == null && activeCapture != null && activeCapture.hasVariant() ? View.VISIBLE : View.GONE);
-        saveCuf.setVisibility(session == null && activeCapture != null && activeCapture.hasCustom() ? View.VISIBLE : View.GONE);
+        saveKon.setVisibility(idle && activeCapture != null && activeCapture.hasVariant() ? View.VISIBLE : View.GONE);
+        saveCuf.setVisibility(idle && activeCapture != null && activeCapture.hasCustom() ? View.VISIBLE : View.GONE);
+        if (activeCapture != null && activeCapture.hasVariant()) {
+            saveKon.setText(hasVariantEdits() ? "Export edited Variant (.kon)"
+                    : (exportedKon ? "Save Variant backup (.kon) ✓" : "Save Variant backup (.kon)"));
+        }
+        if (activeCapture != null && activeCapture.hasCustom()) {
+            saveCuf.setText(hasCustomEdits() ? "Export edited Custom (.cuf)"
+                    : (exportedCuf ? "Save Custom backup (.cuf) ✓" : "Save Custom backup (.cuf)"));
+        }
         boolean canCompare = idleWithReport && (CustomComparison.supported(summaryText) || hasCapture);
         compare.setVisibility(canCompare ? View.VISIBLE : View.GONE);
+    }
+
+    private void renderEditorList() {
+        editorList.removeAllViews();
+        if (activeCapture == null) return;
+        EtacsCatalog.Bank bank = activeTab == TAB_CUSTOM ? EtacsCatalog.Bank.CUSTOM : EtacsCatalog.Bank.VARIANT;
+        byte[] base = bank == EtacsCatalog.Bank.CUSTOM ? activeCapture.customData : activeCapture.variantData;
+        byte[] current = bank == EtacsCatalog.Bank.CUSTOM ? stagedCustom : stagedVariant;
+        if (base.length == 0 || current.length == 0) return;
+
+        String needle = filterBox.getText().toString().trim().toLowerCase(Locale.ROOT);
+        String[] terms = needle.isEmpty() ? new String[0] : needle.split("\\s+");
+        boolean onlyMod = modifiedOnlyBox.isChecked();
+
+        int shown = 0;
+        for (EtacsCatalog.Field field : EtacsCatalog.fieldsFor(bank)) {
+            if (!field.fits(current)) continue;
+            int origCode = field.readCode(base);
+            int curCode = field.readCode(current);
+            boolean modified = origCode != curCode;
+            if (onlyMod && !modified) continue;
+
+            String curLabel = field.labelFor(curCode);
+            String origLabel = field.labelFor(origCode);
+            if (terms.length > 0) {
+                String hay = (field.name + " " + curLabel + " " + origLabel + " " + field.positionTag() + " " + field.warning)
+                        .toLowerCase(Locale.ROOT);
+                boolean match = true;
+                for (String t : terms) {
+                    if (!hay.contains(t)) { match = false; break; }
+                }
+                if (!match) continue;
+            }
+            editorList.addView(buildSettingCard(field, origCode, curCode, modified));
+            shown++;
+        }
+
+        if (shown == 0) {
+            TextView empty = new TextView(this);
+            empty.setText(onlyMod ? "No modified settings in this bank." : "No settings match your filter.");
+            empty.setTextColor(GRAY);
+            empty.setPadding(dp(8), dp(14), dp(8), dp(14));
+            editorList.addView(empty);
+        }
+    }
+
+    private View buildSettingCard(EtacsCatalog.Field field, int origCode, int curCode, boolean modified) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        card.setBackground(borderedPanel(modified ? AMBER_BG : CARD_BG, modified ? AMBER_TEXT : 0xffcfdce0));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(8);
+        card.setLayoutParams(lp);
+
+        TextView title = new TextView(this);
+        title.setText(field.name);
+        title.setTextSize(15);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(NAVY);
+        card.addView(title);
+
+        TextView value = new TextView(this);
+        String valText = modified
+                ? "MODIFIED: " + field.labelFor(origCode) + "  →  " + field.labelFor(curCode)
+                : field.labelFor(curCode);
+        value.setText(valText + "   [" + field.positionTag() + String.format(Locale.ROOT, " = 0x%X]", curCode));
+        value.setTextSize(14);
+        value.setTextColor(modified ? AMBER_TEXT : TEAL);
+        if (modified) value.setTypeface(Typeface.DEFAULT_BOLD);
+        value.setPadding(0, dp(3), 0, 0);
+        card.addView(value);
+
+        if (!field.warning.isEmpty()) {
+            TextView warn = new TextView(this);
+            warn.setText("! " + field.warning);
+            warn.setTextSize(12);
+            warn.setTextColor(RUST);
+            warn.setPadding(0, dp(3), 0, 0);
+            card.addView(warn);
+        }
+
+        card.setOnClickListener(v -> showFieldPicker(field, origCode, curCode));
+        return card;
+    }
+
+    private void showFieldPicker(EtacsCatalog.Field field, int origCode, int curCode) {
+        List<Integer> optionCodes = new ArrayList<>();
+        List<String> optionLabels = new ArrayList<>();
+        int checkedIndex = -1;
+        for (int i = 0; i < field.codes.length; i++) {
+            int code = field.codes[i];
+            optionCodes.add(code);
+            String text = field.labels[i] + String.format(Locale.ROOT, "  (0x%X)", code);
+            if (code == origCode) text += "  [original]";
+            optionLabels.add(text);
+            if (code == curCode) checkedIndex = i;
+        }
+        if (checkedIndex < 0) {
+            checkedIndex = optionCodes.size();
+            optionCodes.add(curCode);
+            optionLabels.add(field.labelFor(curCode) + String.format(Locale.ROOT, "  (0x%X)  [current]", curCode));
+        }
+
+        AlertDialog.Builder dlg = new AlertDialog.Builder(this)
+                .setTitle(field.name + " (" + field.positionTag() + ")")
+                .setSingleChoiceItems(optionLabels.toArray(new String[0]), checkedIndex, (dialog, which) -> {
+                    int chosen = optionCodes.get(which);
+                    byte[] target = field.bank == EtacsCatalog.Bank.CUSTOM ? stagedCustom : stagedVariant;
+                    field.writeCode(target, chosen);
+                    dialog.dismiss();
+                    renderReportView();
+                })
+                .setNegativeButton("Cancel", null);
+        if (origCode != curCode) {
+            dlg.setNeutralButton("Revert to original", (dialog, which) -> {
+                byte[] target = field.bank == EtacsCatalog.Bank.CUSTOM ? stagedCustom : stagedVariant;
+                field.writeCode(target, origCode);
+                renderReportView();
+            });
+        }
+        dlg.show();
+    }
+
+    private void requestWrite(EtacsCatalog.Bank bank, byte[] targetBytes, boolean isRestore) {
+        if (picker.getSelectedItemPosition() <= 0) {
+            status.setText("Choose your OBD adapter first before writing.");
+            scroll.scrollTo(0, 0);
+            return;
+        }
+        boolean isVariant = bank == EtacsCatalog.Bank.VARIANT;
+
+        // Mandatory backup gate for live edits (restoring a verified backup file is already backed up)
+        if (!isRestore && liveSessionCapture) {
+            if (!isVariant && !exportedCuf) {
+                new AlertDialog.Builder(this)
+                        .setTitle("Backup required first")
+                        .setMessage("Save your original Custom backup (.cuf) before writing Custom changes to ETACS.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Save Custom (.cuf) now", (d, w) -> exportCodingBackup(false, true))
+                        .show();
+                return;
+            }
+            if (isVariant && (!exportedKon || !exportedCuf)) {
+                String missing = !exportedKon && !exportedCuf ? "both Variant (.kon) and Custom (.cuf) backups"
+                        : (!exportedKon ? "your Variant (.kon) backup" : "your Custom (.cuf) backup");
+                boolean saveKonFirst = !exportedKon;
+                new AlertDialog.Builder(this)
+                        .setTitle("Backups required before Variant write")
+                        .setMessage("Writing Variant coding reboots ETACS and resets Custom coding inside the module.\n\nPlease save " + missing + " first.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton(saveKonFirst ? "Save Variant (.kon) now" : "Save Custom (.cuf) now",
+                                (d, w) -> exportCodingBackup(saveKonFirst, true))
+                        .show();
+                return;
+            }
+        }
+
+        String part = activeCapture != null ? activeCapture.part : "";
+        StringBuilder msg = new StringBuilder();
+        msg.append("Park with parking brake ON, ignition ON, engine OFF (0 RPM / 0 km/h), and battery 11.5–15.5 V.\n\n");
+        if (!part.isEmpty()) msg.append("Target ETACS: ").append(part).append('\n');
+        msg.append("Bank: ").append(isVariant ? "Variant (3B B0)" : "Custom (3B B2)")
+           .append(" · ").append(targetBytes.length).append(" bytes (CRC ")
+           .append(CodingFile.crc16(EtacsCatalog.toHex(targetBytes))).append(")\n\n");
+
+        if (isRestore) {
+            msg.append("Action: Restore full ").append(isVariant ? "Variant (.kon)" : "Custom (.cuf)").append(" backup to ETACS.\n");
+            if (activeCapture != null && ((isVariant && activeCapture.hasVariant()) || (!isVariant && activeCapture.hasCustom()))) {
+                byte[] base = isVariant ? activeCapture.variantData : activeCapture.customData;
+                msg.append('\n').append(EtacsCatalog.formatDiff(bank, base, targetBytes)).append('\n');
+            }
+        } else if (activeCapture != null) {
+            byte[] base = isVariant ? activeCapture.variantData : activeCapture.customData;
+            msg.append(EtacsCatalog.formatDiff(bank, base, targetBytes)).append('\n');
+            List<String> warns = EtacsCatalog.collectModifiedWarnings(bank, base, targetBytes);
+            if (!warns.isEmpty()) {
+                msg.append("\nGEN2 advisories:\n");
+                for (String w : warns) msg.append("• ").append(w).append('\n');
+            }
+        }
+
+        if (isVariant) {
+            msg.append("\nWARNING: Variant write pauses DTC storage, unlocks SecurityAccess, preserves the live 4-byte trailer, writes Variant, and reboots ETACS (11 01). Custom coding inside ETACS may be reset — keep your .cuf backup ready to restore afterward.");
+        } else {
+            msg.append("\nCustom write sends 3B B2 and immediately verifies by reading 21 B2 back. No ETACS reboot is required.");
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle(isRestore
+                        ? (isVariant ? "Confirm Variant restore" : "Confirm Custom restore")
+                        : (isVariant ? "Confirm Variant write" : "Confirm Custom write"))
+                .setMessage(msg.toString())
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton(isVariant ? "Write Variant" : "Write Custom", (d, w) -> {
+                    saveInternalAutoBackup();
+                    startOrCancel(isVariant ? Mode.WRITE_VARIANT : Mode.WRITE_CUSTOM,
+                            new VehicleCheck.WriteRequest(part, targetBytes));
+                })
+                .show();
+    }
+
+    private void saveInternalAutoBackup() {
+        if (activeCapture == null || !activeCapture.hasCoding()) return;
+        try {
+            File dir = new File(getFilesDir(), "backups");
+            if (!dir.exists()) dir.mkdirs();
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+            String partTag = activeCapture.part.isEmpty() ? "ETACS" : activeCapture.part;
+            if (activeCapture.hasVariant()) {
+                writeBytes(new File(dir, "auto-" + partTag + "-" + stamp + ".kon"),
+                        CodingFile.encode(activeCapture.vin, activeCapture.part, activeCapture.variantData));
+            }
+            if (activeCapture.hasCustom()) {
+                writeBytes(new File(dir, "auto-" + partTag + "-" + stamp + ".cuf"),
+                        CodingFile.encode(activeCapture.vin, activeCapture.part, activeCapture.customData));
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private static void writeBytes(File f, byte[] data) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(data);
+        }
     }
 
     private void styleTab(Button b, boolean selected) {
@@ -266,7 +617,11 @@ public final class MainActivity extends Activity {
         b.putString("reportStatus", session == null ? reportStatus : interruption());
         b.putString("summaryText", summaryText);
         b.putInt("activeTab", activeTab);
+        b.putBoolean("liveCap", liveSessionCapture);
+        b.putBoolean("expKon", exportedKon);
+        b.putBoolean("expCuf", exportedCuf);
         b.putString("filter", filterBox.getText().toString());
+        b.putBoolean("modOnly", modifiedOnlyBox.isChecked());
         b.putString("status", session == null ? status.getText().toString() : interruption());
         if (activeCapture != null && activeCapture.hasCoding()) {
             b.putString("cap_part", activeCapture.part);
@@ -277,6 +632,8 @@ public final class MainActivity extends Activity {
             b.putString("cap_tr", EtacsCatalog.toHex(activeCapture.variantTrailer));
             b.putString("cap_cus", EtacsCatalog.toHex(activeCapture.customData));
             b.putString("cap_src", activeCapture.sourceLabel);
+            b.putString("stagedCus", EtacsCatalog.toHex(stagedCustom));
+            b.putString("stagedVar", EtacsCatalog.toHex(stagedVariant));
         }
         super.onSaveInstanceState(b);
     }
@@ -350,11 +707,11 @@ public final class MainActivity extends Activity {
           .append("\n").append(summaryText);
         if (activeCapture != null && activeCapture.hasCustom()) {
             sb.append("\n\n=== Decoded Custom ===\n")
-              .append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.CUSTOM, activeCapture.customData, ""));
+              .append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.CUSTOM, stagedCustom, ""));
         }
         if (activeCapture != null && activeCapture.hasVariant()) {
             sb.append("\n\n=== Decoded Variant ===\n")
-              .append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.VARIANT, activeCapture.variantData, ""));
+              .append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.VARIANT, stagedVariant, ""));
         }
         return sb.toString();
     }
@@ -365,16 +722,19 @@ public final class MainActivity extends Activity {
         createDocument(REQ_SAVE_REPORT, "text/plain", "Diamond-Controller-" + date + ".txt");
     }
 
-    private void exportCodingBackup(boolean variant) {
+    private void exportCodingBackup(boolean variant, boolean forceOriginal) {
         if (activeCapture == null) return;
-        byte[] data = variant ? activeCapture.variantData : activeCapture.customData;
+        byte[] data = variant
+                ? (forceOriginal ? activeCapture.variantData : stagedVariant)
+                : (forceOriginal ? activeCapture.customData : stagedCustom);
         if (data.length == 0) return;
         pendingBytes = CodingFile.encode(activeCapture.vin, activeCapture.part, data);
         String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
         String partTag = activeCapture.part.isEmpty() ? "ETACS" : activeCapture.part;
+        String suffix = (!forceOriginal && (variant ? hasVariantEdits() : hasCustomEdits())) ? "-edited" : "";
         String ext = variant ? ".kon" : ".cuf";
         createDocument(variant ? REQ_SAVE_KON : REQ_SAVE_CUF, "application/octet-stream",
-                "ETACS-" + partTag + "-" + date + ext);
+                "ETACS-" + partTag + "-" + date + suffix + ext);
     }
 
     private void createDocument(int reqCode, String mime, String title) {
@@ -439,6 +799,11 @@ public final class MainActivity extends Activity {
                         if (out == null) throw new IOException();
                         out.write(exportData);
                     }
+                    ui.post(() -> {
+                        if (request == REQ_SAVE_KON) exportedKon = true;
+                        if (request == REQ_SAVE_CUF) exportedCuf = true;
+                        renderReportView();
+                    });
                     String what = request == REQ_SAVE_KON ? "Variant backup (.kon) saved"
                             : request == REQ_SAVE_CUF ? "Custom backup (.cuf) saved" : "Report saved";
                     notifyUser(what);
@@ -446,34 +811,47 @@ public final class MainActivity extends Activity {
                     String name = queryDisplayName(uri);
                     byte[] raw = readAllBytes(uri, 65536);
                     Etacs.Capture loaded = CustomComparison.loadSavedFile(raw, name);
-                    StringBuilder summary = new StringBuilder();
-                    summary.append(loaded.sourceLabel);
-                    if (name != null && !name.isEmpty()) summary.append("\nFile · ").append(name);
-                    if (!loaded.part.isEmpty()) summary.append("\nETACS part · ").append(loaded.part);
-                    if (!loaded.software.isEmpty()) summary.append("\nSoftware part · ").append(loaded.software);
-                    if (loaded.diagVersion >= 0) summary.append("\nDiagnostic version · ").append(loaded.diagVersion);
-                    if (loaded.hasVariant()) {
-                        String hex = EtacsCatalog.toHex(loaded.variantData);
-                        summary.append("\n\nVariant data · ").append(loaded.variantData.length)
-                               .append(" bytes (CRC ").append(CodingFile.crc16(hex)).append(")\n").append(hex);
-                    }
-                    if (loaded.hasCustom()) {
-                        String hex = EtacsCatalog.toHex(loaded.customData);
-                        summary.append("\n\nAuto fold mirror · ").append(EtacsCatalog.decodeMirrorSetting(loaded.customData))
-                               .append("\nCustom data · ").append(loaded.customData.length)
-                               .append(" bytes (CRC ").append(CodingFile.crc16(hex)).append(")\n").append(hex);
-                    }
-                    String text = summary.toString();
+                    String text = formatLoadedFileSummary(loaded, name);
                     ui.post(() -> {
                         if (session != null) return;
                         started = VehicleCheck.timestamp();
                         reportStatus = "Loaded offline file.";
-                        activeCapture = loaded;
+                        loadCaptureIntoEditor(loaded, false, true);
                         summaryText = text;
                         activeTab = loaded.hasCustom() ? TAB_CUSTOM : TAB_VARIANT;
                         filterBox.setText("");
+                        modifiedOnlyBox.setChecked(false);
                         status.setText("Loaded " + (name == null ? "file" : name) + " offline.");
                         renderReportView();
+                    });
+                } else if (request == REQ_RESTORE_FILE) {
+                    String name = queryDisplayName(uri);
+                    byte[] raw = readAllBytes(uri, 65536);
+                    if (!CodingFile.looksLikeCodingFile(raw)) {
+                        notifyUser("Choose a valid .kon (Variant) or .cuf (Custom) backup file.");
+                        return;
+                    }
+                    CodingFile.Record rec = CodingFile.decode(raw);
+                    if (!rec.crcValid || !rec.copiesMatch) {
+                        notifyUser("Backup file failed CRC or copy integrity check (" + rec.declaredCrc + " vs " + rec.computedCrc + "). Restore blocked.");
+                        return;
+                    }
+                    if (!rec.part.isEmpty() && !EtacsCatalog.supportsPart(rec.part)) {
+                        notifyUser("Backup part " + rec.part + " is outside the supported 8637A640–8637A647 catalog.");
+                        return;
+                    }
+                    String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+                    boolean isVariant = lower.endsWith(".kon")
+                            || (!lower.endsWith(".cuf") && rec.coding.length >= EtacsCatalog.MIN_VARIANT_BYTES);
+                    EtacsCatalog.Bank bank = isVariant ? EtacsCatalog.Bank.VARIANT : EtacsCatalog.Bank.CUSTOM;
+                    ui.post(() -> {
+                        if (session != null) return;
+                        if (activeCapture == null) {
+                            loadCaptureIntoEditor(new Etacs.Capture(rec.part, "", -1, rec.vin,
+                                    isVariant ? rec.coding : null, null,
+                                    isVariant ? null : rec.coding, null, "Restore file"), false, false);
+                        }
+                        requestWrite(bank, rec.coding, true);
                     });
                 } else if (request == REQ_COMPARE_FILE) {
                     String name = queryDisplayName(uri);
@@ -507,6 +885,27 @@ public final class MainActivity extends Activity {
         }, "report-file").start();
     }
 
+    private static String formatLoadedFileSummary(Etacs.Capture loaded, String name) {
+        StringBuilder summary = new StringBuilder();
+        summary.append(loaded.sourceLabel);
+        if (name != null && !name.isEmpty()) summary.append("\nFile · ").append(name);
+        if (!loaded.part.isEmpty()) summary.append("\nETACS part · ").append(loaded.part);
+        if (!loaded.software.isEmpty()) summary.append("\nSoftware part · ").append(loaded.software);
+        if (loaded.diagVersion >= 0) summary.append("\nDiagnostic version · ").append(loaded.diagVersion);
+        if (loaded.hasVariant()) {
+            String hex = EtacsCatalog.toHex(loaded.variantData);
+            summary.append("\n\nVariant data · ").append(loaded.variantData.length)
+                   .append(" bytes (CRC ").append(CodingFile.crc16(hex)).append(")\n").append(hex);
+        }
+        if (loaded.hasCustom()) {
+            String hex = EtacsCatalog.toHex(loaded.customData);
+            summary.append("\n\nAuto fold mirror · ").append(EtacsCatalog.decodeMirrorSetting(loaded.customData))
+                   .append("\nCustom data · ").append(loaded.customData.length)
+                   .append(" bytes (CRC ").append(CodingFile.crc16(hex)).append(")\n").append(hex);
+        }
+        return summary.toString();
+    }
+
     private static String compareCaptures(Etacs.Capture fileCap, Etacs.Capture curCap, String currentSummary) {
         if (fileCap == null || curCap == null) throw new IllegalArgumentException("No coding data to compare.");
         StringBuilder out = new StringBuilder(currentSummary);
@@ -526,25 +925,38 @@ public final class MainActivity extends Activity {
         return out.toString();
     }
 
-    private void confirmEtacs(Mode mode) {
+    private void confirmEtacsRead(Mode mode) {
         if (picker.getSelectedItemPosition() <= 0) {
             status.setText("Choose your OBD adapter first.");
             return;
         }
         boolean full = mode == Mode.ETACS_FULL;
-        new android.app.AlertDialog.Builder(this)
+        new AlertDialog.Builder(this)
                 .setTitle(full ? "Read ETACS Variant + Custom" : "Identify ETACS")
                 .setMessage("Park with the parking brake on, ignition ON and engine off. Keep the car stationary.\n\n"
-                        + (full ? "Opens read-only diagnostic session 10 92, confirms the 8637A640–8637A647 profile, reads Variant (21 B0) and Custom (21 B2) twice each to verify consistency, checks ETACS trouble codes, and decodes all settings. No settings will change."
+                        + (full ? "Opens diagnostic session 10 92, confirms the 8637A640–8637A647 profile, reads Variant (21 B0) and Custom (21 B2) twice each, checks ETACS DTCs, and opens the interactive editor. No settings will change until you explicitly write."
                         : "Read the module and software identifiers only. No settings will change."))
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton(full ? "Read ETACS" : "Read ID", (dialog, which) -> startOrCancel(mode))
+                .setPositiveButton(full ? "Read ETACS" : "Read ID", (dialog, which) -> startOrCancel(mode, null))
                 .show();
     }
 
-    private void startOrCancel(Mode mode) {
+    private void confirmClearEtacsDtcs() {
+        if (picker.getSelectedItemPosition() <= 0) {
+            status.setText("Choose your OBD adapter first.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Clear ETACS trouble codes")
+                .setMessage("Park safely with ignition ON and engine off.\n\nThis sends KWP2000 ClearDTC (14 FF 00) to ETACS (620 → 504) and immediately re-reads stored ETACS DTCs.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear DTCs", (dialog, which) -> startOrCancel(Mode.CLEAR_ETACS_DTCS, null))
+                .show();
+    }
+
+    private void startOrCancel(Mode mode, VehicleCheck.WriteRequest writeReq) {
         if (session != null) {
-            session.stop(session.mode == Mode.LIVE ? "Live stopped." : "Check cancelled.", null);
+            session.stop(session.mode == Mode.LIVE ? "Live stopped." : "Check cancelled.", null, null);
             return;
         }
         if (permissionNeeded) { requestPermissions(new String[]{PERMISSION}, 1); return; }
@@ -552,11 +964,15 @@ public final class MainActivity extends Activity {
         if (index < 0 || index >= devices.size()) { status.setText("Choose your OBD adapter first."); return; }
         started = VehicleCheck.timestamp();
         reportStatus = "";
-        activeCapture = null;
+        boolean isWrite = mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT || mode == Mode.CLEAR_ETACS_DTCS;
+        if (!isWrite) {
+            loadCaptureIntoEditor(null, false, true);
+            filterBox.setText("");
+            modifiedOnlyBox.setChecked(false);
+        }
         summaryText = "";
         activeTab = TAB_SUMMARY;
-        filterBox.setText("");
-        session = new Session(devices.get(index), mode);
+        session = new Session(devices.get(index), mode, writeReq);
         renderReportView();
         scroll.setKeepScreenOn(true);
         vehicleActions(false);
@@ -565,8 +981,9 @@ public final class MainActivity extends Activity {
         picker.setVisibility(View.GONE);
         action.setText(mode == Mode.LIVE ? "Stop live" : "Cancel");
         scroll.scrollTo(0, 0);
-        status.setText("Connecting over serial Bluetooth…");
-        int timeoutMs = mode == Mode.ADAPTER ? 20000 : (mode == Mode.ETACS_FULL ? 60000 : 35000);
+        status.setText(isWrite ? "Connecting for ETACS write…" : "Connecting over serial Bluetooth…");
+        int timeoutMs = mode == Mode.ADAPTER ? 20000
+                : (mode == Mode.WRITE_VARIANT ? 90000 : (mode == Mode.ETACS_FULL || mode == Mode.WRITE_CUSTOM ? 60000 : 35000));
         ui.postDelayed(session.timeout, timeoutMs);
         new Thread(session, "adapter-check").start();
     }
@@ -578,25 +995,30 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
-        if (session != null) session.stop(interruption(), null);
+        if (session != null) session.stop(interruption(), null, null);
         super.onStop();
     }
 
     private final class Session implements Runnable {
         final BluetoothDevice device;
         final Mode mode;
+        final VehicleCheck.WriteRequest writeReq;
         volatile BluetoothSocket socket;
         volatile boolean cancelled;
-        final Runnable timeout = () -> stop(Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice, null);
+        final Runnable timeout = () -> stop(Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice, null, null);
 
-        Session(BluetoothDevice device, Mode mode) { this.device = device; this.mode = mode; }
+        Session(BluetoothDevice device, Mode mode, VehicleCheck.WriteRequest writeReq) {
+            this.device = device;
+            this.mode = mode;
+            this.writeReq = writeReq;
+        }
 
         void close() {
             BluetoothSocket s = socket;
             if (s != null) try { s.close(); } catch (IOException ignored) {}
         }
 
-        void stop(String message, Etacs.Capture cap) {
+        void stop(String message, Etacs.Capture cap, Etacs.WriteOutcome outcome) {
             if (session != this) return;
             session = null;
             cancelled = true;
@@ -609,11 +1031,29 @@ public final class MainActivity extends Activity {
             picker.setVisibility(View.VISIBLE);
             vehicleActions(true);
             reportStatus = message;
+
             if (cap != null && cap.hasCoding()) {
-                activeCapture = cap;
+                boolean isWrite = mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT;
+                if (isWrite && activeCapture != null && mode == Mode.WRITE_CUSTOM && activeCapture.hasVariant() && !cap.hasVariant()) {
+                    // Preserve existing Variant bytes when only Custom was written and read back.
+                    cap = new Etacs.Capture(cap.part, cap.software, cap.diagVersion,
+                            cap.vin.isEmpty() ? activeCapture.vin : cap.vin,
+                            activeCapture.variantData, activeCapture.variantTrailer,
+                            cap.customData, cap.dtcs, cap.sourceLabel);
+                }
+                loadCaptureIntoEditor(cap, true, !isWrite);
             }
             renderReportView();
             status.setText(message);
+
+            if (outcome != null && outcome.ok && outcome.rebooted) {
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Variant written & ETACS rebooted")
+                        .setMessage("Variant coding was written and ETACS rebooted. Mitsubishi ETACS typically resets Custom coding after a Variant write.\n\nWould you like to restore your saved Custom (.cuf) backup now?")
+                        .setNegativeButton("Later", null)
+                        .setPositiveButton("Restore Custom (.cuf)", (d, w) -> openDocument(REQ_RESTORE_FILE))
+                        .show();
+            }
         }
 
         void progress(String text) {
@@ -634,6 +1074,7 @@ public final class MainActivity extends Activity {
         @Override public void run() {
             String result;
             Etacs.Capture cap = null;
+            Etacs.WriteOutcome outcome = null;
             boolean linked = false;
             try {
                 socket = device.createRfcommSocketToServiceRecord(SPP);
@@ -651,10 +1092,11 @@ public final class MainActivity extends Activity {
                     message("Reading adapter…");
                     result = Probe.run(in, out, display, () -> cancelled).summary();
                 } else {
-                    message("Checking adapter and reading vehicle…");
-                    VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled);
+                    message(writeReq != null ? "Verifying safety gates & writing ETACS…" : "Checking adapter and reading vehicle…");
+                    VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled, writeReq, null);
                     result = check.run(mode);
                     cap = check.lastCapture();
+                    outcome = check.lastWriteOutcome();
                 }
             } catch (IOException | SecurityException e) {
                 result = linked ? "Incomplete reply. Check power and try again." :
@@ -665,7 +1107,8 @@ public final class MainActivity extends Activity {
             } finally { close(); }
             final String message = result;
             final Etacs.Capture finalCap = cap;
-            ui.post(() -> stop(message, finalCap));
+            final Etacs.WriteOutcome finalOutcome = outcome;
+            ui.post(() -> stop(message, finalCap, finalOutcome));
         }
     }
 }

@@ -1,11 +1,14 @@
 package app.asx.adaptercheck;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 
 final class Etacs {
     interface Exchange { String query(String command) throws IOException; }
+    interface Sleeper { void pause(long ms) throws InterruptedException; }
 
     static final class Capture {
         final String part;
@@ -37,6 +40,22 @@ final class Etacs {
         boolean hasCoding() { return hasVariant() || hasCustom(); }
     }
 
+    static final class WriteOutcome {
+        final boolean ok;
+        final boolean wrote;
+        final boolean rebooted;
+        final String summary;
+        final Capture updatedCapture;
+
+        WriteOutcome(boolean ok, boolean wrote, boolean rebooted, String summary, Capture updatedCapture) {
+            this.ok = ok;
+            this.wrote = wrote;
+            this.rebooted = rebooted;
+            this.summary = summary;
+            this.updatedCapture = updatedCapture;
+        }
+    }
+
     private static final String ASX_ID = "5A8704820013FF17013A020338363337413634342020";
     private static final String ASX_SOFTWARE = "5A9C0104820013FF3A020338363337413634342D42";
     private static final String[] SETUP = {
@@ -44,16 +63,33 @@ final class Etacs {
     };
     private final Exchange link;
     private final Probe.Display display;
+    private final Sleeper sleeper;
     private final StringBuilder log = new StringBuilder();
     private String result = "Identification pending", mirror = "unread";
     private Capture capture;
+    private WriteOutcome writeOutcome;
 
     Etacs(Exchange link, Probe.Display display) {
+        this(link, display, Thread::sleep);
+    }
+
+    Etacs(Exchange link, Probe.Display display, Sleeper sleeper) {
         this.link = link;
         this.display = display;
+        this.sleeper = sleeper == null ? Thread::sleep : sleeper;
     }
 
     Capture capture() { return capture; }
+    WriteOutcome writeOutcome() { return writeOutcome; }
+
+    private void pause(long ms) throws IOException {
+        try {
+            sleeper.pause(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException();
+        }
+    }
 
     private void show() {
         display.update("Experimental · 620 → 504\n" + result + "\nMirror setting · " + mirror
@@ -75,9 +111,11 @@ final class Etacs {
             if (reply == null) log.append("No reply from 504\n");
             else if (reply.matches("7F" + command.substring(0, 2) + "..")) {
                 log.append("Negative reply · ").append(reply).append('\n');
-                if (command.equals("1800FF00")) return reply;
+                if (command.equals("1800FF00") || command.equals("14FF00")) return reply;
             } else if (command.equals("1092") && reply.startsWith("50")) return reply;
             else if (command.equals("1081") && reply.startsWith("50")) return reply;
+            else if (command.equals("1101") && reply.startsWith("51")) return reply;
+            else if (command.equals("14FF00") && reply.startsWith("54")) return reply;
             else if (command.equals("21B0") && reply.startsWith("61B0")
                     && reply.length() > 12 && reply.length() <= 256) return reply.substring(4);
             else if (command.equals("21B2") && reply.startsWith("61B2")
@@ -125,6 +163,40 @@ final class Etacs {
             log.append("OK".equals(al) ? "OK\n" : al + "\n");
         }
         return null;
+    }
+
+    private void restoreEtacsFilter() throws IOException {
+        for (String cmd : SETUP) {
+            send(cmd);
+            log.append("OK\n");
+        }
+        send("ATCAF1");
+        log.append("OK\n");
+        send("ATSTFF");
+        log.append("OK\n");
+    }
+
+    private boolean openExtendedSession() throws IOException {
+        String sess = read("1092");
+        if (sess == null) {
+            log.append("Retrying extended session\n");
+            sess = read("1092");
+        }
+        if (sess != null) {
+            log.append("504 · ").append(sess).append('\n');
+            return true;
+        }
+        return false;
+    }
+
+    private void closeExtendedSession() {
+        try {
+            String closed = read("1081");
+            if (closed != null) log.append("504 · ").append(closed).append('\n');
+        } catch (IOException ignored) {
+            log.append("Session close skipped\n");
+        }
+        show();
     }
 
     String run(boolean custom) throws IOException {
@@ -188,30 +260,18 @@ final class Etacs {
         return "No matching pair of custom replies. No changes made.";
     }
 
-    /**
-     * Phase 1 read-only full ETACS capture: opens extended session 10 92, identifies ETACS,
-     * reads VIN (1A 90), compares duplicate Variant (21 B0) and Custom (21 B2) reads,
-     * checks ETACS trouble codes (18 00 FF 00), and closes back to default session (10 81).
-     */
     String runFull() throws IOException {
         String setupError = setupChannel(true);
         if (setupError != null) return setupError;
 
         boolean extendedSession = false;
         try {
-            String sess = read("1092");
-            if (sess == null) {
-                log.append("Retrying extended session\n");
-                sess = read("1092");
-            }
-            if (sess != null) {
-                extendedSession = true;
-                log.append("504 · ").append(sess).append('\n');
-            } else {
+            if (!openExtendedSession()) {
                 result = "ETACS session unavailable";
                 show();
                 return "ETACS did not open diagnostic session 10 92. No changes made.";
             }
+            extendedSession = true;
 
             String id = read("1A87");
             if (id == null || id.length() < 32 || !part(id).matches("8637[A-Z][0-9]{3}")) {
@@ -252,7 +312,6 @@ final class Etacs {
                 return "Unsupported ETACS part " + partNo + ". No coding read.";
             }
 
-            // Read Variant (21 B0) twice and verify exact match; keep last 4 bytes as trailer.
             byte[] variantData = new byte[0];
             byte[] variantTrailer = new byte[0];
             String varA = read("21B0");
@@ -274,7 +333,6 @@ final class Etacs {
                 }
             }
 
-            // Read Custom (21 B2) twice and verify exact match.
             byte[] customData = new byte[0];
             String cusA = read("21B2");
             if (cusA != null) {
@@ -293,33 +351,13 @@ final class Etacs {
                 }
             }
 
-            // Read ETACS DTCs (18 00 FF 00).
             String dtcRaw = read("1800FF00");
             EtacsDtc.Result dtcs = EtacsDtc.decodePayload(dtcRaw);
             if (dtcRaw != null) {
                 log.append("504 · ").append(dtcRaw.startsWith("58") ? "58 · " + dtcs.entries.size() + " DTCs\n" : dtcRaw + "\n");
             }
 
-            StringBuilder summary = new StringBuilder(result);
-            if (variantData.length > 0) {
-                String varHex = EtacsCatalog.toHex(variantData);
-                summary.append("\n\nVariant data · ").append(variantData.length).append(" bytes (CRC ")
-                       .append(CodingFile.crc16(varHex)).append(")\n").append(varHex)
-                       .append("\nVariant trailer · ").append(EtacsCatalog.toHex(variantTrailer));
-            } else {
-                summary.append("\n\nVariant data · unavailable");
-            }
-            if (customData.length > 0) {
-                String cusHex = EtacsCatalog.toHex(customData);
-                mirror = EtacsCatalog.decodeMirrorSetting(customData);
-                summary.append("\n\nCustom data · ").append(customData.length).append(" bytes (CRC ")
-                       .append(CodingFile.crc16(cusHex)).append(")\n").append(cusHex);
-            } else {
-                summary.append("\n\nCustom data · unavailable");
-            }
-            summary.append("\n\n").append(dtcs.summary);
-            result = summary.toString();
-
+            result = formatCaptureSummary(result, variantData, variantTrailer, customData, dtcs);
             capture = new Capture(partNo, swPart, diagVersion, vin, variantData, variantTrailer, customData, dtcs, "Live ETACS capture");
             show();
 
@@ -331,15 +369,483 @@ final class Etacs {
             }
             return "No matching ETACS coding reads. No changes made.";
         } finally {
-            if (extendedSession) {
-                try {
-                    String closed = read("1081");
-                    if (closed != null) log.append("504 · ").append(closed).append('\n');
-                } catch (IOException ignored) {
-                    log.append("Session close skipped\n");
+            if (extendedSession) closeExtendedSession();
+        }
+    }
+
+    /**
+     * Phase 2 Custom coding write (3B B2) with live profile check, exact length check,
+     * segmented ISO-TP TX (+ ATCAF1 fallback), mandatory read-back verification, and ETACS DTC check.
+     */
+    WriteOutcome writeCustom(String expectedPart, byte[] targetCustom) throws IOException {
+        if (targetCustom == null || targetCustom.length < EtacsCatalog.MIN_CUSTOM_BYTES) {
+            return finishWrite(false, false, false, "Custom coding payload is missing or too short.", null);
+        }
+        String setupError = setupChannel(true);
+        if (setupError != null) return finishWrite(false, false, false, setupError, null);
+        send("ATSTFF");
+        log.append("OK\n");
+
+        boolean extendedSession = false;
+        try {
+            if (!openExtendedSession()) {
+                result = "ETACS session unavailable";
+                return finishWrite(false, false, false, "ETACS did not open diagnostic session 10 92. Nothing written.", null);
+            }
+            extendedSession = true;
+
+            String id = read("1A87");
+            if (id == null || id.length() < 32 || !part(id).matches("8637[A-Z][0-9]{3}")) {
+                result = "ETACS identity unconfirmed";
+                return finishWrite(false, false, false, "Could not verify ETACS part number. Nothing written.", null);
+            }
+            String partNo = part(id);
+            int diagVersion = Integer.parseInt(id.substring(8, 12), 16);
+            log.append("504 · ").append(id).append('\n');
+            if (!EtacsCatalog.supportsPart(partNo)
+                    || (expectedPart != null && !expectedPart.isEmpty() && !expectedPart.equalsIgnoreCase(partNo))) {
+                result = "ETACS part mismatch · " + partNo;
+                return finishWrite(false, false, false,
+                        "ETACS part mismatch (expected " + expectedPart + ", got " + partNo + "). Nothing written.", null);
+            }
+            String sw = read("1A9C");
+            String swPart = (sw != null && sw.length() >= 32) ? part(sw) : "";
+            if (sw != null) log.append("504 · ").append(sw).append('\n');
+            String vinHex = read("1A90");
+            String vin = vinHex != null ? ascii(vinHex, 0, vinHex.length()).toUpperCase(Locale.ROOT) : "";
+
+            result = "ETACS profile matched · " + partNo + "\nDiagnostic version · " + diagVersion
+                    + "\nSoftware part · " + (swPart.isEmpty() ? "unavailable" : swPart);
+
+            String freshHex = read("21B2");
+            if (freshHex == null) {
+                return finishWrite(false, false, false, "Could not read current Custom coding before write. Nothing written.", null);
+            }
+            byte[] fresh = EtacsCatalog.parseHex(freshHex);
+            log.append("504 · 61B2 · ").append(fresh.length).append(" bytes (live)\n");
+            if (fresh.length != targetCustom.length) {
+                return finishWrite(false, false, false,
+                        "Custom length mismatch (unit has " + fresh.length + " bytes, staged has " + targetCustom.length + "). Nothing written.", null);
+            }
+            if (Arrays.equals(fresh, targetCustom)) {
+                Capture same = new Capture(partNo, swPart, diagVersion, vin, null, null, fresh, null, "Live Custom (unchanged)");
+                result = formatCaptureSummary(result, new byte[0], new byte[0], fresh, null);
+                return finishWrite(true, false, false, "ETACS already has these Custom settings. No write needed.", same);
+            }
+
+            byte[] message = join(new byte[]{0x3B, (byte) 0xB2}, targetCustom);
+            log.append("Writing Custom · ").append(targetCustom.length)
+               .append(" bytes (CRC ").append(CodingFile.crc16(EtacsCatalog.toHex(targetCustom))).append(")\n");
+            String reply = sendSegmentedWrite(message, true);
+            boolean ack = reply != null && reply.startsWith("7BB2");
+            if (reply != null) log.append("Write reply · ").append(reply).append('\n');
+
+            // Always read back live Custom bytes to verify persistence.
+            String verifyHex = read("21B2");
+            byte[] after = verifyHex != null ? EtacsCatalog.parseHex(verifyHex) : new byte[0];
+            boolean verified = Arrays.equals(after, targetCustom);
+            if (verifyHex != null) {
+                log.append("Read-back 61B2 · ").append(verified ? "VERIFIED MATCH\n" : "MISMATCH\n");
+            }
+
+            String dtcRaw = read("1800FF00");
+            EtacsDtc.Result dtcs = EtacsDtc.decodePayload(dtcRaw);
+
+            if (ack || verified) {
+                byte[] finalCustom = verified ? after : targetCustom;
+                result = formatCaptureSummary(result, new byte[0], new byte[0], finalCustom, dtcs);
+                Capture updated = new Capture(partNo, swPart, diagVersion, vin, null, null, finalCustom, dtcs, "Live Custom (verified write)");
+                String msg = verified
+                        ? "Custom coding written and verified by read-back."
+                        : "Custom coding accepted (7B B2), but read-back could not be confirmed. Re-read ETACS to verify.";
+                return finishWrite(true, true, false, msg, updated);
+            }
+
+            result = formatCaptureSummary(result, new byte[0], new byte[0], fresh, dtcs);
+            return finishWrite(false, false, false,
+                    "ETACS rejected Custom write" + formatNrc(reply) + ".", null);
+        } finally {
+            if (extendedSession) closeExtendedSession();
+        }
+    }
+
+    /**
+     * Phase 2 Variant coding write (3B B0) with strict Mitsubishi safety sequence:
+     * live ID & length check -> preserve 4-byte trailer -> disable DTC storage (85 02) ->
+     * re-open 10 92 -> SecurityAccess (27 01 / 27 02) -> segmented 3B B0 ->
+     * always re-enable DTC storage in finally -> ETACS reboot (11 01) -> reconnect ->
+     * post-reboot Variant + Custom + DTC read-back.
+     */
+    WriteOutcome writeVariant(String expectedPart, byte[] targetVariant) throws IOException {
+        if (targetVariant == null || targetVariant.length < EtacsCatalog.MIN_VARIANT_BYTES) {
+            return finishWrite(false, false, false, "Variant coding payload is missing or too short.", null);
+        }
+        String setupError = setupChannel(true);
+        if (setupError != null) return finishWrite(false, false, false, setupError, null);
+        send("ATSTFF");
+        log.append("OK\n");
+
+        boolean extendedSession = false;
+        boolean dtcDisabled = false;
+        try {
+            if (!openExtendedSession()) {
+                result = "ETACS session unavailable";
+                return finishWrite(false, false, false, "ETACS did not open diagnostic session 10 92. Nothing written.", null);
+            }
+            extendedSession = true;
+
+            String id = read("1A87");
+            if (id == null || id.length() < 32 || !part(id).matches("8637[A-Z][0-9]{3}")) {
+                result = "ETACS identity unconfirmed";
+                return finishWrite(false, false, false, "Could not verify ETACS part number. Nothing written.", null);
+            }
+            String partNo = part(id);
+            int diagVersion = Integer.parseInt(id.substring(8, 12), 16);
+            log.append("504 · ").append(id).append('\n');
+            if (!EtacsCatalog.supportsPart(partNo)
+                    || (expectedPart != null && !expectedPart.isEmpty() && !expectedPart.equalsIgnoreCase(partNo))) {
+                result = "ETACS part mismatch · " + partNo;
+                return finishWrite(false, false, false,
+                        "ETACS part mismatch (expected " + expectedPart + ", got " + partNo + "). Nothing written.", null);
+            }
+            int family = EtacsSecurity.familyForEtacs(partNo);
+            if (family == 0) {
+                return finishWrite(false, false, false,
+                        "Unknown SecurityAccess family for " + partNo + ". Nothing written.", null);
+            }
+            String sw = read("1A9C");
+            String swPart = (sw != null && sw.length() >= 32) ? part(sw) : "";
+            if (sw != null) log.append("504 · ").append(sw).append('\n');
+            String vinHex = read("1A90");
+            String vin = vinHex != null ? ascii(vinHex, 0, vinHex.length()).toUpperCase(Locale.ROOT) : "";
+
+            result = "ETACS profile matched · " + partNo + "\nDiagnostic version · " + diagVersion
+                    + "\nSoftware part · " + (swPart.isEmpty() ? "unavailable" : swPart);
+
+            String freshVarHex = read("21B0");
+            if (freshVarHex == null) {
+                return finishWrite(false, false, false, "Could not read live Variant coding before write. Nothing written.", null);
+            }
+            byte[] freshWhole = EtacsCatalog.parseHex(freshVarHex);
+            log.append("504 · 61B0 · ").append(freshWhole.length).append(" bytes (live)\n");
+            if (freshWhole.length < EtacsCatalog.MIN_VARIANT_BYTES + 4
+                    || freshWhole.length - 4 != targetVariant.length) {
+                return finishWrite(false, false, false,
+                        "Variant length mismatch (unit has " + Math.max(0, freshWhole.length - 4)
+                                + " data bytes, staged has " + targetVariant.length + "). Nothing written.", null);
+            }
+            byte[] liveTrailer = Arrays.copyOfRange(freshWhole, freshWhole.length - 4, freshWhole.length);
+            byte[] desiredWhole = join(targetVariant, liveTrailer);
+            if (Arrays.equals(freshWhole, desiredWhole)) {
+                byte[] freshData = Arrays.copyOf(freshWhole, freshWhole.length - 4);
+                Capture same = new Capture(partNo, swPart, diagVersion, vin, freshData, liveTrailer, null, null, "Live Variant (unchanged)");
+                result = formatCaptureSummary(result, freshData, liveTrailer, new byte[0], null);
+                return finishWrite(true, false, false, "ETACS already has these Variant settings. No write needed.", same);
+            }
+
+            // Disable DTC storage across CAN buses while writing Variant.
+            setDtcStorage(false);
+            dtcDisabled = true;
+
+            if (!openExtendedSession()) {
+                return finishWrite(false, false, false, "ETACS did not re-open session 10 92 before SecurityAccess. Nothing written.", null);
+            }
+
+            if (!unlock(family)) {
+                return finishWrite(false, false, false, "ETACS SecurityAccess denied. Variant was not written.", null);
+            }
+
+            byte[] message = join(new byte[]{0x3B, (byte) 0xB0}, desiredWhole);
+            log.append("Writing Variant · ").append(targetVariant.length)
+               .append(" bytes + 4-byte trailer (CRC ")
+               .append(CodingFile.crc16(EtacsCatalog.toHex(targetVariant))).append(")\n");
+            String reply = sendSegmentedWrite(message, false);
+            if (reply != null) log.append("Write reply · ").append(reply).append('\n');
+
+            boolean ack = reply != null && reply.startsWith("7BB0");
+            boolean landed = false;
+            if (!ack) {
+                String checkHex = read("21B0");
+                if (checkHex != null && Arrays.equals(EtacsCatalog.parseHex(checkHex), desiredWhole)) {
+                    landed = true;
+                    log.append("Read-back 61B0 · landed without write reply\n");
                 }
+            }
+            if (!ack && !landed) {
+                return finishWrite(false, false, false,
+                        "ETACS rejected Variant write" + formatNrc(reply) + ".", null);
+            }
+
+            // Re-enable DTC storage before rebooting ETACS.
+            setDtcStorage(true);
+            dtcDisabled = false;
+
+            pause(50L);
+            log.append("Rebooting ETACS (11 01)\n");
+            send("1101");
+            log.append("sent\n");
+            pause(50L);
+
+            boolean cameBack = false;
+            for (int attempt = 0; attempt < 6; attempt++) {
+                String sess = read("1092");
+                if (sess != null) {
+                    log.append("ETACS online after reboot (").append(sess).append(")\n");
+                    cameBack = true;
+                    break;
+                }
+                pause(400L);
+            }
+
+            byte[] finalVar = targetVariant;
+            byte[] finalTrailer = liveTrailer;
+            byte[] postCustom = new byte[0];
+            EtacsDtc.Result dtcs = null;
+            boolean verified = false;
+            if (cameBack) {
+                String postVarHex = read("21B0");
+                if (postVarHex != null) {
+                    byte[] postWhole = EtacsCatalog.parseHex(postVarHex);
+                    if (postWhole.length >= EtacsCatalog.MIN_VARIANT_BYTES + 4) {
+                        finalVar = Arrays.copyOf(postWhole, postWhole.length - 4);
+                        finalTrailer = Arrays.copyOfRange(postWhole, postWhole.length - 4, postWhole.length);
+                        verified = Arrays.equals(finalVar, targetVariant);
+                        log.append("Post-reboot 61B0 · ").append(verified ? "VERIFIED MATCH\n" : "DIFFERS\n");
+                    }
+                }
+                String postCusHex = read("21B2");
+                if (postCusHex != null) {
+                    postCustom = EtacsCatalog.parseHex(postCusHex);
+                    log.append("Post-reboot 61B2 · ").append(postCustom.length).append(" bytes\n");
+                }
+                String dtcRaw = read("1800FF00");
+                dtcs = EtacsDtc.decodePayload(dtcRaw);
+            } else {
+                extendedSession = false;
+                log.append("ETACS did not answer within reboot window\n");
+            }
+
+            result = formatCaptureSummary(result, finalVar, finalTrailer, postCustom, dtcs);
+            Capture updated = new Capture(partNo, swPart, diagVersion, vin, finalVar, finalTrailer, postCustom, dtcs,
+                    "Live ETACS (post-Variant reboot)");
+            String summary = verified
+                    ? "Variant written, verified, and ETACS rebooted. Custom coding in ETACS may have been reset — check or restore your .cuf backup."
+                    : "Variant written and ETACS rebooted. Re-read ETACS and restore your .cuf Custom backup if needed.";
+            return finishWrite(true, true, true, summary, updated);
+        } finally {
+            if (dtcDisabled) {
+                try {
+                    setDtcStorage(true);
+                } catch (IOException ignored) {
+                    log.append("Warning: could not re-enable DTC storage\n");
+                }
+            }
+            if (extendedSession) closeExtendedSession();
+        }
+    }
+
+    /**
+     * Clears stored ETACS trouble codes (service 14 FF 00) and immediately re-reads 18 00 FF 00.
+     */
+    String clearDtcs() throws IOException {
+        String setupError = setupChannel(true);
+        if (setupError != null) return setupError;
+        send("ATSTFF");
+        log.append("OK\n");
+
+        boolean extendedSession = false;
+        try {
+            if (!openExtendedSession()) {
+                result = "ETACS session unavailable";
                 show();
+                return "ETACS did not open diagnostic session 10 92. DTCs not cleared.";
+            }
+            extendedSession = true;
+            String cleared = read("14FF00");
+            boolean ok = cleared != null && cleared.startsWith("54");
+            if (cleared != null) log.append("504 · ").append(cleared).append('\n');
+
+            String dtcRaw = read("1800FF00");
+            EtacsDtc.Result dtcs = EtacsDtc.decodePayload(dtcRaw);
+            result = (ok ? "ETACS trouble codes cleared.\n\n" : "ETACS did not confirm DTC clear.\n\n") + dtcs.summary;
+            show();
+            return ok ? "ETACS trouble codes cleared." : "ETACS rejected DTC clear" + formatNrc(cleared) + ".";
+        } finally {
+            if (extendedSession) closeExtendedSession();
+        }
+    }
+
+    private WriteOutcome finishWrite(boolean ok, boolean wrote, boolean rebooted, String summary, Capture updated) {
+        if (updated != null) capture = updated;
+        writeOutcome = new WriteOutcome(ok, wrote, rebooted, summary, updated);
+        show();
+        return writeOutcome;
+    }
+
+    private String formatCaptureSummary(String header, byte[] variantData, byte[] variantTrailer,
+                                        byte[] customData, EtacsDtc.Result dtcs) {
+        StringBuilder summary = new StringBuilder(header);
+        if (variantData.length > 0) {
+            String varHex = EtacsCatalog.toHex(variantData);
+            summary.append("\n\nVariant data · ").append(variantData.length).append(" bytes (CRC ")
+                   .append(CodingFile.crc16(varHex)).append(")\n").append(varHex);
+            if (variantTrailer.length > 0) {
+                summary.append("\nVariant trailer · ").append(EtacsCatalog.toHex(variantTrailer));
             }
         }
+        if (customData.length > 0) {
+            String cusHex = EtacsCatalog.toHex(customData);
+            mirror = EtacsCatalog.decodeMirrorSetting(customData);
+            summary.append("\n\nCustom data · ").append(customData.length).append(" bytes (CRC ")
+                   .append(CodingFile.crc16(cusHex)).append(")\n").append(cusHex);
+        }
+        if (dtcs != null) {
+            summary.append("\n\n").append(dtcs.summary);
+        }
+        return summary.toString();
+    }
+
+    private void setDtcStorage(boolean enable) throws IOException {
+        String cmd = enable ? "8502FF0001" : "8502FF0002";
+        log.append(enable ? "Enabling DTC storage\n" : "Disabling DTC storage\n");
+        send("ATSH7DF");
+        log.append("OK\n");
+        send("ATCRA001");
+        log.append("OK\n");
+        send(cmd);
+        log.append("sent\n");
+        pause(1000L);
+
+        send("ATSH01C");
+        log.append("OK\n");
+        send("ATCRA001");
+        log.append("OK\n");
+        send(cmd);
+        log.append("sent\n");
+        pause(1000L);
+
+        restoreEtacsFilter();
+    }
+
+    private boolean unlock(int family) throws IOException {
+        log.append("2701  ");
+        show();
+        String seedRaw = link.query("2701");
+        String seedReply;
+        try {
+            seedReply = IsoTp.assemble(seedRaw, "504", "2701");
+        } catch (IllegalArgumentException ex) {
+            seedReply = IsoTp.parseRawReply(seedRaw, "504");
+        }
+        if (seedReply == null || !seedReply.startsWith("6701") || seedReply.length() < 12) {
+            log.append("Seed rejected").append(formatNrc(seedReply)).append('\n');
+            return false;
+        }
+        log.append("seed received\n");
+        String seedHex = seedReply.substring(4, 12);
+        String keyHex = EtacsSecurity.computeKeyHex(family, seedHex);
+
+        log.append("2702  ");
+        show();
+        String keyRaw = link.query("2702" + keyHex);
+        String keyReply;
+        try {
+            keyReply = IsoTp.assemble(keyRaw, "504", "2702" + keyHex);
+        } catch (IllegalArgumentException ex) {
+            keyReply = IsoTp.parseRawReply(keyRaw, "504");
+        }
+        boolean granted = keyReply != null && keyReply.startsWith("6702")
+                && keyReply.length() >= 6 && keyReply.substring(4, 6).equals("34");
+        log.append(granted ? "access granted\n" : "access denied" + formatNrc(keyReply) + "\n");
+        return granted;
+    }
+
+    private String sendSegmentedWrite(byte[] payload, boolean allowAutoFallback) throws IOException {
+        List<String> frames = IsoTp.segmentFrames(payload);
+        String answer = null;
+        try {
+            send("ATAT0");
+            log.append("OK\n");
+            send("ATCAF0");
+            log.append("OK\n");
+            send("ATST03");
+            log.append("OK\n");
+            send("ATR0");
+            log.append("OK\n");
+
+            send(frames.get(0));
+            log.append("FF\n");
+            pause(10L);
+            for (int i = 1; i < frames.size(); i++) {
+                send(frames.get(i));
+                log.append("CF").append(i).append('\n');
+            }
+
+            String atr1Raw = send("ATR1");
+            log.append("OK\n");
+            answer = IsoTp.parseRawReply(atr1Raw, "504");
+            if (answer == null || IsoTp.isPending(answer)) {
+                send("ATST73");
+                log.append("OK\n");
+                for (int tries = 0; tries < 6 && (answer == null || IsoTp.isPending(answer)); tries++) {
+                    String pingRaw = send("023E02");
+                    String parsed = IsoTp.parseRawReply(pingRaw, "504");
+                    log.append(parsed == null ? "waiting\n" : parsed + "\n");
+                    if (parsed != null && !IsoTp.isPending(parsed)) {
+                        answer = parsed;
+                        break;
+                    }
+                }
+            }
+        } finally {
+            restoreFormatting();
+        }
+
+        if (answer == null && allowAutoFallback) {
+            log.append("Retrying write with CAN auto-format\n");
+            String hex = EtacsCatalog.toHex(payload);
+            String raw = send(hex);
+            answer = IsoTp.parseRawReply(raw, "504");
+            if (IsoTp.isPending(answer)) {
+                for (int tries = 0; tries < 6 && (answer == null || IsoTp.isPending(answer)); tries++) {
+                    String pingRaw = send("3E02");
+                    String parsed = IsoTp.parseRawReply(pingRaw, "504");
+                    log.append(parsed == null ? "waiting\n" : parsed + "\n");
+                    if (parsed != null && !IsoTp.isPending(parsed)) {
+                        answer = parsed;
+                        break;
+                    }
+                }
+            } else {
+                log.append(answer == null ? "empty\n" : answer + "\n");
+            }
+        }
+        return answer;
+    }
+
+    private void restoreFormatting() {
+        for (String cmd : new String[]{"ATAT1", "ATFCSM1", "ATCAF1", "ATR1", "ATSTFF"}) {
+            try {
+                link.query(cmd);
+            } catch (IOException ignored) {}
+        }
+    }
+
+    private static byte[] join(byte[] a, byte[] b) {
+        byte[] out = new byte[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    private static String formatNrc(String reply) {
+        if (reply == null || reply.length() < 6 || !reply.startsWith("7F")) return "";
+        String nrc = reply.substring(4, 6).toUpperCase(Locale.ROOT);
+        if (nrc.equals("31")) return " (NRC 0x31: value not supported by ETACS)";
+        if (nrc.equals("22")) return " (NRC 0x22: conditions not correct)";
+        if (nrc.equals("33")) return " (NRC 0x33: security access denied)";
+        if (nrc.equals("35")) return " (NRC 0x35: invalid key)";
+        if (nrc.equals("36")) return " (NRC 0x36: exceeded attempts)";
+        return " (NRC 0x" + nrc + ")";
     }
 }

@@ -1,6 +1,6 @@
 package app.asx.adaptercheck;
 
-import java.util.Locale;
+import java.util.*;
 
 final class IsoTp {
     private IsoTp() {}
@@ -48,5 +48,86 @@ final class IsoTp {
         if (expected == 0) return null;
         if (data.length() != expected) throw new IllegalArgumentException();
         return data.toString();
+    }
+
+    /**
+     * Splits a multi-byte diagnostic payload into 8-byte ISO-TP CAN frames
+     * (First Frame 10 LL + 6 bytes, Consecutive Frames 21..2F, 20.. + 7 bytes each, zero-padded to 8 bytes).
+     */
+    static List<String> segmentFrames(byte[] payload) {
+        if (payload == null || payload.length == 0 || payload.length > 4095) {
+            throw new IllegalArgumentException("Payload length out of ISO-TP range.");
+        }
+        List<String> frames = new ArrayList<>();
+        if (payload.length <= 7) {
+            byte[] sf = new byte[8];
+            sf[0] = (byte) payload.length;
+            System.arraycopy(payload, 0, sf, 1, payload.length);
+            frames.add(EtacsCatalog.toHex(sf));
+            return frames;
+        }
+        byte[] ff = new byte[8];
+        ff[0] = (byte) (0x10 | ((payload.length >>> 8) & 0x0F));
+        ff[1] = (byte) (payload.length & 0xFF);
+        int take = Math.min(6, payload.length);
+        System.arraycopy(payload, 0, ff, 2, take);
+        frames.add(EtacsCatalog.toHex(ff));
+
+        int offset = take;
+        int seq = 1;
+        while (offset < payload.length) {
+            byte[] cf = new byte[8];
+            cf[0] = (byte) (0x20 | (seq & 0x0F));
+            int n = Math.min(7, payload.length - offset);
+            System.arraycopy(payload, offset, cf, 1, n);
+            frames.add(EtacsCatalog.toHex(cf));
+            offset += n;
+            seq = (seq + 1) & 0x0F;
+        }
+        return frames;
+    }
+
+    /**
+     * Parses a raw single-frame CAN reply returned under ATCAF0 (with or without the 3-char CAN header).
+     * Skips TesterPresent (7E 02) echoes and ResponsePending (7F xx 78) frames when a final reply follows.
+     * Returns null if no frame is present, or "7Fxx78" if only ResponsePending was seen.
+     */
+    static String parseRawReply(String raw, String source) {
+        if (raw == null) return null;
+        String pending = null;
+        for (String line : raw.toUpperCase(Locale.ROOT).split("[\\r\\n]+")) {
+            String s = line.replaceAll("\\s+", "")
+                    .replace(">", "")
+                    .replace("SEARCHING...", "")
+                    .replace("SEARCHING", "");
+            if (s.isEmpty() || s.equals("OK") || s.equals("NODATA") || s.equals("STOPPED")
+                    || s.equals("?") || s.contains("ERROR") || s.contains("UNABLE")) {
+                continue;
+            }
+            if (source != null && s.startsWith(source) && s.length() >= 7) {
+                s = s.substring(source.length());
+            }
+            if (s.length() == 17 && s.startsWith("8")) s = s.substring(1);
+            if (!s.matches("[0-9A-F]+") || s.length() < 4 || s.length() % 2 != 0) continue;
+            int pci = Integer.parseInt(s.substring(0, 2), 16);
+            String body;
+            if (pci > 0 && pci <= 7 && s.length() >= (pci + 1) * 2) {
+                body = s.substring(2, (pci + 1) * 2);
+            } else {
+                body = s;
+            }
+            if (body.startsWith("7E02") || body.equals("7E")) continue;
+            if (body.length() >= 6 && body.startsWith("7F") && body.substring(4, 6).equals("78")) {
+                pending = body.substring(0, 6);
+                continue;
+            }
+            return body;
+        }
+        return pending;
+    }
+
+    static boolean isPending(String payload) {
+        return payload != null && payload.length() >= 6
+                && payload.startsWith("7F") && payload.substring(4, 6).equals("78");
     }
 }

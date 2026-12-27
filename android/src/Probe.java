@@ -141,7 +141,7 @@ final class Probe {
     static String readReply(InputStream in, String cmd) throws IOException {
         boolean diagnostic = !cmd.startsWith("AT");
         boolean startup = false;
-        int limit = cmd.equals("03") ? 16384 : 512;
+        int limit = (cmd.equals("03") || cmd.startsWith("18") || cmd.startsWith("21")) ? 16384 : 512;
         StringBuilder buf = new StringBuilder();
         for (int i = 0; i < limit; i++) {
             int b = in.read();
