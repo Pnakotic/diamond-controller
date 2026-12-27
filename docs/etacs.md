@@ -82,4 +82,4 @@ Both formats interoperate with MMCodingWriter / MUT Coding Mitsubishi and can be
 3. Prefer **Custom** writes (`3B B2`) whenever a setting lives in Custom (such as `Auto fold mirror` at `B3 &0xF0`) — no SecurityAccess or ETACS reboot is required.
 4. For **Variant** writes (`3B B0`), follow the [coding precautions](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/00/html/M100101500178100ENG.HTM), expect ETACS to reboot (`11 01`) and reset Custom coding, restore your `.cuf` backup afterward if needed, and check ETACS DTCs.
 
-Keep vehicle reports, VINs, signing keys, and `.kon`/`.cuf` backups private and out of Git. See also [MMC ELM Reader notes](mmc-elm-reader.md) and [MMCodingWriter inspection](mmcodingwriter.md).
+Keep vehicle reports, VINs, signing keys, and `.kon`/`.cuf` backups private and out of Git. See also [MMC ELM Reader notes](mmc-elm-reader.md).
