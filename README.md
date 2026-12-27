@@ -2,7 +2,7 @@
 
 Diamond Controller is an independent Android diagnostic and ETACS coding editor for a 2012 Mitsubishi ASX (unaffiliated with Mitsubishi Motors). It reads, decodes, backs up, edits, and safely writes all supported ETACS **Variant** (172 fields) and **Custom** (40 fields) settings for the `8637A640`–`8637A647` ETACS family over a Bluetooth Classic ELM327 adapter.
 
-## Android 1.0.0 (Phase 2 — Full Custom & Variant ETACS Editor)
+## Android 1.0.1 (Full Custom & Variant ETACS Editor)
 
 - **Full ETACS read & decode**: Opens extended session `10 92`, identifies module (`1A 87`), software (`1A 9C`), and VIN (`1A 90`), compares duplicate Variant (`21 B0`, preserving the 4-byte trailer) and Custom (`21 B2`) reads, and reads ETACS trouble codes (`18 00 FF 00`). Verified live on a 2012 EUR 4WD 1.8L DI-DC 6MT ASX (`8637A644-B`, diag version `19`, 50 Variant + 4 trailer bytes, 25 Custom bytes).
 - **Interactive Custom & Variant editor**: Tap any of the **40 Custom** or **172 Variant** setting cards to stage changes, search by keyword, filter to modified settings only, and view `GEN2` hardware/module advisories.

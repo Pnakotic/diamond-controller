@@ -1,4 +1,4 @@
-# Diamond Controller Android (`1.0.0`)
+# Diamond Controller Android (`1.0.1`)
 
 Diamond Controller is a standalone, zero-dependency Java Android app (`minSdk 23`, `targetSdk 35`, package `app.asx.adaptercheck`) that reads, decodes, backs up, edits, and safely writes ETACS **Variant** (172 fields) and **Custom** (40 fields) coding for the Mitsubishi `8637A640`–`8637A647` family over a Bluetooth Classic ELM327 adapter.
 
@@ -16,7 +16,7 @@ For the APK, install zip, Android SDK Platform 35 and Build Tools 35.0.0. Set `A
 
 The build uses a temporary test key unless `ASX_TEST_KEY` points to a persistent local test keystore. Keep signing keys out of Git. A new key cannot update the original installation in place. Use a separate device or emulator and preserve the original installation and exported reports.
 
-## What to verify on a test device (1.0.0 Phase 2)
+## What to verify on a test device (1.0.1)
 
 1. **Offline editor check (no car needed)**: Tap **Inspect / edit saved file offline** and load your saved `.cuf` or `.kon` backup. Confirm tapping any setting card opens the option picker, highlights modified settings, and filters via search + **Show modified settings only**.
 2. **Baseline read & backup**: Park with parking brake on, ignition ON, engine off, and healthy battery (`11.5–15.5 V`). Run **Read ETACS Variant + Custom** and export both **Save Variant backup (`.kon`)** and **Save Custom backup (`.cuf`)**.
