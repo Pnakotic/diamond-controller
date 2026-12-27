@@ -1,30 +1,44 @@
-# Diamond Controller 0.3.0
+# Android 0.8.1 recovery
 
-A test build for Android 6 or later. The offline demo needs an up-to-date Android System WebView. The separate adapter screen checks an already paired Bluetooth Classic serial (SPP) adapter. The Bluetooth logo alone cannot distinguish Classic from BLE. No phone, dongle or vehicle was available for a hardware test.
+The [archived APK](https://github.com/Pnakotic/diamond-controller/blob/794b0be22a9f5b552523ece649feeec09b0de8d6/Diamond-Controller-0.8.1.apk) is the owner's original upload. The Java sources in this checkout are a reconstruction from the APK's DEX instructions, manifest, field reports and earlier Android sources. The original source archive, private signing key and original test suite were unavailable. Method bodies, UI details, error handling and tests were recreated. Behavioural equivalence and compilation remain unverified. No replacement APK was issued.
 
-## Offline preview
+## Identify the archived file
 
-Start the app and tap **Run simulation** to replay a virtual adapter check. Try **Missing prompt** to see a timeout or **Low supply voltage** to review a voltage warning. **Show text report** provides a selectable copy labelled as a simulation. The fault guide uses manual input and sample codes. Tap **Mirror lab** to explore the Winter and Summer profiles. Bluetooth is unused on this screen. Under **My plan**, tap **Show plan to copy** and use Android’s text selection to copy your checklist. The preview loads the bundled planner with network and file access disabled. There is no JavaScript bridge to Bluetooth.
+| Property | Value |
+| --- | --- |
+| Package | `app.asx.adaptercheck` |
+| Version | 0.8.1 (11) |
+| Minimum / target API | 23 / 35 |
+| File size | 41,446 bytes |
+| APK SHA-256 | `d38adb8e352b02460ef86931b0f11d7cf873ce46167966776fdfbe1abe9ac544` |
+| Signing certificate SHA-256 | `a16739269f993e943812339f7480dbfe25b892fffd4a74f86d2979b65ed9120b` |
+| classes.dex SHA-256 | `93b33b4bddcfcbba5ce8c58dff99324724f7328412737050c00848be563406a2` |
 
-## Run the check
+The seven ZIP entry CRCs and the four manifest payload digests matched. The v2 and v3 signed content digests and RSA signatures checked against the embedded key. This establishes internal integrity. The certificate has no independent identity attestation. To check a downloaded copy, run these commands from its directory with Android Build Tools installed.
 
-1. Park safely with the engine off. Plug in your adapter and press its power button if needed. Check for the PWR light. The adapter only needs power for this test.
-2. Pair your adapter in Android Bluetooth settings using its own pairing instructions. Close other diagnostic apps that might hold the connection.
-3. Open Diamond Controller and tap **Open Bluetooth adapter checker**. On Android 12 or later grant Nearby devices access. Select only your OBD adapter, tap Check adapter and keep the app open. The entire session has a 20-second deadline.
-4. Review the results before copying. The app omits the Bluetooth address and device name from copied results. The adapter can provide a custom description. Remove anything personal before sharing. Unplug the adapter after the test.
+```sh
+sha256sum Diamond-Controller-0.8.1.apk
+"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs Diamond-Controller-0.8.1.apk
+```
 
-If the adapter does not appear, tell us the Bluetooth name and whether it appears only inside a particular OBD app. BLE-only adapters need a different connection. A failed Classic connection alone doesn't establish the cause. A question mark usually means that query was unrecognized.
+## Test and build the reconstruction
 
-## What it checks
+Use JDK 17 or 21 on Linux. From the repository root, run the JVM-only tests without any hardware.
 
-The serial output is limited to ATI (reported ID), AT@1 (description), ATDP (protocol setting) and ATRV (adapter supply voltage), each terminated by a single carriage return. The app stops on a missing prompt, invalid framing or disconnection. It sends no diagnostic requests to vehicle modules, reads no VIN, changes no settings and has no network permission. The Copy results button places the displayed report on the system clipboard.
+```sh
+./android/test.sh
+```
 
-Voltage warnings below 12.0 V or above 15.0 V are prompts to check the reading independently. Battery condition cannot be inferred from this reading alone. The reported version is self-declared. AUTO or a protocol name does not demonstrate communication with the car. This app cannot determine whether the dongle supports Mitsubishi ETACS customisation. It cannot change the mirrors.
+The tests use in-memory streams and synthetic custom data. They check adapter prompts, errors, ISO-TP frame ordering, mode 03 code replies, stationary checks, profile matching, duplicate reads, unit conversion and comparison of saved reports. The separate browser comparator has its own tests in `node tools/etacs.test.cjs`.
 
-The 2012 ASX workshop manual lists "Auto fold mirror" and "Not Auto" under M.U.T.-III ETACS customisation. A Mitsubishi workshop can check that option for the specific car. Record the original setting before making a change.
+For the APK, install zip, Android SDK Platform 35 and Build Tools 35.0.0. Set `ANDROID_HOME` to the SDK root and run `./android/build.sh`. The script runs the JVM tests, packages the native activity, signs a local test build at `android/Diamond-Controller.apk` and verifies that build's signature.
 
-## Build from source
+The build uses a temporary test key unless `ASX_TEST_KEY` points to a persistent local test keystore. Keep signing keys out of Git. A new key cannot update the original installation in place. Use a separate device or emulator and preserve the original installation and exported reports.
 
-This project uses plain Java and the Android SDK, with no external runtime dependencies. On Linux, provide JDK 17 or 21, zip, Android platform 35 and Android build-tools 35.0.0. Set ANDROID_HOME and run ./build.sh from the android directory with the sibling planner directory present. The script runs simulated serial tests, compiles the APK and verifies its test signature. BT and PLATFORM can override the build-tools directory and android.jar path.
+## What to verify on a test device
 
-The script generates a temporary test signing key by default. Set ASX_TEST_KEY to a private local test keystore path for repeat builds. Do not use a production key. Android requires uninstalling an earlier build if the signing key changes. The supplied APK is self-signed for testing.
+1. Pair the Bluetooth Classic serial adapter in Android settings. Close competing apps. Check Nearby devices permission on Android 12 and later. Select the paired adapter and run **Check adapter only**. Connection banners should never become identity or voltage data.
+2. While parked, check **Read snapshot**, **Start live** and **Read stored codes**. Live readings are sequential. Test Stop, timeout and app backgrounding. A missing reply must never be shown as zero faults. The 12–15 V warning is a screening aid.
+3. For either experimental ETACS read, set the parking brake, leave ignition on and the engine off. The check requires a CAN 11/500 response from `7E8`, advertised RPM and speed, and zero readings for both. **Identify ETACS** requests only the two module identification records. **Read ETACS custom data** also requires both exact profile records before comparing two `21 B2` reads. See [field notes](../docs/etacs.md).
+4. **Save text report** uses Android's document picker. **Compare with saved report** accepts the matching 25-byte report format including the 0.8.0 line-break variant. Android shows one-based byte numbers. The offline browser uses zero-based offsets. A difference does not identify a mirror setting.
+5. The app attempts to restore adapter defaults at a complete prompt. After cancellation or a lost connection, power-cycle the adapter before another session. Keep vehicle reports and backups private.
