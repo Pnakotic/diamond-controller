@@ -1,0 +1,32 @@
+name: Inspect uploaded Diamond Controller 0.8.1
+on:
+  push:
+    branches: [recover-081]
+    paths: [.github/workflows/inspect-081.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the archived APK without running it
+        run: |
+          echo 'd38adb8e352b02460ef86931b0f11d7cf873ce46167966776fdfbe1abe9ac544  Diamond-Controller-0.8.1.apk' | sha256sum -c -
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs Diamond-Controller-0.8.1.apk
+      - name: Recover Java listings from the verified DEX
+        run: |
+          unzip -p Diamond-Controller-0.8.1.apk classes.dex > "$RUNNER_TEMP/classes.dex"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 -o jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip
+          echo '1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3  jadx.zip' | sha256sum -c -
+          unzip -q jadx.zip -d jadx
+          bash jadx/bin/jadx --no-res --show-bad-code --no-inline-methods -d decoded classes.dex || echo "Review partial output"
+          cd decoded/sources/app/asx/adaptercheck
+          for file in *.java; do
+            echo "Listing $file"
+            sed 's/^/JAVA | /' "$file"
+          done
