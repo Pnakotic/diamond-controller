@@ -1,18 +1,18 @@
 # Diamond Controller
 
-Diamond Controller is an independent Android diagnostic and ETACS coding tool for a 2012 Mitsubishi ASX (unaffiliated with Mitsubishi Motors). The goal is to safely inspect, back up, and eventually edit all supported ETACS **Variant** and **Custom** settings (including **Auto fold mirror**). **Phase 1 (`0.9.0`) is strictly read-only** — there is no fault clearing or coding write command in this build.
+Diamond Controller is an independent Android diagnostic and ETACS coding editor for a 2012 Mitsubishi ASX (unaffiliated with Mitsubishi Motors). It reads, decodes, backs up, edits, and safely writes all supported ETACS **Variant** (172 fields) and **Custom** (40 fields) settings for the `8637A640`–`8637A647` ETACS family over a Bluetooth Classic ELM327 adapter.
 
-## Android 0.9.0 (Phase 1 — Read-only full Variant & Custom decoder)
+## Android 1.0.0 (Phase 2 — Full Custom & Variant ETACS Editor)
 
-- **Full ETACS read**: Opens extended session `10 92`, identifies the ETACS part (`1A 87`), software (`1A 9C`), and VIN (`1A 90`), reads **Variant** (`21 B0`, preserving the 4-byte trailer) and **Custom** (`21 B2`) twice each to verify consistency, checks ETACS trouble codes (`18 00 FF 00`), and closes back to default session (`10 81`).
-- **Decoded inspector & backups**: Decodes all **172 Variant** and **40 Custom** settings for the `8637A640`–`8637A647` ETACS family with live search filtering, exports standard CRC-16 `.kon` (Variant) and `.cuf` (Custom) backups, and loads saved `.kon`/`.cuf`/`.txt` files offline.
+- **Full ETACS read & decode**: Opens extended session `10 92`, identifies module (`1A 87`), software (`1A 9C`), and VIN (`1A 90`), compares duplicate Variant (`21 B0`, preserving the 4-byte trailer) and Custom (`21 B2`) reads, and reads ETACS trouble codes (`18 00 FF 00`). Verified live on a 2012 EUR 4WD 1.8L DI-DC 6MT ASX (`8637A644-B`, diag version `19`, 50 Variant + 4 trailer bytes, 25 Custom bytes).
+- **Interactive Custom & Variant editor**: Tap any of the **40 Custom** or **172 Variant** setting cards to stage changes, search by keyword, filter to modified settings only, and view `GEN2` hardware/module advisories.
+- **Safe segmented ISO-TP writes & restore**:
+  - **Custom write (`3B B2`)**: Mandatory `.cuf` backup gate, staged diff confirmation, segmented ISO-TP TX (+ `ATCAF1` fallback), and automatic `21 B2` read-back verification.
+  - **Variant write (`3B B0`)**: Mandatory `.kon` + `.cuf` backup gate, `85 02` DTC suppression/re-enable (`finally`-guarded), `27 01`/`27 02` SecurityAccess, live 4-byte trailer preservation, `11 01` ETACS reboot, post-reboot reconnect + read-back, and an automatic prompt to restore your `.cuf` Custom backup afterward.
+  - **Safety gates**: Every write requires `0 RPM`, `0 km/h`, `11.5–15.5 V` battery voltage, live part-number and length verification, an automatic in-app snapshot backup, and one-tap **Restore backup (`.kon` / `.cuf`)** + **Clear ETACS trouble codes (`14 FF 00`)**.
 - [Build, test and verification instructions](android/README.md). Earlier archived APK: [0.8.1 upload](https://github.com/Pnakotic/diamond-controller/blob/794b0be22a9f5b552523ece649feeec09b0de8d6/Diamond-Controller-0.8.1.apk) on `recover-081`.
 
-The app connects to a paired Bluetooth Classic serial adapter. It checks the adapter, reads advertised engine data, shows sequential live readings, checks stored emissions codes, identifies ETACS, reads/decodes Variant + Custom coding and ETACS DTCs, and exports/compares reports and `.kon`/`.cuf` backups locally. No simulator is packaged in this build.
-
 ## Research and comparison
-
-Two field sessions on the 2012 ASX returned identical 25-byte Custom payloads on module `8637A644`, software `8637A644-B`, diagnostic version 19 (`GEN2`). Offline inspection of public `MmcElmReader.apk` `0.256` established the full 172-field Variant (`21 B0`) and 40-field Custom (`21 B2`) coding map for the `8637A640`–`8637A647` family, including **Auto fold mirror** at Custom `byte[3]` high nibble (`0xF0`: `0 = Not Auto`, `1 = Open Vehicle SPD`, `2 = Open/Close by IG`, `3 = OPN/CLS Keyless`).
 
 - [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, ETACS replies, workshop codes and validation checklist.
 - [MMC ELM Reader compatibility](docs/mmc-elm-reader.md) documents the `GEN2` match, verified 0.256 Variant/Custom field map, protocol sequence, and hardware advisories.
@@ -23,11 +23,12 @@ Android's raw byte diff shows both 0-based and 1-based byte positions; the brows
 
 The [historical browser planner](planner/index.html) has the 0.3.0 simulation and reference tables. It runs separately.
 
-## Next steps
+## Safe field workflow
 
-1. Decode your saved 25-byte ASX report offline in [`tools/compare.html`](tools/compare.html) or Android's **Inspect saved file** to verify all 40 decoded Custom values match the car.
-2. Run **Read ETACS Variant + Custom** on the 2012 ASX (ignition ON, engine off), verify the 172 decoded Variant fields and ETACS DTCs, and save timestamped `.kon` and `.cuf` backups.
-3. Proceed to **Phase 2**: interactive Custom + Variant editor with `GEN2` safety warnings, mandatory backup gate, segmented ISO-TP writes (`3B B2` and `3B B0` with `27 01`/`27 02` SecurityAccess, `85 02` DTC suppression, `11 01` reboot), read-back verification, and one-tap restore.
+1. Run **Read ETACS Variant + Custom** with parking brake on, ignition ON, and engine off.
+2. Tap **Save Variant backup (`.kon`)** and **Save Custom backup (`.cuf`)** and keep both files safe and out of Git.
+3. Start with a **Custom-only** change (for example, `Auto fold mirror` → `Not Auto` at Custom `B3 &0xF0`), confirm the staged diff, write via `3B B2`, and verify read-back + physical vehicle behaviour.
+4. For any **Variant** change, confirm both `.kon` and `.cuf` backups are saved first, expect ETACS to reboot (`11 01`), restore your `.cuf` Custom backup if reset, and check/clear ETACS DTCs afterward.
 
 Keep vehicle identifiers, diagnostic logs, signing keys and configuration backups out of Git.
 

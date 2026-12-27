@@ -6,8 +6,20 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 
 final class VehicleCheck {
-    enum Mode { ADAPTER, SNAPSHOT, LIVE, CODES, ETACS, CUSTOM, ETACS_FULL }
+    enum Mode { ADAPTER, SNAPSHOT, LIVE, CODES, ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS }
 
+    static final class WriteRequest {
+        final String expectedPart;
+        final byte[] targetData;
+
+        WriteRequest(String expectedPart, byte[] targetData) {
+            this.expectedPart = expectedPart == null ? "" : expectedPart;
+            this.targetData = targetData == null ? new byte[0] : Arrays.copyOf(targetData, targetData.length);
+        }
+    }
+
+    private static final double MIN_WRITE_VOLTS = 11.5;
+    private static final double MAX_WRITE_VOLTS = 15.5;
     private static final String[] SETUP = {"ATD", "ATM0", "ATTP6", "ATCAF1", "ATH1"};
     private static final String[] PAGES = {"0100","0120","0140","0160","0180","01A0","01C0","01E0"};
     private static final Parameter[] LIVE = {Parameter.MODULE, Parameter.RPM, Parameter.COOLANT, Parameter.SPEED};
@@ -15,23 +27,35 @@ final class VehicleCheck {
     private final OutputStream output;
     private final Probe.Display display;
     private final Probe.Cancellation cancel;
+    private final WriteRequest writeRequest;
+    private final Etacs.Sleeper sleeper;
     private final BitSet supported = new BitSet();
     private String current, source, heading;
     private boolean changed, atPrompt, partial;
+    private double adapterVolts = -1;
     private Etacs.Capture capture;
+    private Etacs.WriteOutcome writeOutcome;
 
     private static final class Failure extends IOException {
         Failure(String message) { super(message); }
     }
 
     VehicleCheck(InputStream input, OutputStream output, Probe.Display display, Probe.Cancellation cancel) {
+        this(input, output, display, cancel, null, null);
+    }
+
+    VehicleCheck(InputStream input, OutputStream output, Probe.Display display, Probe.Cancellation cancel,
+                 WriteRequest writeRequest, Etacs.Sleeper sleeper) {
         this.input = input;
         this.output = output;
         this.display = display;
         this.cancel = cancel;
+        this.writeRequest = writeRequest;
+        this.sleeper = sleeper;
     }
 
     Etacs.Capture lastCapture() { return capture; }
+    Etacs.WriteOutcome lastWriteOutcome() { return writeOutcome; }
 
     static String timestamp() {
         return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).format(new Date());
@@ -50,6 +74,21 @@ final class VehicleCheck {
         return reply.toUpperCase(Locale.ROOT);
     }
 
+    private static double parseAdapterVolts(Probe.Result adapter) {
+        for (Probe.Reading r : adapter.readings) {
+            if ("ATRV".equals(r.command) && Probe.VOLTS.matcher(r.value).matches()) {
+                try {
+                    return Double.parseDouble(r.value.substring(0, r.value.length() - 1).trim());
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isWriteMode(Mode mode) {
+        return mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT || mode == Mode.CLEAR_ETACS_DTCS;
+    }
+
     String run(Mode mode) {
         if (mode == Mode.ADAPTER) throw new IllegalArgumentException();
         Probe.Result adapter = Probe.run(input, output, display, cancel);
@@ -57,6 +96,7 @@ final class VehicleCheck {
         if (!adapter.stoppedAt.isEmpty()) return adapter.summary();
         if (!adapter.recognised()) return "Unknown adapter. Vehicle check skipped.";
         heading = adapter.readings.get(0).value;
+        adapterVolts = parseAdapterVolts(adapter);
         String result;
         try {
             result = execute(mode);
@@ -78,6 +118,12 @@ final class VehicleCheck {
     }
 
     private String execute(Mode mode) throws IOException {
+        if (isWriteMode(mode)) {
+            if (adapterVolts < MIN_WRITE_VOLTS || adapterVolts > MAX_WRITE_VOLTS) {
+                String shown = adapterVolts < 0 ? "unavailable" : String.format(Locale.ROOT, "%.1f V", adapterVolts);
+                throw new Failure("Battery voltage " + shown + " is outside safe write range (11.5–15.5 V). Write blocked.");
+            }
+        }
         publish("Preparing CAN connection…");
         for (String command : SETUP) {
             if (!query(command).equals("OK"))
@@ -96,7 +142,7 @@ final class VehicleCheck {
         }
         heading += "  ·  CAN 11/500  ·  ECU " + source;
         if (first.size() > 1) heading += "\nResponders " + first.keySet();
-        if (mode == Mode.ETACS || mode == Mode.CUSTOM || mode == Mode.ETACS_FULL)
+        if (mode == Mode.ETACS || mode == Mode.CUSTOM || mode == Mode.ETACS_FULL || isWriteMode(mode))
             return checkEtacs(bitmap(first.get(source)), mode);
         if (mode == Mode.CODES) {
             String codes = StoredCodes.decode(query("03"), source);
@@ -114,8 +160,24 @@ final class VehicleCheck {
             throw new Failure("Expected ASX engine response missing. ETACS check skipped.");
         if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
             throw new Failure("Zero RPM and zero speed required. ETACS check skipped.");
-        Etacs etacs = new Etacs(this::query, this::publish);
-        String summary = mode == Mode.ETACS_FULL ? etacs.runFull() : etacs.run(mode == Mode.CUSTOM);
+
+        Etacs etacs = new Etacs(this::query, this::publish, sleeper);
+        String summary;
+        if (mode == Mode.ETACS_FULL) {
+            summary = etacs.runFull();
+        } else if (mode == Mode.WRITE_CUSTOM) {
+            if (writeRequest == null) throw new Failure("No Custom coding staged.");
+            writeOutcome = etacs.writeCustom(writeRequest.expectedPart, writeRequest.targetData);
+            summary = writeOutcome.summary;
+        } else if (mode == Mode.WRITE_VARIANT) {
+            if (writeRequest == null) throw new Failure("No Variant coding staged.");
+            writeOutcome = etacs.writeVariant(writeRequest.expectedPart, writeRequest.targetData);
+            summary = writeOutcome.summary;
+        } else if (mode == Mode.CLEAR_ETACS_DTCS) {
+            summary = etacs.clearDtcs();
+        } else {
+            summary = etacs.run(mode == Mode.CUSTOM);
+        }
         capture = etacs.capture();
         return summary;
     }

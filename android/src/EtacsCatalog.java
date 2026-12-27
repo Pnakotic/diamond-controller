@@ -428,6 +428,28 @@ final class EtacsCatalog {
         return result.toString();
     }
 
+    static int countChangedFields(Bank bank, byte[] before, byte[] after) {
+        if (before == null || after == null) return 0;
+        int count = 0;
+        for (Field f : fieldsFor(bank)) {
+            if (!f.fits(before) || !f.fits(after)) continue;
+            if (f.readCode(before) != f.readCode(after)) count++;
+        }
+        return count;
+    }
+
+    static List<String> collectModifiedWarnings(Bank bank, byte[] before, byte[] after) {
+        List<String> warnings = new ArrayList<>();
+        if (before == null || after == null) return warnings;
+        for (Field f : fieldsFor(bank)) {
+            if (f.warning.isEmpty() || !f.fits(before) || !f.fits(after)) continue;
+            if (f.readCode(before) != f.readCode(after)) {
+                warnings.add(f.name + ": " + f.warning);
+            }
+        }
+        return warnings;
+    }
+
     static byte[] parseHex(String hex) {
         if (hex == null) throw new IllegalArgumentException("Null hex string.");
         String clean = hex.replaceAll("\\s+", "").toUpperCase(Locale.ROOT);

@@ -4,6 +4,6 @@ cd "$(dirname "$0")"
 classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
 javac --release 8 -encoding UTF-8 -d "$classes" \
-    src/{Probe,VehicleCheck,Etacs,EtacsCatalog,CodingFile,EtacsDtc,Parameter,IsoTp,StoredCodes,CustomComparison}.java test/*.java
+    src/{Probe,VehicleCheck,Etacs,EtacsCatalog,EtacsSecurity,CodingFile,EtacsDtc,Parameter,IsoTp,StoredCodes,CustomComparison}.java test/*.java
 java -ea -cp "$classes" app.asx.adaptercheck.ProbeTest
 java -ea -cp "$classes" app.asx.adaptercheck.VehicleTest

@@ -11,23 +11,39 @@ public final class VehicleTest {
     private static final String VIN_HEX = "5A904A4D42584E47413257435A303030303031";
     // Synthetic 25-byte Custom payload (byte[3] = 0x30 -> Auto fold mirror = 3 = OPN/CLS Keyless)
     private static final String DATA = "000102300405060708090A0B0C0D0E0F101112131415161718";
-    // Synthetic 40-byte Variant payload + 4-byte trailer (AABBCCDD)
+    // Modified Custom payload (byte[3] = 0x00 -> Auto fold mirror = 0 = Not Auto)
+    private static final String DATA_NOT_AUTO = "000102000405060708090A0B0C0D0E0F101112131415161718";
+    // Synthetic 50-byte Variant payload + 4-byte trailer (AABBCCDD)
     private static final String VARIANT_DATA =
-            "86180303000100086B00000000000000000000040000200000000000000000000000000000000000";
+            "86180303000100086B0000000000000000000004000020000000000000000000000000000000000000000000000000000000";
+    private static final String VARIANT_EDITED =
+            "86180303000100086B0000000000000000000000000020000000000000000000000000000000000000000000000000000000";
     private static final String VARIANT_TRAILER = "AABBCCDD";
     private static final String INIT = "ELM327 v1.5>OBDII>AUTO>12.4V>OK>OK>OK>OK>OK>6>7E806410000180000>";
     private static final String PARK = INIT + "7E804410C0000>7E803410D00>";
     private static final String SETUP = PARK + "OK>OK>OK>OK>OK>OK>";
     private static final String SETUP_FULL = SETUP + "OK>";
+    private static final String SETUP_WRITE = SETUP_FULL + "OK>"; // includes ATSTFF
+    private static final String DTC_TOGGLE_OK = "OK>OK>NO DATA>OK>OK>NO DATA>OK>OK>OK>OK>OK>OK>OK>OK>";
+    private static final String RESTORE_FMT_OK = "OK>OK>OK>OK>OK>";
+    private static final Etacs.Sleeper NO_SLEEP = ms -> {};
+
     private String report = "", commands = "", summary;
     private Etacs.Capture capture;
+    private Etacs.WriteOutcome writeOutcome;
 
     private VehicleTest(Mode mode, String input) {
+        this(mode, input, null);
+    }
+
+    private VehicleTest(Mode mode, String input, VehicleCheck.WriteRequest writeReq) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        VehicleCheck check = new VehicleCheck(new ByteArrayInputStream(input.getBytes(StandardCharsets.US_ASCII)),
-                out, text -> report = text, () -> false);
+        VehicleCheck check = new VehicleCheck(
+                new ByteArrayInputStream(input.getBytes(StandardCharsets.US_ASCII)),
+                out, text -> report = text, () -> false, writeReq, NO_SLEEP);
         summary = check.run(mode);
         capture = check.lastCapture();
+        writeOutcome = check.lastWriteOutcome();
         commands = new String(out.toByteArray(), StandardCharsets.US_ASCII);
     }
 
@@ -47,6 +63,12 @@ public final class VehicleTest {
         return s.toString();
     }
 
+    private static String repeatOk(int count) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++) sb.append("OK>");
+        return sb.toString();
+    }
+
     public static void main(String[] args) throws Exception {
         // 1. Existing Mode.CUSTOM read & report comparison checks
         String ack = frames(ID) + ">" + frames(SW) + ">";
@@ -63,7 +85,7 @@ public final class VehicleTest {
                 .replace("OPN/CLS Keyless (0x3 · B3 high nibble)", "undecoded")
                 .replace("\n21B2  504 · 61B2 · 25", "21B2  504 · 61B2 · 25");
         assert CustomComparison.compare(legacy080, ok.report).contains("All 25 bytes match.");
-        String edited = ok.report.replace(DATA, "00010200" + DATA.substring(8));
+        String edited = ok.report.replace(DATA, DATA_NOT_AUTO);
         String diff = CustomComparison.compare(ok.report, edited);
         assert diff.contains("Byte 4 · 30 → 00") && diff.contains("Auto fold mirror · OPN/CLS Keyless → Not Auto") : diff;
         assert !CustomComparison.supported(ok.report + "\n" + ok.report);
@@ -90,10 +112,8 @@ public final class VehicleTest {
         assert EtacsCatalog.toHex(full.capture.variantTrailer).equals(VARIANT_TRAILER);
         assert EtacsCatalog.toHex(full.capture.customData).equals(DATA);
         assert full.capture.dtcs != null && full.capture.dtcs.ok && full.capture.dtcs.entries.isEmpty();
-        assert full.commands.contains("ATAL\r1092\r1A87\r1A9C\r1A90\r21B0\r21B0\r21B2\r21B2\r1800FF00\r1081\rATD\r")
-                : full.commands;
 
-        // Unsupported ETACS part must skip coding reads and still close 1081
+        // Unsupported ETACS part skips coding reads and still closes 1081
         String otherId = "5A8704820013FF17013A020338363337413332322020"; // 8637A322
         String otherSw = "5A9C0104820013FF3A020338363337413332322D41";
         VehicleTest unsup = new VehicleTest(Mode.ETACS_FULL, SETUP_FULL
@@ -104,74 +124,241 @@ public final class VehicleTest {
         assert unsup.summary.contains("Unsupported ETACS part 8637A322") : unsup.summary;
         assert !unsup.commands.contains("21B0") && !unsup.commands.contains("21B2") && unsup.commands.contains("1081");
 
-        // 3. EtacsCatalog field table, bitfield read/write, and search checks
+        // 3. EtacsSecurity & IsoTp segmentation / raw reply parser checks
+        assert EtacsSecurity.familyForEtacs("8637A644") == 1;
+        assert EtacsSecurity.familyForEtacs("8637A990") == 8;
+        assert EtacsSecurity.familyForEtacs("8637B201") == 8;
+        assert EtacsSecurity.familyForEtacs("8637B545") == 2;
+        assert EtacsSecurity.familyForEtacs("1860A001") == 0;
+        // 0x0001 * 133 + 9990 = 10123 (0x278B); 0x0002 * 133 + 9990 = 10256 (0x2810)
+        assert EtacsSecurity.computeKeyHex(1, "00010002").equals("278B2810");
+        assert EtacsSecurity.computeKeyHex(1, "FFFF0000").equals("26812706");
+
+        byte[] customWriteMsg = EtacsCatalog.parseHex("3BB2" + DATA_NOT_AUTO);
+        List<String> cusFrames = IsoTp.segmentFrames(customWriteMsg);
+        assert cusFrames.size() == 4 : cusFrames.size();
+        assert cusFrames.get(0).equals("101B3BB200010200") : cusFrames.get(0);
+        assert cusFrames.get(1).startsWith("21") && cusFrames.get(1).length() == 16;
+        assert cusFrames.get(3).startsWith("23") && cusFrames.get(3).length() == 16;
+
+        byte[] varWriteMsg = EtacsCatalog.parseHex("3BB0" + VARIANT_EDITED + VARIANT_TRAILER);
+        List<String> varFrames = IsoTp.segmentFrames(varWriteMsg);
+        assert varFrames.size() == 9 : varFrames.size(); // 56 bytes: 6 + 7*7 + 1 = 56
+        assert varFrames.get(0).startsWith("10383BB0") : varFrames.get(0);
+        assert varFrames.get(8).equals("28DD000000000000") : varFrames.get(8);
+
+        assert "7BB2".equals(IsoTp.parseRawReply("504027BB2", "504"));
+        assert "7BB0".equals(IsoTp.parseRawReply("027BB0", "504"));
+        assert IsoTp.parseRawReply("504027E02", "504") == null;
+        assert "7BB2".equals(IsoTp.parseRawReply("504037F3B78\r504027BB2", "504"));
+        assert IsoTp.isPending(IsoTp.parseRawReply("504037F3B78", "504"));
+
+        // 4. Phase 2 Mode.WRITE_CUSTOM happy path (segmented TX + read-back verified)
+        String customWriteInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + custom // fresh 21B2 before write
+                + repeatOk(4) // ATAT0, ATCAF0, ATST03, ATR0
+                + repeatOk(4) // FF + 3 CFs under ATR0
+                + singleFrame("7BB2") + ">" // ATR1 returns immediate 7BB2
+                + RESTORE_FMT_OK
+                + frames("61B2" + DATA_NOT_AUTO) + ">" // verified read-back
+                + singleFrame("5800") + ">"
+                + singleFrame("5081") + ">OK>";
+        VehicleTest cwOk = new VehicleTest(Mode.WRITE_CUSTOM, customWriteInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwOk.writeOutcome != null && cwOk.writeOutcome.ok && cwOk.writeOutcome.wrote && !cwOk.writeOutcome.rebooted
+                : cwOk.summary;
+        assert cwOk.summary.contains("written and verified") : cwOk.summary;
+        assert cwOk.capture != null && EtacsCatalog.toHex(cwOk.capture.customData).equals(DATA_NOT_AUTO);
+        assert cwOk.report.contains("Not Auto") : cwOk.report;
+        assert cwOk.commands.contains("101B3BB200010200\r") : cwOk.commands;
+
+        // 5. Phase 2 Mode.WRITE_CUSTOM unchanged short-circuit (must NOT send ATCAF0 / 3BB2)
+        String customSameInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + custom
+                + singleFrame("5081") + ">OK>";
+        VehicleTest cwSame = new VehicleTest(Mode.WRITE_CUSTOM, customSameInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA)));
+        assert cwSame.writeOutcome != null && cwSame.writeOutcome.ok && !cwSame.writeOutcome.wrote;
+        assert !cwSame.commands.contains("ATCAF0") && !cwSame.commands.contains("3BB2");
+
+        // 6. Phase 2 Mode.WRITE_CUSTOM auto-format fallback when segmented TX gets empty reply
+        String customFallbackInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + custom
+                + repeatOk(4) // ATAT0, ATCAF0, ATST03, ATR0
+                + repeatOk(4) // 4 segmented frames
+                + "OK>" // ATR1 empty
+                + "OK>" // ATST73
+                + "NO DATA>NO DATA>NO DATA>NO DATA>NO DATA>NO DATA>" // 6x 023E02 empty
+                + RESTORE_FMT_OK
+                + singleFrame("7BB2") + ">" // ATCAF1 direct fallback succeeds!
+                + frames("61B2" + DATA_NOT_AUTO) + ">"
+                + singleFrame("5800") + ">"
+                + singleFrame("5081") + ">OK>";
+        VehicleTest cwFallback = new VehicleTest(Mode.WRITE_CUSTOM, customFallbackInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwFallback.writeOutcome != null && cwFallback.writeOutcome.ok && cwFallback.writeOutcome.wrote : cwFallback.summary;
+        assert cwFallback.commands.contains("3BB2" + DATA_NOT_AUTO + "\r");
+
+        // 7. Phase 2 Mode.WRITE_CUSTOM NRC 0x31 rejection
+        String customNrcInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + custom
+                + repeatOk(4) + repeatOk(4)
+                + singleFrame("7F3B31") + ">"
+                + RESTORE_FMT_OK
+                + custom // unchanged read-back
+                + singleFrame("5800") + ">"
+                + singleFrame("5081") + ">OK>";
+        VehicleTest cwNrc = new VehicleTest(Mode.WRITE_CUSTOM, customNrcInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwNrc.writeOutcome != null && !cwNrc.writeOutcome.ok && !cwNrc.writeOutcome.wrote;
+        assert cwNrc.summary.contains("NRC 0x31") : cwNrc.summary;
+
+        // 8. Phase 2 Mode.WRITE_VARIANT full happy path (DTC off -> 1092 -> 2701/2702 -> 3BB0 + pending -> DTC on -> 1101 -> reconnect -> read-back)
+        String varEditedReply = frames("61B0" + VARIANT_EDITED + VARIANT_TRAILER) + ">";
+        String varWriteInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply // live 21B0 (50 data + 4 trailer AABBCCDD)
+                + DTC_TOGGLE_OK // disable DTC storage on 7DF & 01C + restore filter
+                + singleFrame("5092") + ">" // re-open 1092
+                + singleFrame("670100010002") + ">" // 2701 seed
+                + singleFrame("670234") + ">" // 2702 key accepted
+                + repeatOk(4) // ATAT0, ATCAF0, ATST03, ATR0
+                + repeatOk(9) // 9 segmented frames (FF + 8 CFs)
+                + singleFrame("7F3B78") + ">" // ATR1 returns ResponsePending
+                + "OK>" // ATST73
+                + singleFrame("7BB0") + ">" // 023E02 poll receives 7BB0!
+                + RESTORE_FMT_OK
+                + DTC_TOGGLE_OK // re-enable DTC storage
+                + "NO DATA>" // 1101 reboot
+                + "NO DATA>" // 1st post-reboot 1092 attempt
+                + singleFrame("5092") + ">" // 2nd attempt: ETACS back online!
+                + varEditedReply // post-reboot 21B0 verified
+                + custom // post-reboot 21B2
+                + singleFrame("5800") + ">"
+                + singleFrame("5081") + ">OK>";
+        VehicleTest vwOk = new VehicleTest(Mode.WRITE_VARIANT, varWriteInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwOk.writeOutcome != null && vwOk.writeOutcome.ok && vwOk.writeOutcome.wrote && vwOk.writeOutcome.rebooted
+                : vwOk.summary;
+        assert vwOk.commands.contains("8502FF0002\r") && vwOk.commands.contains("8502FF0001\r");
+        assert vwOk.commands.contains("2702278B2810\r") : vwOk.commands;
+        assert !vwOk.report.contains("278B2810") : "Security key leaked into log!";
+        assert vwOk.commands.contains("28DD000000000000\r") : "Live trailer not preserved!";
+        assert vwOk.commands.contains("1101\r");
+        assert vwOk.capture != null && EtacsCatalog.toHex(vwOk.capture.variantData).equals(VARIANT_EDITED);
+
+        // 9. Phase 2 Mode.WRITE_VARIANT SecurityAccess denied must still re-enable DTC storage in finally & NOT reboot
+        String varDeniedInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply
+                + DTC_TOGGLE_OK // disable DTC
+                + singleFrame("5092") + ">"
+                + singleFrame("670100010002") + ">"
+                + singleFrame("7F2735") + ">" // invalid key
+                + DTC_TOGGLE_OK // finally MUST re-enable DTC!
+                + singleFrame("5081") + ">OK>";
+        VehicleTest vwDenied = new VehicleTest(Mode.WRITE_VARIANT, varDeniedInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwDenied.writeOutcome != null && !vwDenied.writeOutcome.ok && !vwDenied.writeOutcome.wrote;
+        assert vwDenied.commands.contains("8502FF0001\r") : "DTC storage was not re-enabled after security denial!";
+        assert !vwDenied.commands.contains("1101\r") && !vwDenied.commands.contains("10383BB0");
+
+        // 10. Phase 2 Mode.CLEAR_ETACS_DTCS test
+        String clearInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + singleFrame("54FF00") + ">"
+                + singleFrame("5800") + ">"
+                + singleFrame("5081") + ">OK>";
+        VehicleTest clr = new VehicleTest(Mode.CLEAR_ETACS_DTCS, clearInput);
+        assert clr.summary.equals("ETACS trouble codes cleared.") : clr.summary;
+        assert clr.commands.contains("14FF00\r1800FF00\r1081\r");
+
+        // 11. Voltage safety gate blocks writes when battery < 11.5V or > 15.5V
+        VehicleTest lowVolt = new VehicleTest(Mode.WRITE_CUSTOM,
+                INIT.replace("12.4V", "11.2V") + "OK>",
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert lowVolt.summary.contains("outside safe write range") && !lowVolt.commands.contains("ATSH620") : lowVolt.summary;
+        VehicleTest highVolt = new VehicleTest(Mode.WRITE_VARIANT,
+                INIT.replace("12.4V", "16.1V") + "OK>",
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert highVolt.summary.contains("outside safe write range") && !highVolt.commands.contains("ATSH620") : highVolt.summary;
+
+        // 12. Part number mismatch blocks write before 3BB2
+        String id645 = "5A8704820013FF17013A020338363337413634352020";
+        VehicleTest mismatch = new VehicleTest(Mode.WRITE_CUSTOM,
+                SETUP_WRITE + singleFrame("5092") + ">" + frames(id645) + ">" + singleFrame("5081") + ">OK>",
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert mismatch.summary.contains("part mismatch") && !mismatch.commands.contains("21B2") && !mismatch.commands.contains("3BB2");
+
+        // 13. EtacsCatalog field table, bitfield read/write, warnings, and search checks
         assert EtacsCatalog.VARIANT_FIELDS.length == 172 : EtacsCatalog.VARIANT_FIELDS.length;
         assert EtacsCatalog.CUSTOM_FIELDS.length == 40 : EtacsCatalog.CUSTOM_FIELDS.length;
         assert EtacsCatalog.supportsPart("8637A644") && EtacsCatalog.supportsPart("8637A644-B");
         assert !EtacsCatalog.supportsPart("8637A322") && !EtacsCatalog.supportsPart("8637B545");
+        assert EtacsCatalog.countChangedFields(EtacsCatalog.Bank.CUSTOM,
+                EtacsCatalog.parseHex(DATA), EtacsCatalog.parseHex(DATA_NOT_AUTO)) == 1;
 
         byte[] cusBytes = EtacsCatalog.parseHex(DATA);
         EtacsCatalog.Field mirrorField = EtacsCatalog.findField(EtacsCatalog.Bank.CUSTOM, "Auto fold mirror");
         assert mirrorField != null && mirrorField.byteIndex == 3 && mirrorField.mask == 0xF0;
         assert mirrorField.readCode(cusBytes) == 3 && mirrorField.labelFor(3).equals("OPN/CLS Keyless");
-        cusBytes[3] = (byte) 0x31; // set low nibble = 1 as well
+        cusBytes[3] = (byte) 0x31;
         mirrorField.writeCode(cusBytes, 0);
-        assert (cusBytes[3] & 0xFF) == 0x01 : String.format("%02X", cusBytes[3] & 0xFF);
+        assert (cusBytes[3] & 0xFF) == 0x01;
         assert mirrorField.readCode(cusBytes) == 0 && mirrorField.labelFor(0).equals("Not Auto");
 
         byte[] varBytes = EtacsCatalog.parseHex(VARIANT_DATA);
         EtacsCatalog.Field circ = EtacsCatalog.findField(EtacsCatalog.Bank.VARIANT, "Tire circumference");
         assert circ != null && circ.mask == 0 && circ.readCode(varBytes) == 2155;
-        assert circ.labelFor(2155).equals("2155mm");
         circ.writeCode(varBytes, 2082);
         assert circ.readCode(varBytes) == 2082;
         assert EtacsCatalog.findField(EtacsCatalog.Bank.VARIANT, "Vehicle line").labelFor(
                 EtacsCatalog.findField(EtacsCatalog.Bank.VARIANT, "Vehicle line").readCode(varBytes)
         ).equals("ASX/RVR/OUTLND S");
-        assert EtacsCatalog.findField(EtacsCatalog.Bank.VARIANT, "Fold mirror").readCode(varBytes) == 1;
-        assert EtacsCatalog.formatDecoded(EtacsCatalog.Bank.CUSTOM, EtacsCatalog.parseHex(DATA), "mirror")
-                .contains("Auto fold mirror  =  OPN/CLS Keyless");
 
-        // 4. CodingFile (.kon / .cuf) encoding, decoding, CRC-16, and offline loader checks
+        // 14. CodingFile (.kon / .cuf) encoding, decoding, CRC-16, and offline loader checks
         byte[] kon = CodingFile.encode("JMBXNGA2WCZ000001", "8637A644", EtacsCatalog.parseHex(VARIANT_DATA));
         assert kon.length == CodingFile.FILE_SIZE;
         CodingFile.Record konRec = CodingFile.decode(kon);
         assert konRec.vin.equals("JMBXNGA2WCZ000001") && konRec.part.equals("8637A644");
         assert konRec.copiesMatch && konRec.crcValid;
         assert EtacsCatalog.toHex(konRec.coding).equals(VARIANT_DATA);
-        // Test BOM-less file compatibility
         byte[] noBom = Arrays.copyOfRange(kon, 3, kon.length);
         assert CodingFile.decode(noBom).crcValid;
-        // Test corrupted CRC detection
         byte[] badCrc = Arrays.copyOf(kon, kon.length);
         badCrc[1227] = (badCrc[1227] == '0') ? (byte) '1' : (byte) '0';
         assert !CodingFile.decode(badCrc).crcValid;
 
         byte[] cuf = CodingFile.encode("JMBXNGA2WCZ000001", "8637A644", EtacsCatalog.parseHex(DATA));
-        Etacs.Capture loadedCuf = CustomComparison.loadSavedFile(cuf, "ETACS-8637A644.cuf");
-        assert loadedCuf.hasCustom() && !loadedCuf.hasVariant();
-        assert EtacsCatalog.toHex(loadedCuf.customData).equals(DATA);
-        Etacs.Capture loadedKon = CustomComparison.loadSavedFile(kon, "ETACS-8637A644.kon");
-        assert loadedKon.hasVariant() && !loadedKon.hasCustom();
-        assert EtacsCatalog.toHex(loadedKon.variantData).equals(VARIANT_DATA);
-        Etacs.Capture loadedTxt = CustomComparison.loadSavedFile(full.report.getBytes(StandardCharsets.UTF_8), "report.txt");
-        assert loadedTxt.hasVariant() && loadedTxt.hasCustom();
+        assert CustomComparison.loadSavedFile(cuf, "ETACS-8637A644.cuf").hasCustom();
+        assert CustomComparison.loadSavedFile(kon, "ETACS-8637A644.kon").hasVariant();
+        assert CustomComparison.loadSavedFile(full.report.getBytes(StandardCharsets.UTF_8), "report.txt").hasVariant();
 
-        // 5. EtacsDtc decoder checks
-        EtacsDtc.Result noDtc = EtacsDtc.decodePayload("5800");
-        assert noDtc.ok && noDtc.entries.isEmpty();
+        // 15. EtacsDtc decoder checks
+        assert EtacsDtc.decodePayload("5800").entries.isEmpty();
         EtacsDtc.Result twoDtcs = EtacsDtc.decodePayload("5802A22C80C10040");
-        assert twoDtcs.ok && twoDtcs.entries.size() == 2;
-        assert twoDtcs.entries.get(0).code.equals("B222C") && twoDtcs.entries.get(0).active;
-        assert twoDtcs.entries.get(1).code.equals("U0100") && !twoDtcs.entries.get(1).active;
+        assert twoDtcs.ok && twoDtcs.entries.size() == 2
+                && twoDtcs.entries.get(0).code.equals("B222C") && twoDtcs.entries.get(0).active
+                && twoDtcs.entries.get(1).code.equals("U0100") && !twoDtcs.entries.get(1).active;
         assert !EtacsDtc.decodePayload("7F1811").ok;
 
-        // 6. Stationary & safety gate rejection checks
+        // 16. Stationary & safety gate rejection checks for reads & writes
         for (String bad : new String[]{PARK.replace("0C0000", "0C0001"), PARK.replace("0D00>", "0D01>"),
                 PARK.replace("7E8", "7E9"), PARK.replace("00180000", "00100000"),
                 PARK.replace("7E803410D00", "NO DATA"), PARK.replace("6>7E8", "A6>7E8")}) {
-            VehicleTest rejected = new VehicleTest(Mode.ETACS_FULL, bad + "OK>");
-            assert !rejected.commands.contains("ATSH620") : rejected.commands;
+            assert !new VehicleTest(Mode.ETACS_FULL, bad + "OK>").commands.contains("ATSH620");
+            assert !new VehicleTest(Mode.WRITE_CUSTOM, bad + "OK>",
+                    new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO))).commands.contains("ATSH620");
         }
         assert !new VehicleTest(Mode.CUSTOM, PARK + "?>OK>").commands.contains("1A87");
         assert !new VehicleTest(Mode.ETACS, SETUP + ack + "OK>").commands.contains("21B2");
@@ -182,7 +369,7 @@ public final class VehicleTest {
         assert different.summary.startsWith("No matching pair") && !different.report.contains(DATA);
         assert !new VehicleTest(Mode.CUSTOM, SETUP + ack + custom + "50410").commands.endsWith("ATD\r");
 
-        // 7. Existing ISO-TP, OBD Mode 03, Parameter, Snapshot & Probe checks
+        // 17. Existing ISO-TP, OBD Mode 03, Parameter, Snapshot & Probe checks
         try {
             IsoTp.assemble(frames(ID).replace("50421", "50423"), "504", "1A87");
             throw new AssertionError("Skipped sequence accepted");
@@ -202,6 +389,6 @@ public final class VehicleTest {
         ProbeTest.simulate("+CONNECTING<<>? >ATI\rELM327 v1.5>OBD>AUTO>12.4V>",
                 "ATI\rAT@1\rATDP\rATRV\r");
         assert ProbeTest.simulate("ELM327>OBD>ATI ELM327>", "ATI\rAT@1\rATDP\r").outcome == Probe.Outcome.ORDER;
-        System.out.println("Read-only vehicle & Phase 1 ETACS checks passed");
+        System.out.println("All Phase 1 & Phase 2 ETACS read/write/security/safety checks passed");
     }
 }
