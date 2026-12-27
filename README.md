@@ -2,9 +2,17 @@
 
 Diamond Controller is an independent Android app and offline planner for the 2012 Mitsubishi ASX. It is not affiliated with or endorsed by Mitsubishi Motors. The first goal is to investigate how to disable automatic mirror folding while keeping the cabin switch usable.
 
-**Current status** — Version 0.3.0 includes a virtual serial adapter, fault-code guide and mirror simulator. A separate Android screen checks a paired Bluetooth Classic adapter. Neither tool reads ETACS or changes vehicle settings. Testing with a physical adapter and ASX is pending.
+## Field research and source status
 
-## Try diagnostics without a car
+**The owner observed folding when locking the car.** Two sessions with builds 0.8.0 and 0.8.1 returned the same 25 ETACS customisation bytes on module `8637A644`, software `8637A644-B`, diagnostic version 19. The mirror setting is still undecoded. No vehicle changes were made.
+
+- [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, ETACS replies, workshop codes and evidence needed to identify the mirror setting.
+- [MMCodingWriter 2.3 inspection](docs/mmcodingwriter.md) records the PE sections and reproducible string search.
+- [Compare two saved reports](tools/compare.html) locally. Download the repository and open `tools/compare.html` with `tools/etacs.js` alongside it. Use complete English reports from the same vehicle. Run `node tools/etacs.test.cjs` to check the comparison logic with synthetic data.
+
+**Android source in this checkout** remains at 0.3.0. It includes a virtual adapter, planner and a separate Bluetooth adapter check. The later field results came from separate builds. Building this checkout will not reproduce the 0.8.1 APK or read ETACS.
+
+## Try the 0.3.0 demo without a car
 
 Open [the standalone HTML demo](planner/index.html) locally in a current browser or launch the Android app.
 
@@ -61,10 +69,9 @@ With Node.js, Playwright and its Chromium browser installed, run `node planner/t
 
 ## Next steps
 
-1. Test the Bluetooth Classic serial connection with a paired adapter while parked. Inspect the reported identity and supported adapter queries.
-2. Compare the simulated mirror behaviours with actual vehicle behaviour while parked.
-3. Verify model-specific diagnostic support before attempting any ETACS reads. An ELM version string alone cannot establish compatibility.
-4. Require verified original settings, backup, recovery and read-back checks before offering any changes. Option or variant coding can reset customisations.
+1. Reconcile the original 0.8.1 Android source with this checkout and run its tests before publishing a new build.
+2. Compare independently labelled mirror settings on the same ETACS profile. The [validation plan](docs/etacs.md#how-to-establish-a-mirror-mapping) explains what would establish a candidate mapping.
+3. Require verified original settings, backup, recovery and read-back checks before offering any changes. Option or variant coding can reset customisations.
 
 Keep vehicle identifiers, diagnostic logs, signing keys and configuration backups out of Git.
 
