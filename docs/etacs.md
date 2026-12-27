@@ -14,7 +14,7 @@ The [workshop customisation table](https://www.jdmfsm.info/Auto/Japan/Mitsubishi
 
 ## Custom vs. Variant mirror fields
 
-[MMC ELM Reader's compatibility rules](mmc-elm-reader.md) group `8637A644` under `GEN2` (`8637A640`–`8637A647` catalog). On this 2012 ASX:
+On the `8637A640`–`8637A647` (`GEN2`) ETACS family (tested on `8637A644-B`):
 - **Custom** `Auto fold mirror` (`B3 &0xF0`) controls automatic lock/unlock folding without touching Variant coding or rebooting ETACS.
 - **Custom** `Multi mode` (`B12 &0xF0`) separately controls double-press remote mirror folding (`0x4 = D/M:O&C`, `0x0 = Disable`).
 - **Variant** `Fold mirror` (`B22 &0x20 = 1`, `Enable`) and `Auto fold mirror` (`B19 &0x04 = 1`, `Keyless/KOS`) remain enabled so the electric folding hardware and cabin switch keep working.
@@ -82,4 +82,4 @@ Both formats interoperate with MMCodingWriter / MUT Coding Mitsubishi and can be
 3. Prefer **Custom** writes (`3B B2`) whenever a setting lives in Custom (such as `Auto fold mirror` at `B3 &0xF0`) — no SecurityAccess or ETACS reboot is required.
 4. For **Variant** writes (`3B B0`), follow the [coding precautions](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/00/html/M100101500178100ENG.HTM), expect ETACS to reboot (`11 01`) and reset Custom coding, restore your `.cuf` backup afterward if needed, and check ETACS DTCs.
 
-Keep vehicle reports, VINs, signing keys, and `.kon`/`.cuf` backups private and out of Git. See also [MMC ELM Reader notes](mmc-elm-reader.md).
+Keep vehicle reports, VINs, signing keys, and `.kon`/`.cuf` backups private and out of Git.

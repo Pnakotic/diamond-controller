@@ -14,8 +14,7 @@ Diamond Controller is an independent Android diagnostic and ETACS coding editor 
 
 ## Research and comparison
 
-- [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, ETACS replies, workshop codes and validation checklist.
-- [MMC ELM Reader compatibility](docs/mmc-elm-reader.md) documents the `GEN2` match, verified 0.256 Variant/Custom field map, protocol sequence, and hardware advisories.
+- [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, verified CAN/KWP2000 protocol, `.kon`/`.cuf` backups, and coding safety checklist.
 - [Decode and compare saved reports](tools/compare.html) locally. Open `tools/compare.html` with `tools/etacs.js` alongside it to decode all 40 Custom settings from a single report (or 50-char hex) or compare two reports. Run `node tools/etacs.test.cjs` to check the decoder and comparator with synthetic data.
 
 Android's raw byte diff shows both 0-based and 1-based byte positions; the browser tool uses 0-based offsets after `61 B2`.
@@ -42,3 +41,5 @@ References from the 2012 ASX workshop manual hosted by JDMFSM. Mitsubishi descri
 Licensed under [`Apache-2.0-NC`](LICENSE-APACHE-2.0-NC) **and** [`MITNC-1.1`](LICENSE-MITNC-1.1) (`SPDX-License-Identifier: LicenseRef-Apache-2.0-NC AND LicenseRef-MITNC-1.1`; see [`LICENSE`](LICENSE)).
 
 This project was largely **AI-assisted / vibe-coded** and validated with automated JVM tests and on-vehicle testing on a 2012 Mitsubishi ASX (`8637A644-B`). Diamond Controller is provided **as-is, without warranty of any kind**. Writing configuration bytes to vehicle ECUs carries risk; inspect the code, always keep verified `.kon` and `.cuf` backups, and use at your own risk.
+
+Mitsubishi, ASX, RVR, Outlander, ETACS, and M.U.T.-III are trademarks of Mitsubishi Motors Corporation. ELM327 is a trademark of Elm Electronics. All other trademarks belong to their respective owners.
