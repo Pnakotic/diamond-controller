@@ -1,29 +1,10 @@
-# Android 0.8.1 recovery
+# Diamond Controller Android (`1.0.0`)
 
-The [archived APK](https://github.com/Pnakotic/diamond-controller/blob/794b0be22a9f5b552523ece649feeec09b0de8d6/Diamond-Controller-0.8.1.apk) is the owner's original upload. The Java sources in this checkout are a reconstruction from the APK's DEX instructions, manifest, field reports and earlier Android sources. The original source archive, private signing key and original test suite were unavailable. Method bodies, UI details, error handling and tests were recreated. Behavioural equivalence and compilation remain unverified. No replacement APK was issued.
+Diamond Controller is a standalone, zero-dependency Java Android app (`minSdk 23`, `targetSdk 35`, package `app.asx.adaptercheck`) that reads, decodes, backs up, edits, and safely writes ETACS **Variant** (172 fields) and **Custom** (40 fields) coding for the Mitsubishi `8637A640`–`8637A647` family over a Bluetooth Classic ELM327 adapter.
 
-## Identify the archived file
+## Build and test
 
-| Property | Value |
-| --- | --- |
-| Package | `app.asx.adaptercheck` |
-| Version | 0.8.1 (11) |
-| Minimum / target API | 23 / 35 |
-| File size | 41,446 bytes |
-| APK SHA-256 | `d38adb8e352b02460ef86931b0f11d7cf873ce46167966776fdfbe1abe9ac544` |
-| Signing certificate SHA-256 | `a16739269f993e943812339f7480dbfe25b892fffd4a74f86d2979b65ed9120b` |
-| classes.dex SHA-256 | `93b33b4bddcfcbba5ce8c58dff99324724f7328412737050c00848be563406a2` |
-
-The seven ZIP entry CRCs and the four manifest payload digests matched. The v2 and v3 signed content digests and RSA signatures checked against the embedded key. This establishes internal integrity. The certificate has no independent identity attestation. To check a downloaded copy, run these commands from its directory with Android Build Tools installed.
-
-```sh
-sha256sum Diamond-Controller-0.8.1.apk
-"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs Diamond-Controller-0.8.1.apk
-```
-
-## Test and build the reconstruction
-
-Use JDK 17 or 21 on Linux. From the repository root, run the JVM-only tests without any hardware.
+Use JDK 17 or 21 on Linux. From the repository root, run the JVM-only tests without any hardware:
 
 ```sh
 ./android/test.sh
