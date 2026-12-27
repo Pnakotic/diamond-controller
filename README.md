@@ -41,4 +41,4 @@ References from the 2012 ASX workshop manual hosted by JDMFSM. Mitsubishi descri
 
 Licensed under [`Apache-2.0-NC`](LICENSE-APACHE-2.0-NC) **and** [`MITNC-1.1`](LICENSE-MITNC-1.1) (`SPDX-License-Identifier: LicenseRef-Apache-2.0-NC AND LicenseRef-MITNC-1.1`; see [`LICENSE`](LICENSE)).
 
-Diamond Controller is provided **as-is, without warranty of any kind**. Writing configuration bytes to vehicle ECUs carries risk; always keep verified `.kon` and `.cuf` backups and use at your own risk.
+This project was largely **AI-assisted / vibe-coded** and validated with automated JVM tests and on-vehicle testing on a 2012 Mitsubishi ASX (`8637A644-B`). Diamond Controller is provided **as-is, without warranty of any kind**. Writing configuration bytes to vehicle ECUs carries risk; inspect the code, always keep verified `.kon` and `.cuf` backups, and use at your own risk.
