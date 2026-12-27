@@ -11,10 +11,11 @@ The app connects to a paired Bluetooth Classic serial adapter. It checks the ada
 
 ## Research and comparison
 
-**The owner observed folding when locking the car.** Two sessions with builds 0.8.0 and 0.8.1 returned the same 25 ETACS customisation bytes on module `8637A644`, software `8637A644-B`, diagnostic version 19. The mirror setting is still undecoded. No vehicle changes were made.
+**The owner observed folding when locking the car.** Two sessions with builds 0.8.0 and 0.8.1 returned the same 25 ETACS customisation bytes on module `8637A644`, software `8637A644-B`, diagnostic version 19. MMC ELM Reader groups both identifiers under `GEN2`. That narrows the search for the mirror field. No vehicle changes were made.
 
 - [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, ETACS replies, workshop codes and evidence needed to identify the mirror setting.
-- [MMCodingWriter 2.3 inspection](docs/mmcodingwriter.md) records the PE sections and reproducible string search.
+- [MMC ELM Reader compatibility](docs/mmc-elm-reader.md) explains the `GEN2` match, lists the relevant APK assets and shows how to check the profile offline.
+- [MMCodingWriter 2.3 inspection](docs/mmcodingwriter.md) covers the built-in editor, the Enigma detection and the difference between variant and custom files.
 - [Compare two saved reports](tools/compare.html) locally. Download the repository and open `tools/compare.html` with `tools/etacs.js` alongside it. Use complete English reports from the same vehicle. Run `node tools/etacs.test.cjs` to check the comparison logic with synthetic data.
 
 Android labels the first payload byte as byte 1. The browser comparison uses offset 0 for that same byte. Both exclude the two-byte `61 B2` prefix.
@@ -24,7 +25,7 @@ The [historical browser planner](planner/index.html) has the 0.3.0 simulation an
 ## Next steps
 
 1. Run the JVM tests and APK build. Compare the reconstruction with the archived APK before using a new build on a vehicle.
-2. Compare independently labelled mirror settings on the same ETACS profile. The [validation plan](docs/etacs.md#how-to-establish-a-mirror-mapping) explains what would establish a candidate mapping.
+2. Look for an explicit [GEN2 mirror field definition](docs/mmc-elm-reader.md#what-to-look-for-next) and compare independently labelled mirror settings on the same ETACS profile. The [validation plan](docs/etacs.md#how-to-establish-a-mirror-mapping) explains what would establish a candidate mapping.
 3. Require verified original settings, backup, recovery and read-back checks before offering any changes. Option or variant coding can reset customisations.
 
 Keep vehicle identifiers, diagnostic logs, signing keys and configuration backups out of Git.

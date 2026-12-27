@@ -2,7 +2,7 @@
 
 On 27 December 2026 a 2012 ASX returned the same 25 customisation bytes across two Diamond Controller sessions. The owner observed folding when locking with the key or remote. **The mirror field is still unknown.** Repeating a read establishes a stable baseline for this car. It cannot tell us which byte or bit controls the mirrors.
 
-The goal is to stop automatic folding while retaining the cabin switch. The [workshop customisation table](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500250151600ENG.HTM) calls the setting **Auto fold mirror**. The [mirror checks](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/51/html/M151102740179300ENG.HTM) describe how to verify behaviour. Availability varies with equipment and market.
+The goal is to stop automatic folding while retaining the cabin switch. The [workshop customisation table](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500250151600ENG.HTM) calls the setting **Auto fold mirror**. The [mirror checks](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/51/html/M151102740179300ENG.HTM) list the available behaviours. Availability varies with equipment and market.
 
 | Manual option | Behaviour to check |
 | --- | --- |
@@ -11,7 +11,15 @@ The goal is to stop automatic folding while retaining the cabin switch. The [wor
 | Open/Close by IG | Follow ignition. |
 | OPN/CLS Keyles | Follow keyless locking and unlocking. Locking fits the observed behaviour. Unlocking remains unverified. |
 
-These are labels. Their order gives no evidence for numeric values in a payload.
+The order of these labels gives no evidence for numeric values in a payload. The workshop table lists keyless operation as the initial setting for vehicles with electric retractable remote-controlled mirrors. This agrees with the observed lock behaviour. It cannot confirm what is currently programmed.
+
+## Which setting to investigate
+
+[MMC ELM Reader's compatibility rules](mmc-elm-reader.md) group both observed identifiers under `GEN2`. Diamond Controller still checks the exact identification records before requesting custom data. A family match alone would include other modules and software revisions.
+
+A [Lancer X installation report](https://lancer-x.net/en/14-powerfold-mirrors-on-lancer-x.html) describes a retrofit using the same `8637A644` hardware. Its author describes mirror equipment and capabilities in **Variant** and selects **Not Auto** in **Custom** for button-only operation. Similar labels appear in both menus. This is a different vehicle, and the report does not establish a matching software suffix or diagnostic version.
+
+The ASX already folds its mirrors electrically. Focus on the **Custom** preference and verify cabin-switch operation independently. There is no evidence here that the equipment configuration needs changing.
 
 ## What the vehicle returned
 
@@ -50,6 +58,12 @@ An adapter acknowledgment alone does not establish a module reply. The table bel
 | `21 B2` | `61 B2` | 25 custom data bytes after the two-byte prefix. The app compared two reads in each session. |
 
 Diamond Controller reported diagnostic version **19**. The profile for comparison is the combination of module, software and diagnostic version above. In the 0.8.0 copy, the next request `21B2` ran into the end of the `1A9C` line. The separate lines in 0.7 and 0.8.1 resolve the boundary. Do not append the request to the software part.
+
+## Comparing saved files with a vehicle read
+
+[MMCodingWriter 2.3](mmcodingwriter.md) supports an internal editor and separately saved files. A pair of independently labelled Custom (`.cuf`) files could narrow the search without connecting to a vehicle. Compare two saves of the same state first to identify changing file metadata. Then compare a copy with only the mirror option changed in an offline editor, if the editor supports the exact profile.
+
+Keep file offsets and vehicle payload offsets separate. Locate the complete 25-byte baseline in an export or verify the file layout independently before translating any offset. A changed file byte could belong to metadata or an integrity field. The existing comparison page accepts English Diamond Controller reports only.
 
 ## Three different kinds of codes
 

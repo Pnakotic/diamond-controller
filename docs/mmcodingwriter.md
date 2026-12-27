@@ -1,10 +1,25 @@
 # MMCodingWriter 2.3 inspection
 
-**Question** — Does this program expose a definition connecting the ASX **Auto fold mirror** option to the [25-byte ETACS read](etacs.md)?
+We have yet to verify a field definition connecting **Auto fold mirror** to the [25-byte ETACS read](etacs.md).
 
-No such definition has been verified. This note records the owner's Ghidra, ImHex and Linux terminal screenshots from 27 December 2026. The executable, archive, derived binaries and vehicle data are excluded. The build identifier in Windows version information is `0.0.2.3`. The filename was `MMCodingWriter_2.3.exe`.
+**MMCodingWriter 2.3 has a built-in editor.** The author's [release notes](https://forum.kolyandex.su/viewtopic.php?f=15&t=3) date its introduction to 11 August 2020 and list ETACS, engine and TC-SST support for models roughly through 2018. The [English instructions](https://forum.kolyandex.su/viewtopic.php?f=6&t=82) describe opening Editor after connecting to the car. They also document a separate workflow using saved files and MUT Coding Mitsubishi. Whether the built-in editor works offline for `8637A644-B` remains unverified.
 
-## What the screenshots establish
+## Which file matters
+
+| Export | Purpose | Relevance to this ASX |
+| --- | --- | --- |
+| `.kon` | Variant coding | Equipment and capabilities. Preserve the original. |
+| `.cuf` | Custom coding | Candidate source for comparing the **Auto fold mirror** preference. |
+
+The author's [Russian instructions](https://forum.kolyandex.su/viewtopic.php?f=3&t=80) distinguish the Variant and Custom save operations. A [separate guide](https://ru.scribd.com/document/1033309342/%D0%98%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BA%D1%86%D0%B8%D1%8F-MMCodingWriter) identifies the Custom export as `.cuf`. No verified file layout connects a saved field to a particular byte of this car's `61 B2` reply.
+
+## Static inspection on Linux
+
+The owner supplied Ghidra, ImHex, Detect It Easy and terminal screenshots on 27 December 2026. The executable, archive, derived binaries and vehicle data are excluded. The build identifier in Windows version information is `0.0.2.3`. The filename was `MMCodingWriter_2.3.exe`.
+
+Detect It Easy 4.0.0 initially returned **Unknown**. A later scan identified **Enigma** under Protector. Its heuristic results also flagged entry-point behaviour, repeated section names, compression, a .NET runtime attachment and imports resembling Enigma 3.70+. The exact protector version is unknown. The Visual C/C++ and linker guesses may refer to startup code. They cannot establish the language of the underlying editor.
+
+The developer confirms that the distributed executable is packed and needs .NET Framework 4.0. A protector signature does not establish whether a particular download is safe to run.
 
 - Ghidra 12.2 imported a little-endian 32-bit Windows PE for x86 at image base `0x00400000`. Its defined strings included `mscoree.dll` and `_CorExeMain`, evidence of a CLR startup path. The defined strings view lists recognised strings only.
 - The entry at `0x00F26F14` jumps to `0x00F26F1E`. The displayed startup routine modifies bytes in memory before continuing. This code has no demonstrated connection to ETACS customisation.
@@ -44,10 +59,8 @@ print("Search complete.")
 PY
 ```
 
-These observations are consistent with a packed application. They do not identify a packer, prove encryption or establish whether the application contains a mirror mapping. A search for the text `21B2` also misses binary bytes `21 B2`. A binary match alone would be insufficient evidence of a diagnostic request.
+The string search found no readable match in either encoding. Packing may explain that result. A search for the text `21B2` also misses binary bytes `21 B2`. Neither result identifies where the editor keeps its definitions.
 
 ## Next evidence to collect
 
-The Windows VM was still in planning at the time of this note. If testing a trusted copy, use an isolated disposable guest with a clean snapshot, networking disconnected, shared folders and clipboard disabled, and no vehicle or adapter attached. Record which offline menus, help pages and export formats are actually available. Look for an explicit module/software match and the exact mirror option labels. Distinguish an editor that understands individual settings from a tool that only transfers opaque configuration files.
-
-A label in an unrelated profile cannot establish an offset on `8637A644-B`. Keep the second independently labelled vehicle state as the next validation step. No MMCodingWriter code or resources are required by Diamond Controller.
+No Windows VM session, connected editor test or matching Custom export was observed. The [MMC ELM Reader assets](mmc-elm-reader.md) offer an offline lead on Linux. For a candidate mapping, follow the [file comparison checks](etacs.md#comparing-saved-files-with-a-vehicle-read) and [vehicle validation plan](etacs.md#how-to-establish-a-mirror-mapping). Keep original files private.
