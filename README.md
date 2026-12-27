@@ -16,7 +16,6 @@ Diamond Controller is an independent Android diagnostic and ETACS coding editor 
 
 - [ETACS field notes](docs/etacs.md) cover the adapter and engine checks, ETACS replies, workshop codes and validation checklist.
 - [MMC ELM Reader compatibility](docs/mmc-elm-reader.md) documents the `GEN2` match, verified 0.256 Variant/Custom field map, protocol sequence, and hardware advisories.
-- [MMCodingWriter 2.3 inspection](docs/mmcodingwriter.md) covers the built-in editor, the Enigma detection and the difference between variant (`.kon`) and custom (`.cuf`) files.
 - [Decode and compare saved reports](tools/compare.html) locally. Open `tools/compare.html` with `tools/etacs.js` alongside it to decode all 40 Custom settings from a single report (or 50-char hex) or compare two reports. Run `node tools/etacs.test.cjs` to check the decoder and comparator with synthetic data.
 
 Android's raw byte diff shows both 0-based and 1-based byte positions; the browser tool uses 0-based offsets after `61 B2`.
