@@ -3,29 +3,26 @@ package app.asx.adaptercheck;
 import java.util.Locale;
 
 /**
- * Mitsubishi ETACS KWP2000 SecurityAccess (service 27 01 / 27 02) seed-to-key calculator.
+ * Mitsubishi ETACS KWP2000 SecurityAccess (service 27 01 / 27 02) seed-to-key calculator
+ * scoped to the supported 8637A640-8637A647 / 8637A914 / 8637A915 / 8637A920 ETACS family.
  */
 final class EtacsSecurity {
-    private static final int[] MULT = {0, 133, 247, 136, 132, 137, 137, 137, 33, 40, 103};
-    private static final int[] ADD  = {0, 9990, 15498, 4617, 4354, 4627, 8210, 50025, 21089, 806, 16902};
+    private static final int ASX_ETACS_FAMILY = 1;
+    private static final int MULT = 133;
+    private static final int ADD = 9990;
 
     private EtacsSecurity() {}
 
     static int familyForEtacs(String partNumber) {
-        if (partNumber == null) return 0;
-        String upper = partNumber.trim().toUpperCase(Locale.ROOT);
-        if (upper.contains("8637B2") || upper.contains("8637A99")) return 8;
-        if (upper.contains("8637A")) return 1;
-        if (upper.contains("8637B")) return 2;
-        return 0;
+        return EtacsCatalog.supportsPart(partNumber) ? ASX_ETACS_FAMILY : 0;
     }
 
     static int computeKey(int family, int seed) {
-        if (family < 1 || family >= MULT.length) {
+        if (family != ASX_ETACS_FAMILY) {
             throw new IllegalArgumentException("Unsupported SecurityAccess family: " + family);
         }
-        int hi = step(family, (seed >>> 16) & 0xFFFF);
-        int lo = step(family, seed & 0xFFFF);
+        int hi = step((seed >>> 16) & 0xFFFF);
+        int lo = step(seed & 0xFFFF);
         return (hi << 16) | lo;
     }
 
@@ -38,8 +35,8 @@ final class EtacsSecurity {
         return String.format(Locale.ROOT, "%08X", key);
     }
 
-    private static int step(int family, int half) {
-        long mixed = ((half & 0xFFFFL) * (MULT[family] & 0xFFFFL)) + (ADD[family] & 0xFFFFL);
+    private static int step(int half) {
+        long mixed = ((half & 0xFFFFL) * (MULT & 0xFFFFL)) + (ADD & 0xFFFFL);
         return (int) (mixed & 0xFFFFL);
     }
 }

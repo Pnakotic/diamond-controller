@@ -126,9 +126,9 @@ public final class VehicleTest {
 
         // 3. EtacsSecurity & IsoTp segmentation / raw reply parser checks
         assert EtacsSecurity.familyForEtacs("8637A644") == 1;
-        assert EtacsSecurity.familyForEtacs("8637A990") == 8;
-        assert EtacsSecurity.familyForEtacs("8637B201") == 8;
-        assert EtacsSecurity.familyForEtacs("8637B545") == 2;
+        assert EtacsSecurity.familyForEtacs("8637A644-B") == 1;
+        assert EtacsSecurity.familyForEtacs("8637A322") == 0;
+        assert EtacsSecurity.familyForEtacs("8637B545") == 0;
         assert EtacsSecurity.familyForEtacs("1860A001") == 0;
         // 0x0001 * 133 + 9990 = 10123 (0x278B); 0x0002 * 133 + 9990 = 10256 (0x2810)
         assert EtacsSecurity.computeKeyHex(1, "00010002").equals("278B2810");
