@@ -12,7 +12,7 @@ Verified end-to-end on a 2012 EUR LHD 4WD 1.8L DI-DC 6MT Mitsubishi ASX (`8637A6
 
 Download the latest CI-built APK and SHA-256 checksum from **[Releases (`v1.1.0`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
 
-- **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, ~78 KB native Java APK).
+- **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, ~82 KB native Java APK).
 - **Adapter**: Paired **Bluetooth Classic (SPP)** ELM327 v1.5 adapter supporting ISO 15765-4 CAN 11-bit / 500 kbit/s (`ATTP6`). *(BLE-only adapters are not supported.)*
 - **Vehicle state**: Parked safely, parking brake ON, **ignition ON**, **engine OFF** (`0 RPM`, `0 km/h`), and battery voltage between **11.5 V and 15.5 V**.
 
@@ -52,12 +52,14 @@ Every write path is guarded by multiple independent checks (verified by virtual-
 | Safeguard | How it protects your vehicle |
 | --- | --- |
 | **Stationary & voltage gate** | Blocks all writes if engine `RPM != 0`, speed `!= 0`, ECU `7E8` missing, or battery `< 11.5 V` / `> 15.5 V`. |
-| **Mandatory backup gate** | Requires exporting `.cuf` before Custom writes and **both `.kon` and `.cuf`** before Variant writes, plus saves an automatic internal snapshot before every write. |
+| **Mandatory backup gate** | Requires exporting an **unedited original** `.cuf` before Custom writes and **both original `.kon` and `.cuf`** before Variant writes, plus saves an automatic internal snapshot before every write. |
 | **Live identity & length check** | Re-reads `1A 87` and `21 B2`/`21 B0` immediately before writing; aborts on any part or payload-length mismatch. |
+| **Validated framing & echo control** | Disables adapter echo (`ATE0`), strips echoed frames, and verifies `OK` on `ATCAF0`/`ATR0`/`ATSH*`/`ATCRA*` before transmitting raw segmented ISO-TP write frames. |
 | **Trailer preservation** | Slices and re-attaches the live 4-byte ETACS trailer untouched on every Variant (`3B B0`) write. |
 | **Staged diff confirmation** | Displays every modified setting (`Old → New`), raw byte changes, CRC-16, and `GEN2` warnings before transmitting. |
-| **Guaranteed DTC re-enable** | Variant write DTC suppression (`85 02 FF 00 02`) is always paired with re-enable (`85 02 FF 00 01`) in a `finally` block. |
-| **Read-back verification & restore** | Verifies written bytes via live read-back and validates CRC-16 + dual-copy integrity on every `.kon`/`.cuf` restore. |
+| **Rotation-safe & write-cancel guard** | Keeps active sessions alive across screen rotation, confirms before force-cancelling a write, and redacts `27 02` SecurityAccess keys from error reports. |
+| **Guaranteed DTC re-enable** | Variant write DTC suppression (`85 02 FF 00 02`) is paired with cleanup-channel re-enable (`85 02 FF 00 01`) in a `finally` block. |
+| **Read-back verification & restore** | Verifies written bytes via live read-back and validates CRC-16, dual-copy integrity, and backup part number on every `.kon`/`.cuf` restore. |
 
 ---
 
@@ -102,7 +104,7 @@ See [`android/README.md`](android/README.md) for signing-key (`ASX_TEST_KEY`) an
 
 - **[ETACS Technical Reference & Field Notes](docs/etacs.md)** — supported hardware, complete 40-field Custom table, Variant overview, CAN/KWP2000/ISO-TP wire protocol, NRC codes, `.kon`/`.cuf` byte layout, and recovery checklist.
 - **[Android Build & Device Guide](android/README.md)** — build instructions and on-device verification checklist.
-- **[Offline Browser Decoder & Comparator](tools/compare.html)** — open locally alongside [`tools/etacs.js`](tools/etacs.js) to decode all 40 Custom settings from a saved report or 50-char hex string, or diff two reports.
+- **[Offline Browser Decoder & Comparator](tools/compare.html)** — open locally alongside [`tools/etacs.js`](tools/etacs.js) to decode Custom settings from saved or post-write reports (all 11 supported ETACS parts) or raw Custom hex, or diff two reports.
 - **2012 Mitsubishi ASX Workshop Manual (JDMFSM)**:
   - [ETACS customisation table](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500250151600ENG.HTM)
   - [M.U.T.-III data list](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500130051600ENG.HTM) & [ETACS diagnostic codes](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500110132200ENG.HTM)
