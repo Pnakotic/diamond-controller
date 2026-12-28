@@ -234,6 +234,7 @@ final class ObdVehicleInfo {
 
     /**
      * Decodes assembled Mode 09 04 payload (49 04 <count> [16 ASCII bytes]*).
+     * Rejects truncated lists or partial trailing blocks (#67).
      */
     static List<String> decodeCalIdsPayload(String assembledPayload) {
         if (assembledPayload == null) return null;
@@ -243,9 +244,9 @@ final class ObdVehicleInfo {
         }
         int count = Integer.parseInt(hex.substring(4, 6), 16);
         String body = hex.substring(6);
-        if (body.length() < 32) return null;
+        if (count <= 0 || body.length() % 32 != 0) return null;
         int blocks = body.length() / 32;
-        if (count > 0 && count < blocks) blocks = count;
+        if (blocks != count) return null;
         List<String> ids = new ArrayList<>();
         for (int b = 0; b < blocks; b++) {
             String block = body.substring(b * 32, (b + 1) * 32);
@@ -256,13 +257,15 @@ final class ObdVehicleInfo {
                 if (ch >= 0x20 && ch <= 0x7E) sb.append((char) ch);
             }
             String s = sb.toString().trim();
-            if (!s.isEmpty()) ids.add(s);
+            if (s.isEmpty()) return null;
+            ids.add(s);
         }
-        return ids.isEmpty() ? null : ids;
+        return ids.size() == count ? ids : null;
     }
 
     /**
      * Decodes assembled Mode 09 06 payload (49 06 <count> [4 hex bytes]*).
+     * Rejects truncated lists or partial trailing blocks (#67).
      */
     static List<String> decodeCvnsPayload(String assembledPayload) {
         if (assembledPayload == null) return null;
@@ -272,14 +275,14 @@ final class ObdVehicleInfo {
         }
         int count = Integer.parseInt(hex.substring(4, 6), 16);
         String body = hex.substring(6);
-        if (body.length() < 8) return null;
+        if (count <= 0 || body.length() % 8 != 0) return null;
         int blocks = body.length() / 8;
-        if (count > 0 && count < blocks) blocks = count;
+        if (blocks != count) return null;
         List<String> cvns = new ArrayList<>();
         for (int b = 0; b < blocks; b++) {
             cvns.add(body.substring(b * 8, (b + 1) * 8));
         }
-        return cvns.isEmpty() ? null : cvns;
+        return cvns.size() == count ? cvns : null;
     }
 
     /**
@@ -295,9 +298,10 @@ final class ObdVehicleInfo {
         }
         int itemCount = Integer.parseInt(hex.substring(4, 6), 16);
         String body = hex.substring(6);
+        if (itemCount < 2 || body.length() % 4 != 0) return null;
         int availWords = body.length() / 4;
-        int words = (itemCount >= 2 && itemCount <= availWords) ? itemCount : availWords;
-        if (words < 2) return null;
+        if (availWords < itemCount) return null;
+        int words = itemCount;
         int obdCond = Integer.parseInt(body.substring(0, 4), 16);
         int ignCntr = Integer.parseInt(body.substring(4, 8), 16);
         String[] labels = compression ? DIESEL_IPT_LABELS : SPARK_IPT_LABELS;

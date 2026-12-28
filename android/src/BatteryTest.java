@@ -70,7 +70,18 @@ final class BatteryTest {
         boolean hasWarning() {
             return restingGrade == Grade.WEAK || restingGrade == Grade.BORDERLINE
                     || crankGrade == Grade.WEAK || crankGrade == Grade.BORDERLINE
-                    || chargingGrade == Grade.WEAK || chargingGrade == Grade.OVERCHARGING;
+                    || chargingGrade == Grade.WEAK || chargingGrade == Grade.BORDERLINE
+                    || chargingGrade == Grade.OVERCHARGING;
+        }
+
+        Report stopped() {
+            if (!running) return this;
+            return new Report(timestamp, false, sampleCount, durationMs,
+                    latestVolts, latestRpm,
+                    restingVolts, restingGrade,
+                    crankMinVolts, crankGrade,
+                    chargingVolts, chargingMaxVolts, chargingGrade,
+                    voltageSeries);
         }
 
         String headline() {
@@ -117,7 +128,7 @@ final class BatteryTest {
 
             sb.append("\n\n1. Resting voltage (ignition ON, engine OFF)\n   ");
             if (restingGrade == Grade.NOT_OBSERVED) {
-                sb.append("Not observed (engine was already running or no 0-RPM samples captured)");
+                sb.append("Not observed (engine was already running or no confirmed 0-RPM samples captured)");
             } else {
                 sb.append(String.format(Locale.ROOT, "%.2f V — %s", restingVolts, restingAdvice(restingGrade)));
             }
@@ -176,20 +187,19 @@ final class BatteryTest {
             }
         }
 
-        // Resting baseline: initial engine-off samples (RPM == 0 or unknown before crank/start)
-        // Use the upper/initial non-dipping samples before engine starts.
+        // Resting baseline: confirmed low/zero-RPM samples (0 <= rpm <= 50) before engine starts or cranks (#42).
+        // Never treat unavailable RPM (rpm < 0) as resting, and never discard genuinely weak (< 10.8 V) resting batteries.
         double restingSum = 0.0;
         int restingCount = 0;
         double initialPeak = Double.NEGATIVE_INFINITY;
         int preRunEnd = firstRunningIdx >= 0 ? firstRunningIdx : samples.size();
         for (int i = 0; i < preRunEnd; i++) {
             Sample s = samples.get(i);
-            if (s.rpm > 50.0) continue;
+            if (s.rpm < 0.0 || s.rpm > 50.0) continue;
             if (initialPeak == Double.NEGATIVE_INFINITY) {
                 initialPeak = s.volts;
             }
-            // Count as resting if within 0.6 V of initial resting level and >= 10.8 V
-            if (s.volts >= initialPeak - 0.6 && s.volts >= 10.8) {
+            if (s.volts >= initialPeak - 0.6) {
                 restingSum += s.volts;
                 restingCount++;
                 if (s.volts > initialPeak) initialPeak = s.volts;
@@ -198,16 +208,18 @@ final class BatteryTest {
         double restingVolts = restingCount > 0 ? restingSum / restingCount : Double.NaN;
         Grade restingGrade = restingCount > 0 ? gradeResting(restingVolts) : Grade.NOT_OBSERVED;
 
-        // Cranking dip: lowest voltage observed when voltage dips significantly (>= 0.8 V below resting or < 11.4 V)
-        // OR during transitional cranking RPM (50..400 RPM) prior to steady running.
+        // Cranking dip: only observed when there is cranking RPM (50..400), OR an actual voltage drop >= 0.8 V
+        // below confirmed resting baseline, OR a dip <= 11.4 V strictly preceding a confirmed engine start (#42).
         double crankMin = Double.POSITIVE_INFINITY;
         boolean crankObserved = false;
-        double dipThreshold = restingCount > 0 ? (restingVolts - 0.8) : 11.4;
         for (int i = 0; i < samples.size(); i++) {
             Sample s = samples.get(i);
-            boolean crankingRpm = s.rpm > 0.0 && s.rpm < 400.0;
-            boolean voltageDip = (firstRunningIdx < 0 || i <= firstRunningIdx) && s.volts <= dipThreshold;
-            if (crankingRpm || voltageDip) {
+            boolean crankingRpm = s.rpm > 50.0 && s.rpm < 400.0;
+            boolean dropBelowResting = restingCount > 0 && (firstRunningIdx < 0 || i <= firstRunningIdx)
+                    && s.volts <= restingVolts - 0.8;
+            boolean preStartDip = restingCount == 0 && firstRunningIdx > 0 && i < firstRunningIdx
+                    && s.volts <= 11.4;
+            if (crankingRpm || dropBelowResting || preStartDip) {
                 crankObserved = true;
                 if (s.volts < crankMin) crankMin = s.volts;
             }

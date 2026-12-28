@@ -2,6 +2,7 @@ package app.asx.adaptercheck;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -723,9 +724,13 @@ final class Etacs {
 
             // Disable DTC storage across CAN buses while writing Variant.
             dtcDisabled = true;
-            if (!setDtcStorage(false, false)) {
+            DtcStorageResult disRes = setDtcStorage(false, false);
+            if (!disRes.allOk()) {
+                if (!disRes.filterRestored) extendedSession = false;
                 return finishWrite(false, false, false, false, false,
-                        "Adapter rejected CAN header/filter setup during DTC suppression. Nothing written.", null);
+                        "Adapter or CAN error during DTC suppression"
+                                + (disRes.errorDetail.isEmpty() ? "" : " (" + disRes.errorDetail + ")")
+                                + ". Nothing written.", null);
             }
 
             if (!openExtendedSession()) {
@@ -766,19 +771,38 @@ final class Etacs {
                         "ETACS rejected Variant write" + formatNrc(reply) + ".", null);
             }
 
-            // Re-enable DTC storage before rebooting ETACS; retry on cleanup channel if normal path fails (#18).
-            boolean dtcReenabled = setDtcStorage(true, false);
-            if (!dtcReenabled) {
+            // Re-enable DTC storage before rebooting ETACS; retry on cleanup channel if normal path fails (#18, #59, #60).
+            DtcStorageResult reRes = setDtcStorage(true, false);
+            if (!reRes.allOk()) {
                 log.append("Retrying DTC storage re-enable via cleanup channel\n");
                 dtcCleanupTried = true;
-                dtcReenabled = setDtcStorage(true, true);
+                reRes = setDtcStorage(true, true);
             }
+            boolean dtcReenabled = reRes.bus1Ok && reRes.bus2Ok;
+            boolean etacsRouteConfirmed = reRes.filterRestored;
             if (dtcReenabled) {
                 dtcDisabled = false;
             } else {
-                log.append("WARNING: DTC storage re-enable could not be confirmed\n");
+                log.append("WARNING: DTC storage re-enable could not be confirmed")
+                   .append(reRes.errorDetail.isEmpty() ? "" : " (" + reRes.errorDetail + ")")
+                   .append('\n');
             }
             boolean dtcUnresolved = !dtcReenabled;
+            String dtcWarning = dtcUnresolved
+                    ? " WARNING: DTC storage re-enable could not be confirmed"
+                      + (reRes.errorDetail.isEmpty() ? "" : " (" + reRes.errorDetail + ")")
+                      + " — cycle ignition OFF for 15 s and re-read ETACS."
+                    : "";
+
+            // Never send 11 01 reset, read-back verification, or 10 81 close on an unconfirmed CAN route (#59).
+            if (!etacsRouteConfirmed) {
+                extendedSession = false;
+                log.append("WARNING: ETACS CAN route (620 → 504) could not be restored; suppressing reset, verification, and session close.\n");
+                String msg = "Variant write accepted, but ETACS CAN header/filter could not be restored after DTC re-enable. "
+                        + "Reset and verification were skipped for safety — reconnect on a fresh session, cycle ignition OFF for 15 s, and re-read ETACS."
+                        + dtcWarning;
+                return finishWrite(false, true, false, false, true, msg, null);
+            }
 
             // Reboot ETACS (11 01) and inspect explicit rejection vs expected reboot silence (#22).
             pause(50L);
@@ -841,10 +865,6 @@ final class Etacs {
                 log.append("ETACS did not answer within reboot window\n");
             }
 
-            String dtcWarning = dtcUnresolved
-                    ? " WARNING: DTC storage re-enable could not be confirmed — cycle ignition OFF for 15 s and re-read ETACS."
-                    : "";
-
             // Never substitute targetVariant bytes as live ECU bytes (#17, #22).
             if (postVar == null) {
                 result = formatCaptureSummary(result, new byte[0], new byte[0], postCustom, dtcs);
@@ -885,12 +905,20 @@ final class Etacs {
         } finally {
             if (dtcDisabled && !dtcCleanupTried) {
                 try {
-                    if (!setDtcStorage(true, true)) {
-                        log.append("WARNING: DTC storage cleanup re-enable failed\n");
+                    DtcStorageResult cleanRes = setDtcStorage(true, true);
+                    if (!cleanRes.bus1Ok || !cleanRes.bus2Ok) {
+                        log.append("WARNING: DTC storage cleanup re-enable failed")
+                           .append(cleanRes.errorDetail.isEmpty() ? "" : " (" + cleanRes.errorDetail + ")")
+                           .append('\n');
                     } else {
                         dtcDisabled = false;
                     }
+                    if (!cleanRes.filterRestored) {
+                        extendedSession = false;
+                        log.append("WARNING: ETACS CAN route could not be restored during cleanup; skipping session close\n");
+                    }
                 } catch (IOException ignored) {
+                    extendedSession = false;
                     log.append("WARNING: could not re-enable DTC storage\n");
                 }
             }
@@ -959,21 +987,62 @@ final class Etacs {
         return summary.toString();
     }
 
-    private boolean setDtcStorage(boolean enable, boolean cleanup) throws IOException {
+    private static final class DtcStorageResult {
+        final boolean bus1Ok;
+        final boolean bus2Ok;
+        final boolean filterRestored;
+        final String errorDetail;
+
+        DtcStorageResult(boolean bus1Ok, boolean bus2Ok, boolean filterRestored, String errorDetail) {
+            this.bus1Ok = bus1Ok;
+            this.bus2Ok = bus2Ok;
+            this.filterRestored = filterRestored;
+            this.errorDetail = errorDetail == null ? "" : errorDetail;
+        }
+
+        boolean allOk() {
+            return bus1Ok && bus2Ok && filterRestored;
+        }
+    }
+
+    private static boolean isExplicitBusError(String reply) {
+        if (reply == null) return false;
+        String upper = reply.trim().toUpperCase(Locale.ROOT);
+        if (upper.isEmpty() || upper.equals("NO DATA") || upper.equals("OK")) return false;
+        if (upper.contains("CAN ERROR") || upper.contains("BUS ERROR") || upper.contains("BUS INIT")
+                || upper.contains("UNABLE TO CONNECT") || upper.contains("FB ERROR")
+                || upper.contains("DATA ERROR") || upper.contains("BUFFER FULL")
+                || upper.contains("STOPPED") || upper.contains("ACT ALERT")
+                || upper.contains("LV RESET") || upper.contains("LP ALERT")
+                || upper.equals("?") || upper.equals("ERROR") || upper.endsWith(" ERROR")) {
+            return true;
+        }
+        return false;
+    }
+
+    private DtcStorageResult setDtcStorage(boolean enable, boolean cleanup) throws IOException {
         Exchange ex = cleanup ? cleanupLink : link;
         String cmd = enable ? "8502FF0001" : "8502FF0002";
         log.append(enable ? "Enabling DTC storage\n" : "Disabling DTC storage\n");
+        List<String> errs = new ArrayList<>();
 
         boolean bus1Ok = sendExpectOk(ex, "ATSH7DF");
         if (bus1Ok) {
             bus1Ok = sendExpectOk(ex, "ATCRA001");
         }
         if (bus1Ok) {
-            sendWith(ex, cmd);
-            log.append("sent\n");
-            pause(1000L);
+            String rep1 = sendWith(ex, cmd);
+            if (isExplicitBusError(rep1)) {
+                bus1Ok = false;
+                log.append("ERROR: ").append(rep1).append('\n');
+                errs.add("7DF: " + rep1);
+            } else {
+                log.append("sent\n");
+                pause(1000L);
+            }
         } else {
             log.append("Skipped 7DF ").append(enable ? "enable" : "disable").append(": header/filter rejected\n");
+            errs.add("7DF setup rejected");
         }
 
         boolean bus2Ok = sendExpectOk(ex, "ATSH01C");
@@ -981,15 +1050,28 @@ final class Etacs {
             bus2Ok = sendExpectOk(ex, "ATCRA001");
         }
         if (bus2Ok) {
-            sendWith(ex, cmd);
-            log.append("sent\n");
-            pause(1000L);
+            String rep2 = sendWith(ex, cmd);
+            if (isExplicitBusError(rep2)) {
+                bus2Ok = false;
+                log.append("ERROR: ").append(rep2).append('\n');
+                errs.add("01C: " + rep2);
+            } else {
+                log.append("sent\n");
+                pause(1000L);
+            }
         } else {
             log.append("Skipped 01C ").append(enable ? "enable" : "disable").append(": header/filter rejected\n");
+            errs.add("01C setup rejected");
         }
 
         boolean restored = restoreEtacsFilter(cleanup);
-        return bus1Ok && bus2Ok && restored;
+        if (!restored) errs.add("ETACS filter restore failed");
+        StringBuilder detail = new StringBuilder();
+        for (int i = 0; i < errs.size(); i++) {
+            if (i > 0) detail.append("; ");
+            detail.append(errs.get(i));
+        }
+        return new DtcStorageResult(bus1Ok, bus2Ok, restored, detail.toString());
     }
 
     private boolean unlock(int family) throws IOException {

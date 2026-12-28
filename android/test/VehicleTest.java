@@ -1540,6 +1540,7 @@ public final class VehicleTest {
         String ipt09BHex = "490B0A00FA019C000A00FA000000FA000000FA00B400FA";
         // 0900 bitmap advertising 02, 04, 06, 0B -> bits 30,28,26,21 -> 0x54200000
         String mode09In = INIT
+                + "OK>OK>OK>" // physical Engine addressing ATSH7E0 / ATCRA7E8 / ATAL (#40)
                 + singleFrameFor("7E8", "49000154200000") + ">"
                 + framesFor("7E8", vin09Hex) + ">"
                 + framesFor("7E8", calIdHex) + ">"
@@ -1561,6 +1562,7 @@ public final class VehicleTest {
 
         // Mode 09 unavailable / declined handling
         String mode09FailIn = INIT
+                + "OK>OK>OK>" // physical Engine addressing ATSH7E0 / ATCRA7E8 / ATAL (#40)
                 + "NO DATA>"                           // 0900
                 + singleFrameFor("7E8", "7F0911") + ">" // 0902 unsupported
                 + singleFrameFor("7E8", "7F0922") + ">" // 0904 declined
@@ -1656,6 +1658,7 @@ public final class VehicleTest {
 
         // 23e. Per-Module DTC Clear (Engine Mode 04 + UDS CAN + KWP persistent fault + voltage gate)
         String engClearOkIn = PARK.replace("00180000", "80180000")
+                + "OK>OK>OK>"                              // physical Engine addressing ATSH7E0/ATCRA7E8/ATAL (#40)
                 + singleFrameFor("7E8", "44") + ">"        // Mode 04 accepted
                 + "7E806410100080000>"                     // 0101 MIL off after clear
                 + "7E8024300>7E8024700>7E8024A00>"         // 03/07/0A all clean
@@ -1668,7 +1671,7 @@ public final class VehicleTest {
         assert engClearSum.contains("cleared and verified (0 remaining)") : engClearSum;
 
         // Engine Mode 04 declined (7F0422)
-        String engClearDeclIn = PARK + singleFrameFor("7E8", "7F0422") + ">OK>";
+        String engClearDeclIn = PARK + "OK>OK>OK>" + singleFrameFor("7E8", "7F0422") + ">OK>";
         VehicleCheck engDeclCheck = new VehicleCheck(
                 new ByteArrayInputStream(engClearDeclIn.getBytes(StandardCharsets.US_ASCII)),
                 new ByteArrayOutputStream(), text -> {}, () -> false);
@@ -1708,7 +1711,7 @@ public final class VehicleTest {
                 new ByteArrayOutputStream(), text -> {}, () -> false);
         kwpPersistCheck.setClearRequest(new VehicleCheck.ClearRequest("ETACS", "620", "504", false, false));
         String kwpPersistSum = kwpPersistCheck.run(Mode.CLEAR_MODULE_DTCS);
-        assert kwpPersistSum.contains("1 active fault remains") : kwpPersistSum;
+        assert kwpPersistSum.contains("1 code remains") && kwpPersistSum.contains("1 active") : kwpPersistSum;
 
         // Low battery voltage blocks CLEAR_MODULE_DTCS before touching CAN
         VehicleCheck lowVoltClear = new VehicleCheck(
@@ -1716,6 +1719,7 @@ public final class VehicleTest {
                 new ByteArrayOutputStream(), text -> {}, () -> false);
         lowVoltClear.setClearRequest(new VehicleCheck.ClearRequest("ABS / ASC", "784", "785", false, true));
         assert lowVoltClear.run(Mode.CLEAR_MODULE_DTCS).contains("outside safe write range");
+        assert lowVoltClear.wasPreflightRefused() : "Low-voltage clear block must set preflightRefused";
 
         // 23f. Interactive Backup Diff & Selective Setting Cherry-Pick (BackupDiff)
         byte[] curCustom = EtacsCatalog.parseHex(DATA);
@@ -1781,7 +1785,387 @@ public final class VehicleTest {
         RetainedDiagnostics.Snapshot snap6 = retained.restore(tok6);
         assert snap6 != null && snap6.vehicleInfo == vi && snap6.battery == batRep;
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2 (#15-#26) & v1.2.0 (#28-#38 + 7 new features) checks passed");
+        // =========================================================================
+        // 24. v1.2.0 Audit Hardening Regression Suite (#40–#69)
+        // =========================================================================
+
+        // 24a (#40): Physical Engine addressing + ISO-TP multi-ECU CAN header filtering (7E8 vs 7E9)
+        String interleavedVin = "7E9101449020154434D303030\r"
+                + framesFor("7E8", vin09Hex)
+                + "\r7E92130303030303030\r7E92230303030";
+        String assembledVin = IsoTp.assemble(interleavedVin, "7E8", "0902");
+        assert vin09Hex.equals(assembledVin) : "Interleaved 7E9 frames must be ignored for 7E8 VIN: " + assembledVin;
+        String interleavedCal = "7E9101349040154434D43414C\r" + framesFor("7E8", calIdHex) + "\r7E92131323334353637";
+        assert calIdHex.equals(IsoTp.assemble(interleavedCal, "7E8", "0904"));
+        // ATD1-style 20-char frame from 7E9 before 7E80144 must NOT fool parseRawReply("7E8")
+        assert "44".equals(IsoTp.parseRawReply("7E980144000000000000\r7E80144", "7E8"));
+        assert IsoTp.parseRawReply("7E980144000000000000", "7E8") == null;
+        // Mode 09 falls back gracefully if ATSH7E0 returns '?' and still extracts 7E8 VIN from interleaved replies
+        String mode09FallbackIn = INIT
+                + "?>"                                 // ATSH7E0 rejected -> graceful fallback
+                + singleFrameFor("7E8", "49000140000000") + ">" // only 0902 advertised
+                + interleavedVin + ">"
+                + "OK>";
+        VehicleCheck vInfoFb = new VehicleCheck(
+                new ByteArrayInputStream(mode09FallbackIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        vInfoFb.run(Mode.VEHICLE_INFO);
+        assert vInfoFb.lastVehicleInfo() != null && vInfoFb.lastVehicleInfo().vinState == ObdVehicleInfo.FieldState.OK
+                && vInfoFb.lastVehicleInfo().maskedVin.equals("JMBXNGA2WCZ******");
+        // Engine Mode 04 MUST refuse to broadcast if physical addressing (ATSH7E0) fails
+        ByteArrayOutputStream engNoBroadOut = new ByteArrayOutputStream();
+        VehicleCheck engNoBroadCheck = new VehicleCheck(
+                new ByteArrayInputStream((PARK + "?>OK>").getBytes(StandardCharsets.US_ASCII)),
+                engNoBroadOut, text -> {}, () -> false);
+        engNoBroadCheck.setClearRequest(new VehicleCheck.ClearRequest("Engine ECU (OBD-II)", "7E0", "7E8", true, false));
+        String engNoBroadSum = engNoBroadCheck.run(Mode.CLEAR_MODULE_DTCS);
+        String engNoBroadSent = new String(engNoBroadOut.toByteArray(), StandardCharsets.US_ASCII);
+        assert engNoBroadCheck.wasPreflightRefused() && !engNoBroadSent.contains("\r04\r")
+                && engNoBroadSum.contains("Clear skipped") : engNoBroadSum;
+
+        // 24b (#41): BatteryTest.Report.stopped() & mid-query cancel still finalizes captured readings
+        BatteryTest liveBat = new BatteryTest("2026-12-28 12:00:00 +0000");
+        liveBat.record(0, 12.6, 0);
+        liveBat.record(250, 12.6, 0);
+        BatteryTest.Report runningRep = liveBat.buildReport(true);
+        BatteryTest.Report stoppedRep = runningRep.stopped();
+        assert runningRep.running && !stoppedRep.running
+                && stoppedRep.restingGrade == BatteryTest.Grade.GOOD
+                && stoppedRep.sampleCount == 2;
+        // Simulate mid-query cancel (EOF/IOException right as cancel flag flips after 3 samples)
+        final boolean[] midBatCancel = {false};
+        VehicleCheck midBatCheck = new VehicleCheck(
+                new ByteArrayInputStream((INIT + "12.6V>7E804410C0000>12.5V>7E804410C0000>12.5V>7E804410C0000>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> midBatCancel[0], null, NO_SLEEP);
+        midBatCheck.setBatteryListener(rep -> { if (rep.sampleCount >= 3) midBatCancel[0] = true; });
+        String midBatSum = midBatCheck.run(Mode.BATTERY_TEST);
+        assert midBatCheck.lastBatteryReport() != null && !midBatCheck.lastBatteryReport().running
+                && midBatCheck.lastBatteryReport().sampleCount == 3
+                && midBatCheck.lastBatteryReport().restingGrade == BatteryTest.Grade.GOOD
+                && midBatSum.contains("Rest") : midBatSum;
+
+        // 24c (#42): BatteryTest weak resting voltage != crank dip, unconfirmed RPM != resting, BORDERLINE charging = warning
+        BatteryTest weakRest = new BatteryTest("2026-12-28 12:01:00 +0000");
+        weakRest.record(0, 10.5, 0);
+        weakRest.record(250, 10.5, 0);
+        weakRest.record(500, 10.5, 0);
+        BatteryTest.Report weakRestRep = weakRest.buildReport(false);
+        assert weakRestRep.restingGrade == BatteryTest.Grade.WEAK
+                && weakRestRep.crankGrade == BatteryTest.Grade.NOT_OBSERVED
+                && weakRestRep.hasWarning() : weakRestRep.text;
+
+        BatteryTest unknownRpm = new BatteryTest("2026-12-28 12:02:00 +0000");
+        unknownRpm.record(0, 14.3, -1);
+        unknownRpm.record(250, 14.3, -1);
+        BatteryTest.Report unknownRpmRep = unknownRpm.buildReport(false);
+        assert unknownRpmRep.restingGrade == BatteryTest.Grade.NOT_OBSERVED : unknownRpmRep.text;
+
+        BatteryTest borderAlt = new BatteryTest("2026-12-28 12:03:00 +0000");
+        borderAlt.record(0, 12.6, 0);
+        borderAlt.record(500, 13.4, 800);
+        borderAlt.record(1000, 13.4, 800);
+        BatteryTest.Report borderAltRep = borderAlt.buildReport(false);
+        assert borderAltRep.chargingGrade == BatteryTest.Grade.BORDERLINE && borderAltRep.hasWarning() : borderAltRep.text;
+
+        // 24d (#45): DiagnosticHistory.compareHealth flags mutual ERROR/SETUP_ERROR and missing-in-older modules
+        MultiEcuScan.Report scan45Old = new MultiEcuScan.Report("2026-12-01 10:00:00 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList()),
+                new MultiEcuScan.ModuleResult("ABS / ASC", "784", "785", MultiEcuScan.Status.SETUP_ERROR, "", "Adapter failed", Collections.emptyList())
+        ));
+        MultiEcuScan.Report scan45New = new MultiEcuScan.Report("2026-12-02 10:00:00 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList()),
+                new MultiEcuScan.ModuleResult("ABS / ASC", "784", "785", MultiEcuScan.Status.ERROR, "", "Malformed", Collections.emptyList()),
+                new MultiEcuScan.ModuleResult("4WD / AWC", "786", "787", MultiEcuScan.Status.OK, "8631A001", "OK", Collections.emptyList())
+        ));
+        DiagnosticHistory.DiffResult diff45 = DiagnosticHistory.compareHealth(
+                DiagnosticHistory.fromHealthReport(scan45Old, "", 1000L),
+                DiagnosticHistory.fromHealthReport(scan45New, "", 2000L));
+        assert diff45.coverageNotes.size() == 2 && !diff45.text.contains("No fault changes")
+                && diff45.text.contains("ABS / ASC") && diff45.text.contains("4WD / AWC") : diff45.text;
+
+        // 24e (#49): RetainedDiagnostics pending unapplied CUF cache round-trip
+        File tmpCufCache = java.nio.file.Files.createTempDirectory("dc-cuf-cache").toFile();
+        try {
+            byte[] stagedCuf = CodingFile.encode("JMBXNGA2WCZ000001", "8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO));
+            assert RetainedDiagnostics.writePendingUnappliedCuf(tmpCufCache, stagedCuf);
+            byte[] cufBack = RetainedDiagnostics.readPendingUnappliedCuf(tmpCufCache);
+            assert cufBack != null && Arrays.equals(stagedCuf, cufBack);
+            RetainedDiagnostics.clearPendingUnappliedCuf(tmpCufCache);
+            assert RetainedDiagnostics.readPendingUnappliedCuf(tmpCufCache) == null;
+        } finally {
+            File[] files = tmpCufCache.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            tmpCufCache.delete();
+        }
+
+        // 24f (#50): ObdReadiness.parseMode02Reply skips 7F 02 78 (Response Pending)
+        assert "82".equals(ObdReadiness.parseMode02Reply("7E8037F0278\r7E80442050082", "7E8", "05", 1));
+
+        // 24g (#53): EtacsDtc.decodeUdsPayload prioritizes confirmedDTC (0x08 -> stored) over pendingDTC (0x04 -> pending)
+        EtacsDtc.Result uds53 = EtacsDtc.decodeUdsPayload("5902FF521C110C521C122C521C1304", "ABS / ASC");
+        assert uds53.ok && uds53.entries.size() == 3
+                && uds53.entries.get(0).stateLabel.equals("stored")
+                && uds53.entries.get(1).stateLabel.equals("stored")
+                && uds53.entries.get(2).stateLabel.equals("pending") : uds53.summary;
+
+        // 24h (#56): MultiEcuScan.clearModuleDtcs succeeds in default session when 1003 & 1092 are unsupported
+        List<String> defClrCmds = new ArrayList<>();
+        Etacs.Exchange defClrEx = cmd -> {
+            defClrCmds.add(cmd);
+            if (cmd.startsWith("AT")) return "OK";
+            if (cmd.equals("1003")) return singleFrameFor("785", "7F1012");
+            if (cmd.equals("1092")) return singleFrameFor("785", "7F1011");
+            if (cmd.equals("14FFFFFF")) return singleFrameFor("785", "54");
+            if (cmd.equals("1902FF")) return singleFrameFor("785", "5902FF");
+            return "NO DATA";
+        };
+        MultiEcuScan.ClearResult defClrRes = new MultiEcuScan(defClrEx, defClrEx, t -> {})
+                .clearModuleDtcs("ABS / ASC", "784", "785", true);
+        assert defClrRes.ok && defClrRes.verified && defClrRes.remaining.isEmpty() : defClrRes.summary;
+        assert !defClrCmds.contains("1001") && !defClrCmds.contains("1081") : defClrCmds;
+
+        // 24i (#59 & #60): Variant write refuses 1101/1081 if restoreEtacsFilter fails (#59), and detects CAN ERROR on DTC storage re-enable (#60)
+        String dtcRestoreFail = "OK>OK>NO DATA>OK>OK>NO DATA>?>" + repeatOk(7);
+        String varRestoreFailIn = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply + custom
+                + DTC_TOGGLE_OK // disable OK
+                + singleFrame("5092") + ">"
+                + singleFrame("670100010002") + ">"
+                + singleFrame("670234") + ">"
+                + repeatOk(4) + repeatOk(9)
+                + singleFrame("7F3B78") + ">OK>" + singleFrame("7BB0") + ">"
+                + RESTORE_FMT_OK
+                + dtcRestoreFail // normal re-enable fails ATSH620
+                + dtcRestoreFail // cleanup retry also fails ATSH620
+                + "OK>";
+        VehicleTest vwRestoreFail = new VehicleTest(Mode.WRITE_VARIANT, varRestoreFailIn,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwRestoreFail.writeOutcome != null && !vwRestoreFail.writeOutcome.ok
+                && vwRestoreFail.writeOutcome.uncertain && !vwRestoreFail.writeOutcome.verified
+                && !vwRestoreFail.writeOutcome.rebooted : vwRestoreFail.summary;
+        assert !vwRestoreFail.commands.contains("\r1101\r") && !vwRestoreFail.commands.contains("\r1081\r")
+                : "Must NOT send 1101 or 1081 when ETACS routing is unconfirmed: " + vwRestoreFail.commands;
+
+        // #60: CAN ERROR on 8502FF0001 triggers cleanup retry (succeeds when retry OK, warns loudly when retry also CAN ERROR)
+        String dtcCanErrBus1 = "OK>OK>CAN ERROR>OK>OK>NO DATA>" + repeatOk(8);
+        String dtcCanErrBoth = "OK>OK>CAN ERROR>OK>OK>CAN ERROR>" + repeatOk(8);
+        String varCanErrRetryOkIn = varDtcRetryOkInput.replace(dtcFailBus1 + DTC_TOGGLE_OK, dtcCanErrBus1 + DTC_TOGGLE_OK);
+        VehicleTest vwCanErrOk = new VehicleTest(Mode.WRITE_VARIANT, varCanErrRetryOkIn,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwCanErrOk.writeOutcome != null && vwCanErrOk.writeOutcome.ok && vwCanErrOk.writeOutcome.rebooted : vwCanErrOk.summary;
+        assert vwCanErrOk.report.contains("CAN ERROR") && vwCanErrOk.report.contains("Retrying DTC storage re-enable") : vwCanErrOk.report;
+
+        String varCanErrBothIn = varDtcRetryOkInput.replace(dtcFailBus1 + DTC_TOGGLE_OK, dtcCanErrBoth + dtcCanErrBoth);
+        VehicleTest vwCanErrFail = new VehicleTest(Mode.WRITE_VARIANT, varCanErrBothIn,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwCanErrFail.writeOutcome != null && !vwCanErrFail.writeOutcome.ok
+                && vwCanErrFail.summary.contains("WARNING: DTC storage re-enable could not be confirmed") : vwCanErrFail.summary;
+
+        // 24j (#61 & #68): Damaged text-report round-trip & blank/unsupported offline files are strictly inspection-only
+        String damagedReportText = "Saved Custom file\nIntegrity · FAILED (inspection only — do not restore)\n"
+                + "ETACS part · 8637A644\n\nCustom data · 25 bytes (CRC unverified — damaged source)\n" + DATA;
+        Etacs.Capture dmgRepCap = CustomComparison.loadSavedFile(damagedReportText.getBytes(StandardCharsets.UTF_8), "damaged.txt");
+        assert !dmgRepCap.integrityValid : "Damaged text report must keep integrityValid=false";
+        String badCrcReportText = "ETACS part · 8637A644\n\nCustom data · 25 bytes (CRC DEAD)\n" + DATA;
+        assert !CustomComparison.loadSavedFile(badCrcReportText.getBytes(StandardCharsets.UTF_8), "badcrc.txt").integrityValid;
+        String badLenReportText = "ETACS part · 8637A644\n\nCustom data · 99 bytes (CRC " + CodingFile.crc16(DATA) + ")\n" + DATA;
+        assert !CustomComparison.loadSavedFile(badLenReportText.getBytes(StandardCharsets.UTF_8), "badlen.txt").integrityValid;
+
+        // #68: Blank-part and unsupported-part .cuf files cannot be edited offline or exported
+        Etacs.Capture blankPartCap = CustomComparison.loadSavedFile(CodingFile.encode("", "", EtacsCatalog.parseHex(DATA)), "blank.cuf");
+        EditorState ed68Blank = new EditorState();
+        ed68Blank.loadCapture(blankPartCap, false, true);
+        assert blankPartCap.integrityValid && !ed68Blank.canEditOffline() && !ed68Blank.canExportCoding()
+                && !ed68Blank.canDirectWrite(EtacsCatalog.Bank.CUSTOM);
+
+        Etacs.Capture unsupPartCap = CustomComparison.loadSavedFile(CodingFile.encode("", "8637A999", EtacsCatalog.parseHex(DATA)), "unsup.cuf");
+        EditorState ed68Unsup = new EditorState();
+        ed68Unsup.loadCapture(unsupPartCap, false, true);
+        assert unsupPartCap.integrityValid && !ed68Unsup.canEditOffline() && !ed68Unsup.canExportCoding()
+                && !ed68Unsup.canDirectWrite(EtacsCatalog.Bank.CUSTOM);
+
+        Etacs.Capture supPartCap = CustomComparison.loadSavedFile(CodingFile.encode("", "8637A644", EtacsCatalog.parseHex(DATA)), "ok.cuf");
+        EditorState ed68Sup = new EditorState();
+        ed68Sup.loadCapture(supPartCap, false, true);
+        assert ed68Sup.canEditOffline() && ed68Sup.canExportCoding() && !ed68Sup.canDirectWrite(EtacsCatalog.Bank.CUSTOM);
+
+        // 24k (#62, #63, #66): Ambiguous clear outcomes (7F1478 / NO DATA), partial OBD read-back, & neutral DTC state wording
+        List<String> pendClrCmds = new ArrayList<>();
+        Etacs.Exchange pendClrEx = cmd -> {
+            pendClrCmds.add(cmd);
+            if (cmd.startsWith("AT")) return "OK";
+            if (cmd.equals("1003")) return singleFrameFor("785", "5003");
+            if (cmd.equals("14FFFFFF")) return singleFrameFor("785", "7F1478");
+            if (cmd.equals("1902FF")) return singleFrameFor("785", "5902FF");
+            if (cmd.equals("1001")) return singleFrameFor("785", "5001");
+            return "NO DATA";
+        };
+        MultiEcuScan.ClearResult pendClrRes = new MultiEcuScan(pendClrEx, pendClrEx, t -> {})
+                .clearModuleDtcs("ABS / ASC", "784", "785", true);
+        assert !pendClrCmds.contains("14FF00") : "7F1478 must NOT trigger 14FF00 fallback: " + pendClrCmds;
+        assert !pendClrRes.ok && !pendClrRes.summary.contains("NOT cleared")
+                && pendClrRes.summary.contains("confirmation was lost") && pendClrCmds.contains("1902FF") : pendClrRes.summary;
+
+        // Engine Mode 04 returning NO DATA -> outcome unknown (not "NOT cleared") + runs read-back
+        String parkWith01 = PARK.replace("00180000", "80180000");
+        String engNoDataClrIn = parkWith01 + "OK>OK>OK>" + "NO DATA>"
+                + "7E806410100080000>7E8024300>7E8024700>7E8024A00>OK>";
+        VehicleCheck engNoDataClr = new VehicleCheck(
+                new ByteArrayInputStream(engNoDataClrIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        engNoDataClr.setClearRequest(new VehicleCheck.ClearRequest("Engine ECU (OBD-II)", "7E0", "7E8", true, false));
+        String engNoDataSum = engNoDataClr.run(Mode.CLEAR_MODULE_DTCS);
+        assert !engNoDataSum.contains("NOT cleared") && engNoDataSum.contains("outcome unknown") : engNoDataSum;
+
+        // #63: Engine Mode 04 accepted, Mode 03 clean, Mode 07 & 0A NO DATA -> MUST NOT claim verified (0 remaining)
+        String engPartialClrIn = parkWith01 + "OK>OK>OK>"
+                + singleFrameFor("7E8", "44") + ">"
+                + "7E806410100080000>"
+                + "7E8024300>NO DATA>NO DATA>OK>";
+        VehicleCheck engPartialClr = new VehicleCheck(
+                new ByteArrayInputStream(engPartialClrIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        engPartialClr.setClearRequest(new VehicleCheck.ClearRequest("Engine ECU (OBD-II)", "7E0", "7E8", true, false));
+        String engPartialSum = engPartialClr.run(Mode.CLEAR_MODULE_DTCS);
+        assert !engPartialSum.contains("verified (0 remaining)")
+                && engPartialSum.contains("accepted Mode 04")
+                && engPartialSum.contains("pending unavailable")
+                && engPartialSum.contains("permanent unavailable") : engPartialSum;
+
+        // #63: Mode 07 explicitly unsupported (7F0711) & Mode 0A malformed (7E8024A01)
+        String engBadReadbackIn = parkWith01 + "OK>OK>OK>"
+                + singleFrameFor("7E8", "44") + ">"
+                + "7E806410100080000>"
+                + "7E8024300>" + singleFrameFor("7E8", "7F0711") + ">7E8024A01>OK>";
+        VehicleCheck engBadRb = new VehicleCheck(
+                new ByteArrayInputStream(engBadReadbackIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        engBadRb.setClearRequest(new VehicleCheck.ClearRequest("Engine ECU (OBD-II)", "7E0", "7E8", true, false));
+        String engBadRbSum = engBadRb.run(Mode.CLEAR_MODULE_DTCS);
+        assert !engBadRbSum.contains("verified (0 remaining)")
+                && engBadRbSum.contains("pending unsupported")
+                && engBadRbSum.contains("permanent invalid") : engBadRbSum;
+
+        // #66: Post-clear pending-only (0x04), stored-only (0x08), and mixed (0x01 + 0x04) UDS DTCs never call non-active codes "active"
+        Etacs.Exchange pendOnlyEx = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if (cmd.equals("1003")) return singleFrameFor("785", "5003");
+            if (cmd.equals("14FFFFFF")) return singleFrameFor("785", "54");
+            if (cmd.equals("1902FF")) return singleFrameFor("785", "5902FF521C1104"); // pending only
+            if (cmd.equals("1001")) return singleFrameFor("785", "5001");
+            return "NO DATA";
+        };
+        MultiEcuScan.ClearResult pendOnlyRes = new MultiEcuScan(pendOnlyEx, pendOnlyEx, t -> {})
+                .clearModuleDtcs("ABS / ASC", "784", "785", true);
+        assert pendOnlyRes.summary.contains("1 code remains") && pendOnlyRes.summary.contains("0 active")
+                && !pendOnlyRes.summary.contains("1 active") : pendOnlyRes.summary;
+
+        Etacs.Exchange mixedRemEx = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if (cmd.equals("1003")) return singleFrameFor("785", "5003");
+            if (cmd.equals("14FFFFFF")) return singleFrameFor("785", "54");
+            if (cmd.equals("1902FF")) return framesFor("785", "5902FF521C1101521C1208"); // 1 active + 1 stored
+            if (cmd.equals("1001")) return singleFrameFor("785", "5001");
+            return "NO DATA";
+        };
+        MultiEcuScan.ClearResult mixedRemRes = new MultiEcuScan(mixedRemEx, mixedRemEx, t -> {})
+                .clearModuleDtcs("ABS / ASC", "784", "785", true);
+        assert mixedRemRes.summary.contains("2 codes remain") && mixedRemRes.summary.contains("1 active")
+                && mixedRemRes.summary.contains("1 stored/pending") : mixedRemRes.summary;
+
+        // 24l (#64): Per-mode OBD coverage prevents false "resolved" or "new" when Mode 07 fails in one scan
+        MultiEcuScan.Report scan64Old = new MultiEcuScan.Report("2026-12-01 09:00:00 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.FAULT, "", "1 stored, 1 pending",
+                        Arrays.asList(new EtacsDtc.Entry("P0401", true, -1, "stored"), new EtacsDtc.Entry("P2002", true, -1, "pending")),
+                        false, "03=OK,07=OK,0A=OK"),
+                new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList())
+        ));
+        MultiEcuScan.Report scan64New = new MultiEcuScan.Report("2026-12-02 09:00:00 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.FAULT, "", "1 stored · Mode 07 invalid",
+                        Collections.singletonList(new EtacsDtc.Entry("P0401", true, -1, "stored")),
+                        true, "03=OK,07=INVALID,0A=OK"),
+                new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList())
+        ));
+        assert scan64New.incomplete : "Partial OBD mode coverage must mark report incomplete";
+        DiagnosticHistory.Record rec64Old = DiagnosticHistory.fromHealthReport(scan64Old, "", 1000L);
+        DiagnosticHistory.Record rec64New = DiagnosticHistory.fromHealthReport(scan64New, "", 2000L);
+        DiagnosticHistory.DiffResult diff64Fwd = DiagnosticHistory.compareHealth(rec64Old, rec64New);
+        assert diff64Fwd.recurringFaults.size() == 1 && diff64Fwd.recurringFaults.get(0).contains("P0401")
+                && diff64Fwd.resolvedFaults.isEmpty() // P2002 must NOT be marked resolved!
+                && diff64Fwd.coverageNotes.size() == 1 && diff64Fwd.coverageNotes.get(0).contains("Mode 07") : diff64Fwd.text;
+        DiagnosticHistory.DiffResult diff64Rev = DiagnosticHistory.compareHealth(rec64New, rec64Old);
+        assert diff64Rev.newFaults.isEmpty() // P2002 must NOT be marked new in reverse order!
+                && diff64Rev.coverageNotes.size() == 1 && diff64Rev.coverageNotes.get(0).contains("Mode 07") : diff64Rev.text;
+
+        // 24m (#65): Preflight refusal preserves staged Custom edits, whereas genuine mid-write disconnect invalidates baseline
+        VehicleCheck preflightLowV = new VehicleCheck(
+                new ByteArrayInputStream(PARK.replace("12.4V", "11.0V").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)), NO_SLEEP);
+        assert preflightLowV.run(Mode.WRITE_CUSTOM).contains("outside safe write range");
+        assert preflightLowV.wasPreflightRefused() && preflightLowV.lastWriteOutcome() == null;
+
+        EditorState ed65 = new EditorState();
+        ed65.loadCapture(new Etacs.Capture("8637A644", "8637A644-B", 19, "JMBXNGA2WCZ000001",
+                EtacsCatalog.parseHex(VARIANT_DATA), EtacsCatalog.parseHex(VARIANT_TRAILER),
+                EtacsCatalog.parseHex(DATA), null, "Live ETACS read", true, true), true, true);
+        EtacsCatalog.findField(EtacsCatalog.Bank.CUSTOM, "Auto fold mirror").writeCode(ed65.stagedCustom, 0x01);
+        assert ed65.hasCustomEdits();
+        EditorState.ApplyResult r65Pre = ed65.applySessionResult(Mode.WRITE_CUSTOM, null, null, true, true);
+        assert !r65Pre.invalidatedBaseline && ed65.liveSessionCapture && ed65.hasCustomEdits()
+                : "Preflight refusal must preserve baseline and staged edits";
+        EditorState.ApplyResult r65Drop = ed65.applySessionResult(Mode.WRITE_CUSTOM, null, null, true, false);
+        assert r65Drop.invalidatedBaseline && !ed65.liveSessionCapture
+                : "Genuine mid-write drop must invalidate live baseline";
+
+        // 24n (#67): Mode 09 strict declared-count & exact-width parsing
+        String shortCvnIn = INIT + "OK>OK>OK>"
+                + singleFrameFor("7E8", "49000104000000") + ">" // 0906 only
+                + singleFrameFor("7E8", "490602A1B2C3D4") + ">" // declares 2 CVNs, provides only 1!
+                + "OK>";
+        VehicleCheck shortCvnCheck = new VehicleCheck(
+                new ByteArrayInputStream(shortCvnIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        shortCvnCheck.run(Mode.VEHICLE_INFO);
+        assert shortCvnCheck.lastVehicleInfo() != null
+                && shortCvnCheck.lastVehicleInfo().cvnState == ObdVehicleInfo.FieldState.INVALID;
+        assert ObdVehicleInfo.decodeCalIdsPayload("490402" + "31383630423537383031000000000000") == null;
+        assert ObdVehicleInfo.decodeCalIdsPayload("490401" + "31383630423537383031000000000000" + "FF") == null;
+        assert ObdVehicleInfo.decodeCvnsPayload("490602A1B2C3D400112233").size() == 2;
+        assert ObdVehicleInfo.decodeCalIdsPayload("490402"
+                + "31383630423537383031000000000000"
+                + "31383630423537383032000000000000").size() == 2;
+
+        // 24o (#69): Cross-vehicle comparison uses neutral wording and names both profiles (never "RESOLVED FAULTS")
+        MultiEcuScan.Report carAScan = new MultiEcuScan.Report("2026-12-01 09:00:00 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.FAULT, "", "1 stored",
+                        Collections.singletonList(new EtacsDtc.Entry("P0401", true, -1, "stored"))),
+                new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList())
+        ));
+        MultiEcuScan.Report carBScan = new MultiEcuScan.Report("2026-12-02 09:00:00 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.OK, "", "0 codes", Collections.emptyList()),
+                new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A643", "OK", Collections.emptyList())
+        ));
+        DiagnosticHistory.DiffResult crossDiff = DiagnosticHistory.compareHealth(
+                DiagnosticHistory.fromHealthReport(carAScan, "", 1000L),
+                DiagnosticHistory.fromHealthReport(carBScan, "", 2000L));
+        assert crossDiff.differentProfiles
+                && crossDiff.text.contains("ETACS 8637A644") && crossDiff.text.contains("ETACS 8637A643")
+                && crossDiff.text.contains("ONLY IN VEHICLE A")
+                && !crossDiff.text.contains("RESOLVED FAULTS") : crossDiff.text;
+
+        MultiEcuScan.Report carAScan2 = new MultiEcuScan.Report("2026-12-02 09:00:00 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.OK, "", "0 codes", Collections.emptyList()),
+                new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList())
+        ));
+        DiagnosticHistory.DiffResult sameDiff = DiagnosticHistory.compareHealth(
+                DiagnosticHistory.fromHealthReport(carAScan, "", 1000L),
+                DiagnosticHistory.fromHealthReport(carAScan2, "", 2000L));
+        assert !sameDiff.differentProfiles && sameDiff.text.contains("RESOLVED FAULTS") : sameDiff.text;
+
+        System.out.println("All Phase 1, Phase 2, v1.1.2 (#15-#26) & v1.2.0 (#28-#38, 7 features, #40-#69 audit fixes) checks passed");
     }
 
     private static String singleFrameFor(String rxId, String payload) {

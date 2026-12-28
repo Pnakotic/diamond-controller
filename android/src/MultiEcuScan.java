@@ -40,9 +40,17 @@ final class MultiEcuScan {
         final String partNumber;
         final String detail;
         final List<EtacsDtc.Entry> dtcs;
+        final boolean partialCoverage;
+        final String modeCoverage;
 
         ModuleResult(String name, String txId, String rxId, Status status,
                      String partNumber, String detail, List<EtacsDtc.Entry> dtcs) {
+            this(name, txId, rxId, status, partNumber, detail, dtcs, false, "");
+        }
+
+        ModuleResult(String name, String txId, String rxId, Status status,
+                     String partNumber, String detail, List<EtacsDtc.Entry> dtcs,
+                     boolean partialCoverage, String modeCoverage) {
             this.name = name;
             this.txId = txId == null ? "" : txId;
             this.rxId = rxId == null ? "" : rxId;
@@ -51,6 +59,8 @@ final class MultiEcuScan {
             this.detail = detail == null ? "" : detail;
             this.dtcs = dtcs == null ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(dtcs));
+            this.partialCoverage = partialCoverage;
+            this.modeCoverage = modeCoverage == null ? "" : modeCoverage;
         }
 
         /**
@@ -123,11 +133,13 @@ final class MultiEcuScan {
             int errors = 0;
             int total = 0;
             boolean coding = false;
+            boolean anyPartial = false;
             for (ModuleResult m : this.modules) {
                 if (m.responded()) responded++;
                 if (m.status == Status.FAULT) faultMods++;
                 if (m.status == Status.SETUP_ERROR) unscanned++;
                 if (m.status == Status.ERROR) errors++;
+                if (m.partialCoverage) anyPartial = true;
                 total += m.dtcs.size();
                 if (m.hasCodingDtcs()) coding = true;
             }
@@ -137,7 +149,7 @@ final class MultiEcuScan {
             this.errorCount = errors;
             this.totalDtcs = total;
             this.hasCodingDtcs = coding;
-            this.incomplete = interrupted || unscanned > 0 || errors > 0;
+            this.incomplete = interrupted || unscanned > 0 || errors > 0 || anyPartial;
             this.text = formatReportText(this.timestamp, this.modules, responded, unscanned, errors,
                     total, coding, interrupted, this.interruptedReason);
         }
@@ -517,6 +529,8 @@ final class MultiEcuScan {
     /**
      * Clears trouble codes on a specific CAN module (KWP 14 FF 00 or UDS 14 FF FF FF),
      * then immediately re-reads trouble codes to verify the post-clear state.
+     * Supports default-session modules (#56), never re-sends a second state-changing clear
+     * while the first outcome is pending/unknown (#62), and reports remaining counts neutrally (#66).
      */
     ClearResult clearModuleDtcs(String moduleName, String txId, String rxId, boolean preferUds) throws IOException {
         String label = (moduleName == null || moduleName.isEmpty()) ? ("ECU " + txId) : moduleName;
@@ -530,111 +544,140 @@ final class MultiEcuScan {
 
         boolean openedKwp = false;
         boolean openedUds = false;
+        boolean respondedOnCan = false;
         String sessReply;
         if (preferUds) {
             sessReply = queryIsoTp(link, rxId, "1003");
-            if (sessReply != null && sessReply.startsWith("50")) {
-                openedUds = true;
+            if (sessReply != null) {
+                respondedOnCan = true;
+                if (sessReply.startsWith("50")) {
+                    openedUds = true;
+                } else {
+                    String kwp = queryIsoTp(link, rxId, "1092");
+                    if (kwp != null) {
+                        respondedOnCan = true;
+                        if (kwp.startsWith("50")) openedKwp = true;
+                    }
+                }
             } else {
                 String kwp = queryIsoTp(link, rxId, "1092");
-                if (kwp != null && kwp.startsWith("50")) openedKwp = true;
+                if (kwp != null) {
+                    respondedOnCan = true;
+                    if (kwp.startsWith("50")) openedKwp = true;
+                }
             }
         } else {
             sessReply = queryIsoTp(link, rxId, "1092");
-            if (sessReply != null && sessReply.startsWith("50")) {
-                openedKwp = true;
-            } else if (sessReply != null && sessReply.startsWith("7F10")) {
-                String uds = queryIsoTp(link, rxId, "1003");
-                if (uds != null && uds.startsWith("50")) openedUds = true;
+            if (sessReply != null) {
+                respondedOnCan = true;
+                if (sessReply.startsWith("50")) {
+                    openedKwp = true;
+                } else if (sessReply.startsWith("7F10")) {
+                    String uds = queryIsoTp(link, rxId, "1003");
+                    if (uds != null) {
+                        respondedOnCan = true;
+                        if (uds.startsWith("50")) openedUds = true;
+                    }
+                }
             }
         }
 
-        if (!openedKwp && !openedUds) {
-            String msg = label + " did not open a diagnostic session. Trouble codes were NOT cleared.";
+        if (!openedKwp && !openedUds && !respondedOnCan) {
+            String msg = label + " did not respond on CAN. Trouble codes were NOT cleared.";
             display.update(msg);
             return new ClearResult(false, false, msg, msg, Collections.emptyList());
         }
 
         try {
-            String protocol = openedUds ? "UDS" : "KWP2000";
-            String primaryCmd = openedUds ? "14FFFFFF" : "14FF00";
-            String fallbackCmd = openedUds ? "14FF00" : "14FFFFFF";
+            boolean useUds = openedUds || (!openedKwp && preferUds);
+            String protocol = useUds ? "UDS" : "KWP2000";
+            String sessionNote = (openedKwp || openedUds) ? "" : " (default session)";
+            String primaryCmd = useUds ? "14FFFFFF" : "14FF00";
+            String fallbackCmd = useUds ? "14FF00" : "14FFFFFF";
             display.update("Sending " + protocol + " ClearDTC (" + primaryCmd + ") to " + label + "…");
 
             String clearReply = queryIsoTp(link, rxId, primaryCmd);
             String usedCmd = primaryCmd;
-            if (clearReply == null || clearReply.startsWith("7F14")) {
+
+            // Only attempt alternate clear format on a definitive format/service rejection (11/12/13/31),
+            // NEVER on NRC 0x78 (Response Pending) or NO DATA where the first clear may already be in progress (#62).
+            if (isDefinitiveClearFormatReject(clearReply)) {
                 String altReply = queryIsoTp(link, rxId, fallbackCmd);
+                usedCmd = fallbackCmd;
                 if (altReply != null && altReply.startsWith("54")) {
                     clearReply = altReply;
-                    usedCmd = fallbackCmd;
                     protocol = "14FFFFFF".equals(fallbackCmd) ? "UDS" : "KWP2000";
-                } else if (clearReply == null) {
+                } else if (altReply != null) {
                     clearReply = altReply;
+                    protocol = "14FFFFFF".equals(fallbackCmd) ? "UDS" : "KWP2000";
+                } else {
+                    clearReply = null;
                 }
             }
 
-            if (clearReply == null || !clearReply.startsWith("54")) {
-                String reason = clearReply == null ? "no response" : clearReply;
-                String msg = label + " declined ClearDTC (" + reason + "). Trouble codes were NOT cleared.";
+            boolean pendingLost = IsoTp.isPending(clearReply);
+            boolean silenceLost = (clearReply == null);
+            boolean accepted = clearReply != null && clearReply.startsWith("54");
+            boolean definitiveReject = !accepted && !pendingLost && !silenceLost;
+
+            if (definitiveReject) {
+                String msg = label + " declined ClearDTC (" + clearReply + "). Trouble codes were NOT cleared.";
                 display.update(msg);
                 return new ClearResult(false, false, msg, msg, Collections.emptyList());
             }
 
-            display.update(label + " accepted ClearDTC (" + usedCmd + " → 54). Re-reading DTCs to verify…");
-            EtacsDtc.Result reread = null;
-            if ("UDS".equals(protocol)) {
-                String udsDtc = queryIsoTp(link, rxId, "1902FF");
-                if (udsDtc != null && udsDtc.startsWith("5902")) {
-                    reread = EtacsDtc.decodeUdsPayload(udsDtc, label);
-                } else {
-                    String kwpDtc = queryIsoTp(link, rxId, "1800FF00");
-                    if (kwpDtc != null && kwpDtc.startsWith("58")) {
-                        reread = EtacsDtc.decodePayload(kwpDtc, label);
-                    }
-                }
+            boolean outcomeUnknown = pendingLost || silenceLost;
+            String statusReason = pendingLost
+                    ? "response pending (" + clearReply + ") without final confirmation"
+                    : "no final response received";
+            if (outcomeUnknown) {
+                display.update(label + " ClearDTC outcome unknown (" + statusReason + "). Re-reading DTCs safely…");
             } else {
-                String kwpDtc = queryIsoTp(link, rxId, "1800FF00");
-                if (kwpDtc != null && kwpDtc.startsWith("58")) {
-                    reread = EtacsDtc.decodePayload(kwpDtc, label);
-                } else {
-                    String udsDtc = queryIsoTp(link, rxId, "1902FF");
-                    if (udsDtc != null && udsDtc.startsWith("5902")) {
-                        reread = EtacsDtc.decodeUdsPayload(udsDtc, label);
-                    }
-                }
+                display.update(label + " accepted ClearDTC (" + usedCmd + " → 54). Re-reading DTCs to verify…");
             }
+
+            EtacsDtc.Result reread = readBackModuleDtcs(rxId, label, "UDS".equals(protocol));
 
             StringBuilder report = new StringBuilder();
             report.append("Clear Trouble Codes · ").append(label)
                   .append(" (").append(txId).append(" → ").append(rxId).append(")\n")
-                  .append("Protocol · ").append(protocol).append(" · Command ").append(usedCmd).append(" → 54 (accepted)\n\n");
+                  .append("Protocol · ").append(protocol).append(sessionNote)
+                  .append(" · Command ").append(usedCmd).append(" → ");
+            if (accepted) {
+                report.append("54 (accepted)\n\n");
+            } else {
+                report.append("UNKNOWN (").append(statusReason).append(")\n\n");
+            }
 
             if (reread == null || !reread.ok) {
                 report.append("Post-clear verification · Re-read unavailable.");
-                String summary = label + " accepted ClearDTC, but post-clear verification could not read DTCs.";
+                String summary = accepted
+                        ? label + " accepted ClearDTC, but post-clear verification could not read DTCs."
+                        : label + " ClearDTC outcome unknown (" + statusReason + "); re-read unavailable.";
                 display.update(report.toString());
-                return new ClearResult(true, false, summary, report.toString(), Collections.emptyList());
+                return new ClearResult(accepted, false, summary, report.toString(), Collections.emptyList());
             }
 
             if (reread.entries.isEmpty()) {
                 report.append("Post-clear verification · 0 trouble codes remaining.");
-                String summary = label + " trouble codes cleared and verified (0 remaining).";
+                String summary = accepted
+                        ? label + " trouble codes cleared and verified (0 remaining)."
+                        : label + " ClearDTC confirmation was lost (" + statusReason + "), but re-read shows 0 trouble codes remaining.";
                 display.update(report.toString());
-                return new ClearResult(true, true, summary, report.toString(), Collections.emptyList());
+                return new ClearResult(accepted, true, summary, report.toString(), Collections.emptyList());
             }
 
-            report.append("Post-clear verification · ")
-                  .append(reread.entries.size())
-                  .append(reread.entries.size() == 1 ? " active fault remains:\n" : " active faults remain:\n");
+            String remDesc = formatRemainingCount(reread.entries);
+            report.append("Post-clear verification · ").append(remDesc).append(":\n");
             for (EtacsDtc.Entry e : reread.entries) {
                 report.append("• ").append(e.formatLine()).append('\n');
                 if (!e.hint.isEmpty()) report.append("    Check: ").append(e.hint).append('\n');
             }
-            String summary = label + " ClearDTC accepted, but " + reread.entries.size()
-                    + (reread.entries.size() == 1 ? " active fault remains." : " active faults remain.");
+            String summary = accepted
+                    ? label + " ClearDTC accepted, but " + remDesc + "."
+                    : label + " ClearDTC outcome unknown (" + statusReason + "); re-read shows " + remDesc + ".";
             display.update(report.toString().trim());
-            return new ClearResult(true, true, summary, report.toString().trim(), reread.entries);
+            return new ClearResult(accepted, true, summary, report.toString().trim(), reread.entries);
         } finally {
             if (openedKwp) {
                 closeSessionQuietly(rxId, "1081");
@@ -642,5 +685,52 @@ final class MultiEcuScan {
                 closeSessionQuietly(rxId, "1001");
             }
         }
+    }
+
+    private EtacsDtc.Result readBackModuleDtcs(String rxId, String label, boolean preferUds) throws IOException {
+        if (preferUds) {
+            String udsDtc = queryIsoTp(link, rxId, "1902FF");
+            if (udsDtc != null && udsDtc.startsWith("5902")) {
+                return EtacsDtc.decodeUdsPayload(udsDtc, label);
+            }
+            String kwpDtc = queryIsoTp(link, rxId, "1800FF00");
+            if (kwpDtc != null && kwpDtc.startsWith("58")) {
+                return EtacsDtc.decodePayload(kwpDtc, label);
+            }
+            return null;
+        }
+        String kwpDtc = queryIsoTp(link, rxId, "1800FF00");
+        if (kwpDtc != null && kwpDtc.startsWith("58")) {
+            return EtacsDtc.decodePayload(kwpDtc, label);
+        }
+        String udsDtc = queryIsoTp(link, rxId, "1902FF");
+        if (udsDtc != null && udsDtc.startsWith("5902")) {
+            return EtacsDtc.decodeUdsPayload(udsDtc, label);
+        }
+        return null;
+    }
+
+    private static boolean isDefinitiveClearFormatReject(String reply) {
+        if (reply == null || reply.length() < 6) return false;
+        String u = reply.toUpperCase(Locale.ROOT);
+        if (!u.startsWith("7F14")) return false;
+        String nrc = u.substring(4, 6);
+        return nrc.equals("11") || nrc.equals("12") || nrc.equals("13") || nrc.equals("31");
+    }
+
+    static String formatRemainingCount(List<EtacsDtc.Entry> entries) {
+        int total = entries.size();
+        int active = 0;
+        for (EtacsDtc.Entry e : entries) {
+            if (e.active) active++;
+        }
+        String base = total + (total == 1 ? " code remains" : " codes remain");
+        if (active == 0) {
+            return base + " (stored/pending; 0 active)";
+        }
+        if (active == total) {
+            return base + " (" + active + " active)";
+        }
+        return base + " (" + active + " active, " + (total - active) + " stored/pending)";
     }
 }

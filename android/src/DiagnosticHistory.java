@@ -22,10 +22,16 @@ final class DiagnosticHistory {
         final String rxId;
         final MultiEcuScan.Status status;
         final String partNumber;
-        final List<String> dtcCodes; // displayCode() values (retains UDS FTB like C121C-11)
+        final List<String> dtcCodes; // displayCode() values (optionally tagged with @stored/@pending/@permanent for OBD)
+        final String modeCoverage;   // e.g. "03=OK,07=INVALID,0A=UNAVAILABLE" for OBD Engine (#64)
 
         ModuleRecord(String name, String txId, String rxId, MultiEcuScan.Status status,
                      String partNumber, List<String> dtcCodes) {
+            this(name, txId, rxId, status, partNumber, dtcCodes, "");
+        }
+
+        ModuleRecord(String name, String txId, String rxId, MultiEcuScan.Status status,
+                     String partNumber, List<String> dtcCodes, String modeCoverage) {
             this.name = name == null ? "" : name;
             this.txId = txId == null ? "" : txId;
             this.rxId = rxId == null ? "" : rxId;
@@ -34,6 +40,7 @@ final class DiagnosticHistory {
             this.dtcCodes = dtcCodes == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(dtcCodes));
+            this.modeCoverage = modeCoverage == null ? "" : modeCoverage;
         }
     }
 
@@ -96,17 +103,19 @@ final class DiagnosticHistory {
     static final class DiffResult {
         final Record older;
         final Record newer;
+        final boolean differentProfiles;
         final List<String> newFaults;
         final List<String> recurringFaults;
         final List<String> resolvedFaults;
         final List<String> coverageNotes;
         final String text;
 
-        DiffResult(Record older, Record newer,
+        DiffResult(Record older, Record newer, boolean differentProfiles,
                    List<String> newFaults, List<String> recurringFaults,
                    List<String> resolvedFaults, List<String> coverageNotes) {
             this.older = older;
             this.newer = newer;
+            this.differentProfiles = differentProfiles;
             this.newFaults = Collections.unmodifiableList(new ArrayList<>(newFaults));
             this.recurringFaults = Collections.unmodifiableList(new ArrayList<>(recurringFaults));
             this.resolvedFaults = Collections.unmodifiableList(new ArrayList<>(resolvedFaults));
@@ -116,30 +125,47 @@ final class DiagnosticHistory {
 
         private String formatDiff() {
             StringBuilder sb = new StringBuilder();
-            sb.append("Diagnostic Scan Comparison\n");
-            sb.append("Vehicle · ").append(newer.profileKey).append('\n');
-            sb.append("Older  · ").append(older.timestamp).append(" (").append(older.headline).append(")\n");
-            sb.append("Newer  · ").append(newer.timestamp).append(" (").append(newer.headline).append(")\n");
+            if (differentProfiles) {
+                sb.append("Cross-Vehicle Diagnostic Comparison (Different Profiles)\n");
+                sb.append("Vehicle A · ").append(older.profileKey).append(" · ").append(older.timestamp)
+                  .append(" (").append(older.headline).append(")\n");
+                sb.append("Vehicle B · ").append(newer.profileKey).append(" · ").append(newer.timestamp)
+                  .append(" (").append(newer.headline).append(")\n");
+                sb.append("Note · These scans belong to different vehicle profiles; differences do not indicate repairs or regressions.\n");
+            } else {
+                sb.append("Diagnostic Scan Comparison\n");
+                sb.append("Vehicle · ").append(newer.profileKey).append('\n');
+                sb.append("Older  · ").append(older.timestamp).append(" (").append(older.headline).append(")\n");
+                sb.append("Newer  · ").append(newer.timestamp).append(" (").append(newer.headline).append(")\n");
+            }
 
             if (newFaults.isEmpty() && recurringFaults.isEmpty() && resolvedFaults.isEmpty() && coverageNotes.isEmpty()) {
-                sb.append("\nNo fault changes — both scans are clean across comparable modules.");
+                sb.append(differentProfiles
+                        ? "\nNo fault differences — both vehicles are clean across comparable modules."
+                        : "\nNo fault changes — both scans are clean across comparable modules.");
                 return sb.toString();
             }
 
-            sb.append("\nSummary · ").append(newFaults.size()).append(" new · ")
-              .append(recurringFaults.size()).append(" recurring · ")
-              .append(resolvedFaults.size()).append(" resolved");
+            if (differentProfiles) {
+                sb.append("\nSummary · ").append(newFaults.size()).append(" only in Vehicle B · ")
+                  .append(recurringFaults.size()).append(" in both · ")
+                  .append(resolvedFaults.size()).append(" only in Vehicle A");
+            } else {
+                sb.append("\nSummary · ").append(newFaults.size()).append(" new · ")
+                  .append(recurringFaults.size()).append(" recurring · ")
+                  .append(resolvedFaults.size()).append(" resolved");
+            }
 
             if (!newFaults.isEmpty()) {
-                sb.append("\n\n=== NEW FAULTS ===");
+                sb.append(differentProfiles ? "\n\n=== ONLY IN VEHICLE B (" + newer.profileKey + ") ===" : "\n\n=== NEW FAULTS ===");
                 for (String s : newFaults) sb.append("\n+ ").append(s);
             }
             if (!recurringFaults.isEmpty()) {
-                sb.append("\n\n=== RECURRING FAULTS ===");
+                sb.append(differentProfiles ? "\n\n=== IN BOTH VEHICLES ===" : "\n\n=== RECURRING FAULTS ===");
                 for (String s : recurringFaults) sb.append("\n= ").append(s);
             }
             if (!resolvedFaults.isEmpty()) {
-                sb.append("\n\n=== RESOLVED FAULTS ===");
+                sb.append(differentProfiles ? "\n\n=== ONLY IN VEHICLE A (" + older.profileKey + ") ===" : "\n\n=== RESOLVED FAULTS ===");
                 for (String s : resolvedFaults) sb.append("\n- ").append(s);
             }
             if (!coverageNotes.isEmpty()) {
@@ -151,6 +177,11 @@ final class DiagnosticHistory {
     }
 
     private DiagnosticHistory() {}
+
+    static boolean sameVehicleProfile(Record a, Record b) {
+        if (a == null || b == null) return false;
+        return a.profileKey.equalsIgnoreCase(b.profileKey);
+    }
 
     static String deriveProfileKey(MultiEcuScan.Report report, String maskedVin) {
         String etacsPart = "";
@@ -174,10 +205,15 @@ final class DiagnosticHistory {
         List<ModuleRecord> mods = new ArrayList<>();
         for (MultiEcuScan.ModuleResult m : report.modules) {
             List<String> codes = new ArrayList<>();
+            boolean tagObdMode = !m.modeCoverage.isEmpty();
             for (EtacsDtc.Entry e : m.dtcs) {
-                codes.add(e.displayCode());
+                if (tagObdMode && e.stateLabel != null && !e.stateLabel.isEmpty()) {
+                    codes.add(e.displayCode() + "@" + e.stateLabel.toLowerCase(Locale.ROOT));
+                } else {
+                    codes.add(e.displayCode());
+                }
             }
-            mods.add(new ModuleRecord(m.name, m.txId, m.rxId, m.status, m.partNumber, codes));
+            mods.add(new ModuleRecord(m.name, m.txId, m.rxId, m.status, m.partNumber, codes, m.modeCoverage));
         }
         String id = PREFIX + nowMs + "-health";
         return new Record(id, Kind.HEALTH, report.timestamp, nowMs,
@@ -254,16 +290,28 @@ final class DiagnosticHistory {
         return out;
     }
 
+    static List<Record> filterByProfile(List<Record> records, String profileKey) {
+        List<Record> out = new ArrayList<>();
+        if (records == null || profileKey == null || profileKey.isEmpty()) return out;
+        for (Record r : records) {
+            if (profileKey.equalsIgnoreCase(r.profileKey)) out.add(r);
+        }
+        return out;
+    }
+
     /**
      * Compares two HEALTH scan records honestly:
-     * Only compares fault deltas for modules that completed a readable DTC query (OK or FAULT)
-     * in BOTH scans. If a module was unscanned, errored, or absent in one scan, records an
-     * explicit coverage difference instead of falsely marking faults as resolved.
+     * - #45: Reports coverage differences whenever either scan has ERROR/SETUP_ERROR or a module is
+     *   missing/NO_REPLY on one side (skipping only modules that were NO_REPLY in both scans).
+     * - #64: Compares OBD Mode 03/07/0A independently using persisted modeCoverage and per-code mode tags,
+     *   so a malformed/unavailable pending or permanent read never falsely marks codes resolved or new.
+     * - #69: Flags cross-profile comparisons with neutral two-vehicle wording instead of attributing resolutions.
      */
     static DiffResult compareHealth(Record older, Record newer) {
         if (older == null || newer == null) {
             throw new IllegalArgumentException("Two health scan records are required.");
         }
+        boolean differentProfiles = !sameVehicleProfile(older, newer);
         Map<String, ModuleRecord> oldMap = new LinkedHashMap<>();
         for (ModuleRecord m : older.modules) oldMap.put(m.name, m);
         Map<String, ModuleRecord> newMap = new LinkedHashMap<>();
@@ -281,17 +329,28 @@ final class DiagnosticHistory {
         for (String modName : allNames) {
             ModuleRecord om = oldMap.get(modName);
             ModuleRecord nm = newMap.get(modName);
+
+            // Skip only modules that were mutually absent (NO_REPLY in both scans) (#45).
+            if (om != null && nm != null
+                    && om.status == MultiEcuScan.Status.NO_REPLY
+                    && nm.status == MultiEcuScan.Status.NO_REPLY) {
+                continue;
+            }
+
             boolean oldReadable = om != null && (om.status == MultiEcuScan.Status.OK || om.status == MultiEcuScan.Status.FAULT);
             boolean newReadable = nm != null && (nm.status == MultiEcuScan.Status.OK || nm.status == MultiEcuScan.Status.FAULT);
 
             if (!oldReadable || !newReadable) {
-                if ((om != null && !om.dtcCodes.isEmpty()) || (nm != null && !nm.dtcCodes.isEmpty())
-                        || (om != null && om.status != (nm == null ? null : nm.status))) {
-                    String oState = om == null ? "not in scan" : om.status.name();
-                    String nState = nm == null ? "not in scan" : nm.status.name();
-                    coverageNotes.add(modName + ": older=" + oState + ", newer=" + nState
-                            + " — faults cannot be confirmed resolved or new");
-                }
+                String oState = om == null ? "not in scan" : om.status.name();
+                String nState = nm == null ? "not in scan" : nm.status.name();
+                coverageNotes.add(modName + ": older=" + oState + ", newer=" + nState
+                        + " — faults cannot be confirmed resolved or new");
+                continue;
+            }
+
+            // Per-mode OBD comparison when modeCoverage metadata is present (#64).
+            if (!om.modeCoverage.isEmpty() || !nm.modeCoverage.isEmpty()) {
+                compareObdByMode(modName, om, nm, newFaults, recurringFaults, resolvedFaults, coverageNotes);
                 continue;
             }
 
@@ -312,17 +371,89 @@ final class DiagnosticHistory {
                 }
             }
         }
-        return new DiffResult(older, newer, newFaults, recurringFaults, resolvedFaults, coverageNotes);
+        return new DiffResult(older, newer, differentProfiles, newFaults, recurringFaults, resolvedFaults, coverageNotes);
     }
 
-    private static String formatFaultLabel(String moduleName, String displayCode) {
+    private static void compareObdByMode(String modName, ModuleRecord om, ModuleRecord nm,
+                                         List<String> newFaults, List<String> recurringFaults,
+                                         List<String> resolvedFaults, List<String> coverageNotes) {
+        Map<String, String> oldCov = parseModeCoverage(om.modeCoverage);
+        Map<String, String> newCov = parseModeCoverage(nm.modeCoverage);
+        String[][] modes = {
+                {"03", "stored", "Mode 03 (stored)"},
+                {"07", "pending", "Mode 07 (pending)"},
+                {"0A", "permanent", "Mode 0A (permanent)"}
+        };
+        for (String[] m : modes) {
+            String key = m[0];
+            String tag = m[1];
+            String label = m[2];
+            String os = oldCov.containsKey(key) ? oldCov.get(key) : "UNKNOWN";
+            String ns = newCov.containsKey(key) ? newCov.get(key) : "UNKNOWN";
+
+            boolean oOk = "OK".equals(os);
+            boolean nOk = "OK".equals(ns);
+            if (!oOk || !nOk) {
+                boolean bothUnsupported = "UNSUPPORTED".equals(os) && "UNSUPPORTED".equals(ns);
+                if (!bothUnsupported) {
+                    coverageNotes.add(modName + " " + label + ": older=" + os + ", newer=" + ns
+                            + " — cannot confirm " + tag + " faults resolved or new");
+                }
+                continue;
+            }
+            Set<String> oCodes = codesForMode(om.dtcCodes, tag);
+            Set<String> nCodes = codesForMode(nm.dtcCodes, tag);
+            for (String code : nCodes) {
+                String fl = formatFaultLabel(modName, code) + " [" + tag + "]";
+                if (oCodes.contains(code)) recurringFaults.add(fl);
+                else newFaults.add(fl);
+            }
+            for (String code : oCodes) {
+                if (!nCodes.contains(code)) {
+                    resolvedFaults.add(formatFaultLabel(modName, code) + " [" + tag + "]");
+                }
+            }
+        }
+    }
+
+    private static Map<String, String> parseModeCoverage(String cov) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (cov == null || cov.isEmpty()) return map;
+        for (String pair : cov.split(",")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && eq + 1 < pair.length()) {
+                map.put(pair.substring(0, eq).trim().toUpperCase(Locale.ROOT),
+                        pair.substring(eq + 1).trim().toUpperCase(Locale.ROOT));
+            }
+        }
+        return map;
+    }
+
+    private static Set<String> codesForMode(List<String> taggedCodes, String targetTag) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String raw : taggedCodes) {
+            int at = raw.indexOf('@');
+            if (at > 0) {
+                String code = raw.substring(0, at);
+                String tag = raw.substring(at + 1).toLowerCase(Locale.ROOT);
+                if (tag.equals(targetTag)) out.add(code);
+            } else if ("stored".equals(targetTag)) {
+                out.add(raw);
+            }
+        }
+        return out;
+    }
+
+    private static String formatFaultLabel(String moduleName, String rawCode) {
+        int at = rawCode.indexOf('@');
+        String displayCode = at > 0 ? rawCode.substring(0, at) : rawCode;
         String base = displayCode.contains("-") ? displayCode.substring(0, displayCode.indexOf('-')) : displayCode;
         return moduleName + " · " + displayCode + " — " + DtcCatalog.describe(base);
     }
 
     private static String serialize(Record r) {
         StringBuilder sb = new StringBuilder();
-        sb.append("v=1\n");
+        sb.append("v=2\n");
         sb.append("id=").append(clean(r.id)).append('\n');
         sb.append("kind=").append(r.kind.name()).append('\n');
         sb.append("ts=").append(clean(r.timestamp)).append('\n');
@@ -346,7 +477,7 @@ final class DiagnosticHistory {
                 if (i > 0) sb.append(',');
                 sb.append(escPipe(m.dtcCodes.get(i)));
             }
-            sb.append('\n');
+            sb.append('|').append(escPipe(m.modeCoverage)).append('\n');
         }
         return sb.toString();
     }
@@ -392,7 +523,8 @@ final class DiagnosticHistory {
                             if (!c.trim().isEmpty()) codes.add(c.trim());
                         }
                     }
-                    mods.add(new ModuleRecord(parts[0], parts[1], parts[2], st, parts[4], codes));
+                    String modeCov = parts.length >= 7 ? parts[6] : "";
+                    mods.add(new ModuleRecord(parts[0], parts[1], parts[2], st, parts[4], codes, modeCov));
                 }
             }
         }

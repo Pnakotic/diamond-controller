@@ -40,7 +40,13 @@ final class SparklineView extends View {
         dotPaint.setStyle(Paint.Style.FILL);
         dotPaint.setColor(strokeColor);
 
-        if (values != null) points.addAll(values);
+        if (values != null) {
+            for (Double d : values) {
+                if (d != null && !d.isNaN() && !d.isInfinite()) {
+                    points.add(d);
+                }
+            }
+        }
     }
 
     @Override protected void onDraw(Canvas canvas) {

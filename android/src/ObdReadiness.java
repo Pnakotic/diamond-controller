@@ -301,6 +301,7 @@ final class ObdReadiness {
             if (!ecu.equals(source)) continue;
             String hex = s.substring(3);
             if (hex.length() == 17 && hex.startsWith("8")) hex = hex.substring(1);
+            if (hex.startsWith("037F0278")) continue;
             if (hex.startsWith("037F02")) return null;
             if ((hex.length() == end || hex.length() == 16) && hex.startsWith(expectedPrefix)) {
                 return hex.substring(8, end);

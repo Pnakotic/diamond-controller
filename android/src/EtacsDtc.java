@@ -152,7 +152,9 @@ final class EtacsDtc {
             String code = formatCode(b1, b2);
             String rawHex = upper.substring(pos, pos + 6);
             boolean active = (status & 0x01) != 0;
-            String state = active ? "active" : ((status & 0x04) != 0 ? "pending" : "stored");
+            String state = active ? "active"
+                    : ((status & 0x08) != 0 ? "stored"
+                    : ((status & 0x04) != 0 ? "pending" : "stored"));
             list.add(new Entry(code, active, status, state, ftb, rawHex));
         }
         return formatResult(label, list);

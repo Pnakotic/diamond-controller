@@ -117,7 +117,7 @@ final class VehicleCheck {
     private ClearRequest clearRequest;
     private final BitSet supported = new BitSet();
     private String current, source, heading;
-    private boolean changed, atPrompt, partial;
+    private boolean changed, atPrompt, partial, preflightRefused;
     private double adapterVolts = -1;
     private Etacs.Capture capture;
     private Etacs.WriteOutcome writeOutcome;
@@ -161,6 +161,7 @@ final class VehicleCheck {
 
     Etacs.Capture lastCapture() { return capture; }
     Etacs.WriteOutcome lastWriteOutcome() { return writeOutcome; }
+    boolean wasPreflightRefused() { return preflightRefused; }
     MultiEcuScan.Report lastHealthReport() { return healthReport; }
     ObdReadiness.Report lastReadiness() { return readinessReport; }
     ObdVehicleInfo.Report lastVehicleInfo() { return vehicleInfoReport; }
@@ -217,10 +218,17 @@ final class VehicleCheck {
 
     String run(Mode mode) {
         if (mode == Mode.ADAPTER) throw new IllegalArgumentException();
+        preflightRefused = false;
         Probe.Result adapter = Probe.run(input, output, display, cancel);
         if (cancel.cancelled()) return "Check cancelled.";
-        if (!adapter.stoppedAt.isEmpty()) return adapter.summary();
-        if (!adapter.recognised()) return "Unknown adapter. Vehicle check skipped.";
+        if (!adapter.stoppedAt.isEmpty()) {
+            if (isWriteMode(mode)) preflightRefused = true;
+            return adapter.summary();
+        }
+        if (!adapter.recognised()) {
+            if (isWriteMode(mode)) preflightRefused = true;
+            return "Unknown adapter. Vehicle check skipped.";
+        }
         heading = adapter.readings.get(0).value;
         adapterVolts = parseAdapterVolts(adapter);
         String result;
@@ -246,19 +254,28 @@ final class VehicleCheck {
     private String execute(Mode mode) throws IOException {
         if (isWriteMode(mode)) {
             if (adapterVolts < MIN_WRITE_VOLTS || adapterVolts > MAX_WRITE_VOLTS) {
+                preflightRefused = true;
                 String shown = adapterVolts < 0 ? "unavailable" : String.format(Locale.ROOT, "%.1f V", adapterVolts);
                 throw new Failure("Battery voltage " + shown + " is outside safe write range (11.5–15.5 V). Write blocked.");
             }
         }
         publish("Preparing CAN connection…");
         for (String command : SETUP) {
-            if (!query(command).equals("OK"))
+            if (!query(command).equals("OK")) {
+                if (isWriteMode(mode)) preflightRefused = true;
                 throw new Failure("Adapter setup failed at " + command + ". Vehicle check skipped.");
+            }
             changed = true;
         }
-        if (!query("ATDPN").equals("6")) throw new Failure("Adapter did not confirm CAN 11/500. Check stopped.");
+        if (!query("ATDPN").equals("6")) {
+            if (isWriteMode(mode)) preflightRefused = true;
+            throw new Failure("Adapter did not confirm CAN 11/500. Check stopped.");
+        }
         Map<String,String> first = read(PAGES[0], 4);
-        if (first.isEmpty()) throw new Failure("No OBD reply. Turn ignition on and retry.");
+        if (first.isEmpty()) {
+            if (isWriteMode(mode)) preflightRefused = true;
+            throw new Failure("No OBD reply. Turn ignition on and retry.");
+        }
         source = first.keySet().iterator().next();
         for (String ecu : first.keySet()) {
             if (bitmap(first.get(ecu)).get(Parameter.RPM.pid)) {
@@ -358,8 +375,12 @@ final class VehicleCheck {
             if (detail.length() > 0) detail.append(" · ");
             detail.append(modeSummary);
         }
+        String modeCoverage = "03=" + stored.state.name()
+                + ",07=" + pending.state.name()
+                + ",0A=" + permanent.state.name();
         return new MultiEcuScan.ModuleResult(
-                "Engine ECU (OBD-II)", "7E0", source, status, "", detail.toString(), all);
+                "Engine ECU (OBD-II)", "7E0", source, status, "", detail.toString(),
+                all, anyFailed, modeCoverage);
     }
 
     private static String summarizeObdModes(StoredCodes.Result stored,
@@ -529,22 +550,26 @@ final class VehicleCheck {
     private String checkEtacs(BitSet first, Mode mode) throws IOException {
         heading = heading.replace("ECU " + source, "OBD " + source) + "\nETACS check · " + timestamp();
         publish("Checking engine and road speed…");
-        if (!"7E8".equals(source) || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid))
+        if (!"7E8".equals(source) || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid)) {
+            if (isWriteMode(mode)) preflightRefused = true;
             throw new Failure("Expected ASX engine response missing. ETACS check skipped.");
-        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
+        }
+        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source))) {
+            if (isWriteMode(mode)) preflightRefused = true;
             throw new Failure("Zero RPM and zero speed required. ETACS check skipped.");
+        }
 
         Etacs etacs = new Etacs(this::query, this::queryCleanup, this::publish, sleeper, backupSink);
         String summary;
         if (mode == Mode.ETACS_FULL) {
             summary = etacs.runFull();
         } else if (mode == Mode.WRITE_CUSTOM) {
-            if (writeRequest == null) throw new Failure("No Custom coding staged.");
+            if (writeRequest == null) { preflightRefused = true; throw new Failure("No Custom coding staged."); }
             writeOutcome = etacs.writeCustom(writeRequest.expectedPart, writeRequest.targetData,
                     writeRequest.expectedBaseline, writeRequest.fullRestore);
             summary = writeOutcome.summary;
         } else if (mode == Mode.WRITE_VARIANT) {
-            if (writeRequest == null) throw new Failure("No Variant coding staged.");
+            if (writeRequest == null) { preflightRefused = true; throw new Failure("No Variant coding staged."); }
             writeOutcome = etacs.writeVariant(writeRequest.expectedPart, writeRequest.targetData,
                     writeRequest.expectedBaseline, writeRequest.fullRestore);
             summary = writeOutcome.summary;
@@ -744,6 +769,25 @@ final class VehicleCheck {
         return live ? "Live stopped." : "Check cancelled.";
     }
 
+    private String derivePhysicalObdTx() {
+        if (source == null || !source.matches("7E[89A-F]")) return null;
+        int rxNib = Integer.parseInt(source.substring(2), 16);
+        return String.format(Locale.ROOT, "7E%X", rxNib - 8);
+    }
+
+    /**
+     * Switches to physical OBD CAN addressing (e.g. ATSH7E0 / ATCRA7E8 / ATAL) so Mode 09 multi-frame
+     * replies and Mode 04 clear target only the Engine ECU instead of broadcasting to TCM/other ECUs (#40).
+     */
+    private boolean configurePhysicalObdAddress() throws IOException {
+        String tx = derivePhysicalObdTx();
+        if (tx == null) return false;
+        if (!"OK".equals(query("ATSH" + tx))) return false;
+        if (!"OK".equals(query("ATCRA" + source))) return false;
+        query("ATAL");
+        return true;
+    }
+
     private String queryIsoTpObd(String cmd) throws IOException {
         String raw = query(cmd);
         if (raw == null || raw.isEmpty()) return null;
@@ -757,6 +801,8 @@ final class VehicleCheck {
     private String readVehicleInfo() throws IOException {
         String ts = timestamp();
         publish("Reading Mode 09 vehicle & calibration info (VIN, CALID, CVN, IPT)…");
+        // Prefer physical Engine addressing (7E0 -> 7E8) so TCM/other responders do not interleave multi-frame ISO-TP (#40).
+        configurePhysicalObdAddress();
         String supRaw = queryIsoTpObd("0900");
         Set<Integer> sup = ObdVehicleInfo.parseSupportedInfoTypes(supRaw);
         boolean hasBitmap = !sup.isEmpty();
@@ -884,10 +930,17 @@ final class VehicleCheck {
         publish("Battery & Alternator Test started…\nKeep ignition ON for 3 s, then start engine to measure cranking dip & charging.");
 
         for (int i = 0; i < maxSamples && !cancel.cancelled(); i++) {
-            String voltsRaw = query("ATRV");
+            String voltsRaw;
+            try {
+                voltsRaw = query("ATRV");
+            } catch (IOException e) {
+                // Finalize captured samples on mid-query cancellation instead of dropping the report (#41).
+                if (cancel.cancelled() && test.sampleCount() > 0) break;
+                throw e;
+            }
             double v = BatteryTest.parseVoltage(voltsRaw);
             double rpm = -1.0;
-            if (hasRpm) {
+            if (hasRpm && !cancel.cancelled()) {
                 try {
                     String rpmHex = read("010C", 2).get(source);
                     if (rpmHex != null && rpmHex.length() == 4) {
@@ -895,6 +948,15 @@ final class VehicleCheck {
                     }
                 } catch (Failure ignored) {
                     // During starter cranking the Engine ECU may momentarily drop off CAN; keep logging ATRV!
+                } catch (IOException e) {
+                    if (cancel.cancelled() && test.sampleCount() > 0) {
+                        if (!Double.isNaN(v)) {
+                            long elapsed = sleeper != null ? (i * 250L) : (System.currentTimeMillis() - startMs);
+                            test.record(elapsed, v, -1.0);
+                        }
+                        break;
+                    }
+                    throw e;
                 }
             }
             long elapsed = sleeper != null ? (i * 250L) : (System.currentTimeMillis() - startMs);
@@ -918,50 +980,101 @@ final class VehicleCheck {
     }
 
     private String clearModuleDtcs(BitSet first) throws IOException {
-        if (clearRequest == null) throw new Failure("No target module selected for DTC clear.");
+        if (clearRequest == null) {
+            preflightRefused = true;
+            throw new Failure("No target module selected for DTC clear.");
+        }
         String ts = timestamp();
         heading = heading.replace("ECU " + source, "OBD " + source) + "\nClear DTCs · " + clearRequest.moduleName + " · " + ts;
         publish("Checking engine and road speed…");
-        if (!"7E8".equals(source) || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid))
+        if (!"7E8".equals(source) || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid)) {
+            preflightRefused = true;
             throw new Failure("Expected engine response missing. Clear DTCs skipped.");
-        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
+        }
+        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source))) {
+            preflightRefused = true;
             throw new Failure("Zero RPM and zero speed required. Clear DTCs skipped.");
+        }
 
         if (clearRequest.engineObd) {
+            // Physically address Engine ECU (7E0 -> 7E8) so Mode 04 does not broadcast to TCM/other ECUs (#40).
+            if (!configurePhysicalObdAddress()) {
+                preflightRefused = true;
+                throw new Failure("Adapter rejected physical Engine addressing for Mode 04. Clear skipped so other ECUs are not affected.");
+            }
             publish("Sending OBD-II Mode 04 (Clear/Reset Emissions DTCs) to Engine ECU " + source + "…");
             String raw = query("04");
-            String assembled = null;
+            String assembled;
             try {
                 assembled = IsoTp.assemble(raw, source, "04");
             } catch (IllegalArgumentException e) {
                 assembled = IsoTp.parseRawReply(raw, source, "04");
             }
-            if (assembled == null || !assembled.startsWith("44")) {
-                String reason = assembled == null ? (raw.isEmpty() ? "no response" : raw) : assembled;
-                String msg = "Engine ECU declined Mode 04 clear (" + reason + "). Trouble codes were NOT cleared.";
+
+            boolean accepted = assembled != null && assembled.startsWith("44");
+            boolean pendingLost = IsoTp.isPending(assembled);
+            boolean silenceLost = (assembled == null);
+            boolean definitiveReject = !accepted && !pendingLost && !silenceLost;
+
+            if (definitiveReject) {
+                String msg = "Engine ECU declined Mode 04 clear (" + assembled + "). Trouble codes were NOT cleared.";
                 publish(msg);
                 return msg;
             }
-            publish("Engine ECU accepted Mode 04 (44). Re-reading Mode 03 / 07 / 0A to verify…");
-            MultiEcuScan.ModuleResult engineAfter = queryEngineModule(first);
+
+            String lostReason = pendingLost
+                    ? "response pending (" + assembled + ") without final confirmation"
+                    : "no response received";
+            if (accepted) {
+                publish("Engine ECU accepted Mode 04 (44). Re-reading Mode 03 / 07 / 0A to verify…");
+            } else {
+                publish("Engine Mode 04 outcome unknown (" + lostReason + "). Re-reading Mode 03 / 07 / 0A safely…");
+            }
+
+            String monitorDetail = "";
+            if (first.get(Parameter.MONITORS.pid)) {
+                try {
+                    String monRaw = read(Parameter.MONITORS.query, Parameter.MONITORS.size).get(source);
+                    if (monRaw != null) monitorDetail = Parameter.MONITORS.decode(monRaw);
+                } catch (Failure ignored) {}
+            }
+            StoredCodes.Result stored = StoredCodes.decodeMode(query("03"), source, "03");
+            StoredCodes.Result pending = StoredCodes.decodeMode(query("07"), source, "07");
+            StoredCodes.Result permanent = StoredCodes.decodeMode(query("0A"), source, "0A");
+            MultiEcuScan.ModuleResult engineAfter = buildEngineDtcResult(monitorDetail, stored, pending, permanent);
+
             StringBuilder rep = new StringBuilder();
             rep.append("Clear Trouble Codes · Engine ECU (OBD-II ").append(source).append(")\n")
-               .append("Command · Mode 04 → 44 (accepted)\n")
-               .append("Note · MIL, freeze-frame data, and readiness monitors have been reset.\n\n")
-               .append("Post-clear verification · ").append(engineAfter.detail);
+               .append("Command · Mode 04 → ").append(accepted ? "44 (accepted)" : "UNKNOWN (" + lostReason + ")").append('\n');
+            if (accepted) {
+                rep.append("Note · MIL, freeze-frame data, and readiness monitors have been reset.\n");
+            }
+            rep.append("\nPost-clear verification · ").append(engineAfter.detail);
             for (EtacsDtc.Entry e : engineAfter.dtcs) {
                 rep.append("\n• ").append(e.formatLine());
                 if (!e.hint.isEmpty()) rep.append("\n    Check: ").append(e.hint);
             }
             publish(rep.toString());
-            if (engineAfter.status == MultiEcuScan.Status.ERROR) {
-                return "Engine ECU accepted Mode 04, but post-clear verification had a read error.";
+
+            boolean anyFailed = stored.failed() || pending.failed() || permanent.failed();
+            boolean allConfirmed = stored.confirmed() && pending.confirmed() && permanent.confirmed();
+            String prefix = accepted
+                    ? "Engine ECU accepted Mode 04"
+                    : "Engine Mode 04 outcome unknown (" + lostReason + ")";
+
+            if (!engineAfter.dtcs.isEmpty()) {
+                String rem = engineAfter.dtcs.size() + (engineAfter.dtcs.size() == 1 ? " code remains" : " codes remain");
+                if (anyFailed) return prefix + ", " + rem + " (partial read-back error).";
+                return prefix + ", " + rem + ".";
             }
-            if (engineAfter.dtcs.isEmpty()) {
+            if (anyFailed) {
+                return prefix + ", but post-clear verification had a read error (" + summarizeObdModes(stored, pending, permanent, true) + ").";
+            }
+            if (accepted && allConfirmed) {
                 return "Engine OBD-II trouble codes cleared and verified (0 remaining).";
             }
-            return "Engine ECU accepted Mode 04, but " + engineAfter.dtcs.size()
-                    + (engineAfter.dtcs.size() == 1 ? " code remains." : " codes remain.");
+            // Report acceptance separately from partial read-back coverage (#63).
+            return prefix + ": " + summarizeObdModes(stored, pending, permanent, true) + ".";
         }
 
         MultiEcuScan scanner = new MultiEcuScan(this::query, this::queryCleanup, this::publish);

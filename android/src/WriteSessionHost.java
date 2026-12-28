@@ -36,10 +36,11 @@ final class WriteSessionHost {
         final Etacs.WriteOutcome outcome;
         final boolean transportConnected;
         final boolean forceCancelled;
+        final boolean preflightRefused;
 
         Completion(Mode mode, String started, String message, String summaryText,
                    Etacs.Capture capture, Etacs.WriteOutcome outcome,
-                   boolean transportConnected, boolean forceCancelled) {
+                   boolean transportConnected, boolean forceCancelled, boolean preflightRefused) {
             this.mode = mode;
             this.started = started == null ? "" : started;
             this.message = message == null ? "" : message;
@@ -48,6 +49,7 @@ final class WriteSessionHost {
             this.outcome = outcome;
             this.transportConnected = transportConnected;
             this.forceCancelled = forceCancelled;
+            this.preflightRefused = preflightRefused;
         }
     }
 
@@ -247,6 +249,7 @@ final class WriteSessionHost {
             Etacs.Capture cap = null;
             Etacs.WriteOutcome outcome = null;
             boolean linked = false;
+            boolean preflightRefused = false;
             try {
                 transport.connect();
                 linked = true;
@@ -271,10 +274,12 @@ final class WriteSessionHost {
                         result = check.run(mode);
                         cap = check.lastCapture();
                         outcome = check.lastWriteOutcome();
+                        preflightRefused = check.wasPreflightRefused();
                         if (forceCancelled && outcome == null) {
                             result = cancelReason.isEmpty()
                                     ? "Write force-cancelled. Re-read ETACS to verify state."
                                     : cancelReason;
+                            preflightRefused = false;
                         }
                     }
                 }
@@ -301,7 +306,8 @@ final class WriteSessionHost {
             synchronized (WriteSessionHost.this) {
                 finalSummary = summaryText;
             }
-            finishJob(this, new Completion(mode, started, result, finalSummary, cap, outcome, linked, forceCancelled));
+            finishJob(this, new Completion(mode, started, result, finalSummary, cap, outcome,
+                    linked, forceCancelled, preflightRefused));
         }
     }
 }

@@ -13,6 +13,7 @@ import java.io.IOException;
  */
 final class RetainedDiagnostics {
     static final String PENDING_CSV_FILE = "pending_live_export.csv";
+    static final String PENDING_UNAPPLIED_CUF_FILE = "pending_unapplied_custom.cuf";
 
     static final class Snapshot {
         final long token;
@@ -102,6 +103,41 @@ final class RetainedDiagnostics {
     static void clearPendingCsv(File cacheDir) {
         if (cacheDir == null) return;
         File f = new File(cacheDir, PENDING_CSV_FILE);
+        if (f.exists()) f.delete();
+    }
+
+    static boolean writePendingUnappliedCuf(File cacheDir, byte[] cufBytes) {
+        if (cacheDir == null || cufBytes == null || cufBytes.length == 0) return false;
+        try {
+            if (!cacheDir.exists() && !cacheDir.mkdirs()) return false;
+            File out = new File(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                fos.write(cufBytes);
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    static byte[] readPendingUnappliedCuf(File cacheDir) {
+        if (cacheDir == null) return null;
+        File f = new File(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
+        if (!f.isFile() || f.length() == 0 || f.length() > 1024 * 1024) return null;
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            return out.toByteArray();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    static void clearPendingUnappliedCuf(File cacheDir) {
+        if (cacheDir == null) return;
+        File f = new File(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
         if (f.exists()) f.delete();
     }
 }
