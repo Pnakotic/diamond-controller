@@ -109,6 +109,62 @@ final class BackupDiff {
         return new ApplyOutcome(applied, skipped, names);
     }
 
+    /**
+     * Formats a direct setting-level and raw-byte comparison between two verified BackupLibrary entries
+     * of the same coding bank without loading either into the active editor.
+     */
+    static String formatBackupComparison(BackupLibrary.Entry a, BackupLibrary.Entry b) {
+        if (a == null || b == null) throw new IllegalArgumentException("Both backups are required.");
+        if (!a.valid || !b.valid) throw new IllegalArgumentException("Both backups must pass CRC and copy integrity checks.");
+        if (a.bank != b.bank) throw new IllegalArgumentException("Cannot compare Variant (.kon) with Custom (.cuf).");
+        StringBuilder sb = new StringBuilder();
+        sb.append("Direct Backup Comparison · ")
+          .append(a.bank == EtacsCatalog.Bank.VARIANT ? "Variant (.kon)" : "Custom (.cuf)").append('\n');
+        sb.append("File A · ").append(a.fileName);
+        if (!a.part.isEmpty()) sb.append(" · ").append(a.part);
+        sb.append(" (").append(a.codingBytes.length).append(" B, CRC ").append(a.crc).append(")\n");
+        sb.append("File B · ").append(b.fileName);
+        if (!b.part.isEmpty()) sb.append(" · ").append(b.part);
+        sb.append(" (").append(b.codingBytes.length).append(" B, CRC ").append(b.crc).append(")\n");
+        if (!a.part.isEmpty() && !b.part.isEmpty() && !a.part.equalsIgnoreCase(b.part)) {
+            sb.append("Warning · Different ETACS part numbers (").append(a.part).append(" vs ").append(b.part)
+              .append(") — for comparison only; never cross-restore between different ETACS parts.\n");
+        }
+
+        int minLen = Math.min(a.codingBytes.length, b.codingBytes.length);
+        int rawDiffs = Math.abs(a.codingBytes.length - b.codingBytes.length);
+        for (int i = 0; i < minLen; i++) {
+            if (a.codingBytes[i] != b.codingBytes[i]) rawDiffs++;
+        }
+        List<FieldDiff> diffs = diff(a.bank, a.codingBytes, b.codingBytes);
+        if (rawDiffs == 0) {
+            sb.append("\nAll ").append(a.codingBytes.length).append(" coding bytes are identical.");
+            return sb.toString();
+        }
+        sb.append("\nSummary · ").append(diffs.size()).append(diffs.size() == 1 ? " decoded setting differs" : " decoded settings differ")
+          .append(" · ").append(rawDiffs).append(rawDiffs == 1 ? " raw byte differs" : " raw bytes differ").append('\n');
+        if (!diffs.isEmpty()) {
+            sb.append("\n=== Decoded Setting Changes (A → B) ===");
+            for (FieldDiff d : diffs) {
+                sb.append("\n• ").append(d.summaryLine());
+            }
+        }
+        if (a.codingBytes.length == b.codingBytes.length) {
+            sb.append("\n\n=== Raw Byte Changes ===");
+            for (int i = 0; i < minLen; i++) {
+                int va = a.codingBytes[i] & 0xFF;
+                int vb = b.codingBytes[i] & 0xFF;
+                if (va != vb) {
+                    sb.append(String.format(Locale.ROOT, "\nB%d  %02X → %02X  (XOR %02X)", i, va, vb, va ^ vb));
+                }
+            }
+        } else {
+            sb.append("\n\nPayload lengths differ (").append(a.codingBytes.length)
+              .append(" vs ").append(b.codingBytes.length).append(" bytes).");
+        }
+        return sb.toString();
+    }
+
     private static boolean isCannotSelect(EtacsCatalog.Field f, int code) {
         String label = f.labelFor(code);
         return label != null && label.toLowerCase(Locale.ROOT).contains("cannot select");

@@ -2165,7 +2165,243 @@ public final class VehicleTest {
                 DiagnosticHistory.fromHealthReport(carAScan2, "", 2000L));
         assert !sameDiff.differentProfiles && sameDiff.text.contains("RESOLVED FAULTS") : sameDiff.text;
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2 (#15-#26) & v1.2.0 (#28-#38, 7 features, #40-#69 audit fixes) checks passed");
+        // =========================================================================
+        // 25. v1.3.0 Workshop & Inspection Suite (5 features)
+        // =========================================================================
+
+        // 25a. One-Tap Complete Vehicle Inspection Report (Mode.INSPECTION_REPORT) + HTML escaping + RetainedDiagnostics
+        StringBuilder inspIn = new StringBuilder();
+        // PARK with PID 01 + 0C + 0D advertised -> 0100 = 80180000 (bits 1=MONITORS, 12=RPM, 13=SPEED -> 0x80180000)
+        inspIn.append(PARK.replace("00180000", "80180000"));
+        // Step 1/4: Snapshot reads ATRV + RPM (010C) + SPEED (010D) + MONITORS (0101) (Parameter.values() order)
+        inspIn.append("12.6V>7E804410C0000>7E803410D00>7E806410100080000>");
+        // Step 2/4: Readiness & Freeze Frame (0101 + 020200 confirmed none)
+        inspIn.append("7E806410100080000>7E8054202000000>");
+        // Step 3/4: Mode 09 ECU Info (physical ATSH7E0/ATCRA7E8/ATAL + 0900 + 0902 + 0904 + 0906 + 090B)
+        inspIn.append("OK>OK>OK>");
+        inspIn.append(singleFrameFor("7E8", "49000154200000")).append(">");
+        inspIn.append(framesFor("7E8", vin09Hex)).append(">");
+        inspIn.append(framesFor("7E8", calIdHex)).append(">");
+        inspIn.append(singleFrameFor("7E8", cvn09Hex)).append(">");
+        inspIn.append(framesFor("7E8", ipt09BHex)).append(">");
+        // Step 4/4: Multi-ECU Health Scan (Engine 0101, 03, 07, 0A + ATAL + 10 CAN modules: ETACS responds OK, rest NO DATA)
+        inspIn.append("7E806410100080000>7E8024300>7E8024700>7E8024A00>");
+        inspIn.append("OK>"); // ATAL
+        inspIn.append(cfgOk)
+              .append(singleFrameFor("504", "5092")).append(">")
+              .append("OK>") // ATSTFF
+              .append(framesFor("504", "5A8738363337413634342020")).append(">") // ETACS 8637A644
+              .append(singleFrameFor("504", "5800")).append(">")
+              .append(singleFrameFor("504", "5081")).append(">");
+        // Remaining 9 CAN modules: Combination Meter has 2 tx/rx pairs, rest have 1 each -> single NO DATA per probe
+        for (int m = 1; m < MultiEcuScan.MODULES.size(); m++) {
+            MultiEcuScan.ModuleSpec spec = MultiEcuScan.MODULES.get(m);
+            inspIn.append(cfgOk).append("NO DATA>");
+            if (spec.altTxId != null && !spec.altTxId.isEmpty()) {
+                inspIn.append(cfgOk).append("NO DATA>");
+            }
+        }
+        inspIn.append("OK>"); // final ATD
+        VehicleCheck inspCheck = new VehicleCheck(
+                new ByteArrayInputStream(inspIn.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String inspSum = inspCheck.run(Mode.INSPECTION_REPORT);
+        InspectionReport.Report inspRep = inspCheck.lastInspectionReport();
+        assert inspRep != null && !inspRep.partial
+                && inspRep.profileKey.equals("8637A644 · JMBXNGA2WCZ******")
+                && inspRep.vehicleInfo != null && inspRep.health != null && inspRep.readiness != null && inspRep.snapshot != null
+                && !inspRep.text.contains("000001") && !inspRep.html.contains("000001") // raw VIN must NEVER leak!
+                && inspRep.html.contains("<!doctype html>") && inspRep.html.contains("8637A644")
+                && inspRep.html.contains("1860B57801") && inspSum.contains("Inspection report complete")
+                : inspRep == null ? inspSum : inspRep.text;
+        assert InspectionReport.escapeHtml("<script>alert(\"x&y\")</script>")
+                .equals("&lt;script&gt;alert(&quot;x&amp;y&quot;)&lt;/script&gt;");
+
+        // Non-stationary check blocks Mode.INSPECTION_REPORT
+        VehicleCheck inspMoving = new VehicleCheck(
+                new ByteArrayInputStream(PARK.replace("7E804410C0000>", "7E804410C0C80>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        assert inspMoving.run(Mode.INSPECTION_REPORT).contains("Zero RPM and zero speed required");
+
+        // RetainedDiagnostics 9-arg + pending HTML cache round-trip
+        File tmpHtmlCache = java.nio.file.Files.createTempDirectory("dc-html-cache").toFile();
+        try {
+            byte[] htmlBytes = inspRep.htmlBytes();
+            assert RetainedDiagnostics.writePendingHtml(tmpHtmlCache, htmlBytes);
+            byte[] htmlBack = RetainedDiagnostics.readPendingHtml(tmpHtmlCache);
+            assert htmlBack != null && Arrays.equals(htmlBytes, htmlBack);
+            RetainedDiagnostics.clearPendingHtml(tmpHtmlCache);
+            assert RetainedDiagnostics.readPendingHtml(tmpHtmlCache) == null;
+        } finally {
+            File[] files = tmpHtmlCache.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            tmpHtmlCache.delete();
+        }
+
+        // 25b. ELM327 Capability & Latency Profiler (genuine full-write vs clone missing ATCAF0/ATFC)
+        final long[] fakeNow = {1000L};
+        List<String> profCmds = new ArrayList<>();
+        Etacs.Exchange fullElmEx = cmd -> {
+            profCmds.add(cmd);
+            fakeNow[0] += 12L;
+            if (cmd.equals("ATI")) return "ELM327 v1.5";
+            if (cmd.equals("AT@1")) return "OBDII to RS232 Interpreter";
+            if (cmd.equals("ATRV")) return "12.6V";
+            return "OK";
+        };
+        AdapterProfiler.Report fullProf = AdapterProfiler.run(fullElmEx, "2026-12-28 12:00:00 +0000", () -> fakeNow[0]);
+        assert fullProf.diagGrade == AdapterProfiler.Grade.READY
+                && fullProf.writeGrade == AdapterProfiler.Grade.READY
+                && fullProf.adapterVersion.equals("ELM327 v1.5")
+                && fullProf.avgLatencyMs == 12L && fullProf.minLatencyMs == 12L && fullProf.maxLatencyMs == 12L
+                && fullProf.missingForWrite.isEmpty() : fullProf.text;
+        for (String c : profCmds) {
+            assert c.startsWith("AT") : "AdapterProfiler must send ZERO OBD/CAN bus frames: " + c;
+        }
+
+        Etacs.Exchange cloneElmEx = cmd -> {
+            if (cmd.equals("ATI")) return "ELM327 v2.1";
+            if (cmd.equals("AT@1")) return "?";
+            if (cmd.equals("ATRV")) return "12.4V";
+            if (cmd.equals("ATCAF0") || cmd.startsWith("ATFC")) return "?";
+            return "OK";
+        };
+        AdapterProfiler.Report cloneProf = AdapterProfiler.run(cloneElmEx, "2026-12-28 12:01:00 +0000", () -> 0L);
+        assert cloneProf.diagGrade == AdapterProfiler.Grade.READY
+                && cloneProf.writeGrade == AdapterProfiler.Grade.NOT_READY
+                && cloneProf.missingForWrite.contains("ATCAF0")
+                && cloneProf.missingForWrite.contains("ATFCSH620") : cloneProf.text;
+
+        // End-to-end Mode.ADAPTER_BENCH through VehicleCheck (works without ignition / OBD!)
+        String benchStream = "OK>OK>OK>ELM327 v1.5>OBDII>12.5V>" + repeatOk(13);
+        VehicleCheck benchCheck = new VehicleCheck(
+                new ByteArrayInputStream(benchStream.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String benchSum = benchCheck.run(Mode.ADAPTER_BENCH);
+        assert benchCheck.lastAdapterProfile() != null
+                && benchCheck.lastAdapterProfile().writeGrade == AdapterProfiler.Grade.READY
+                && benchSum.contains("ETACS Write: READY") : benchSum;
+
+        // 25c. SensorAlerts + LiveSessionLog Min/Avg/Max/Hz + Mode.LIVE_DIESEL
+        assert SensorAlerts.evaluate("Adapter voltage", "11.2V").level == SensorAlerts.Level.CRITICAL;
+        assert SensorAlerts.evaluate("Adapter voltage", "11.6V").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Adapter voltage", "15.4V").level == SensorAlerts.Level.CRITICAL;
+        assert SensorAlerts.evaluate("Adapter voltage", "12.6V").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Coolant", "109 °C").level == SensorAlerts.Level.CRITICAL;
+        assert SensorAlerts.evaluate("Coolant", "88 °C").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+185 kPa (+1.85 bar)").level == SensorAlerts.Level.CRITICAL;
+        assert SensorAlerts.evaluate("EGR error", "-35.0%").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Catalyst / DPF temp", "620.0 °C").level == SensorAlerts.Level.INFO;
+        assert SensorAlerts.evaluate("Catalyst / DPF temp", "780.0 °C").level == SensorAlerts.Level.CRITICAL;
+
+        LiveSessionLog dieselLog = new LiveSessionLog();
+        dieselLog.setDieselPreset(true);
+        dieselLog.record(new VehicleCheck.TelemetryFrame(1, "2026-12-28 12:10:00 +0000", true, true, false,
+                Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Coolant", "90 °C", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+100 kPa (+1.00 bar)", "Air & Turbo", false),
+                        new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "610.0 °C", "Fuel & Emissions", false))), 1000L);
+        dieselLog.record(new VehicleCheck.TelemetryFrame(2, "2026-12-28 12:10:01 +0000", true, true, false,
+                Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Coolant", "104 °C", "Engine", true),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+160 kPa (+1.60 bar)", "Air & Turbo", true),
+                        new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "630.0 °C", "Fuel & Emissions", false))), 2000L);
+        dieselLog.record(new VehicleCheck.TelemetryFrame(3, "2026-12-28 12:10:02 +0000", true, true, false,
+                Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Coolant", "94 °C", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+130 kPa (+1.30 bar)", "Air & Turbo", false),
+                        new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "620.0 °C", "Fuel & Emissions", false))), 3000L);
+        assert dieselLog.durationMs() == 2000L && Math.abs(dieselLog.sampleRateHz() - 1.0) < 0.01;
+        assert Math.abs(dieselLog.peakFor("Coolant").avg() - 96.0) < 0.01;
+        assert dieselLog.peakFor("Boost (gauge)").detailedSummary().contains("Avg 130 kPa");
+        assert dieselLog.suggestedFileName("20261228").equals("Diamond-live-diesel-20261228.csv");
+        String dieselSummary = dieselLog.formatSessionSummary();
+        assert dieselSummary.contains("1.8L DI-DC Diesel & Turbo")
+                && dieselSummary.contains("1.00 Hz")
+                && dieselSummary.contains("Threshold alerts observed")
+                && dieselSummary.contains("High boost") : dieselSummary;
+
+        // End-to-end Mode.LIVE_DIESEL triggers boost warning on +185 kPa (MAP 285 -> 0xFF=255 vs Baro 70 -> +185 kPa!)
+        final boolean[] stopDiesel = {false};
+        List<VehicleCheck.TelemetryFrame> dieselFrames = new ArrayList<>();
+        // boostInit advertises 05 (Coolant), 0B (MAP), 0C (RPM), 0D (Speed), 33 (Baro) -> LIVE_DIESEL reads RPM, Coolant, MAP, Baro
+        VehicleCheck dieselCheck = new VehicleCheck(
+                new ByteArrayInputStream((boostInit + "12.5V>7E804410C0C80>7E803410582>7E803410BFF>7E803413346>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> stopDiesel[0], null, NO_SLEEP);
+        dieselCheck.setTelemetryListener(f -> { dieselFrames.add(f); stopDiesel[0] = true; });
+        assert dieselCheck.run(Mode.LIVE_DIESEL).equals("Live stopped.");
+        boolean foundOverboostWarn = false;
+        for (VehicleCheck.TelemetryItem it : dieselFrames.get(0).items) {
+            if (it.label.equals("Boost (gauge)") && it.warn && it.value.contains("+185 kPa")) foundOverboostWarn = true;
+        }
+        assert foundOverboostWarn : "LIVE_DIESEL must flag +185 kPa overboost as warn";
+
+        // 25d. Direct Backup-to-Backup Diff (BackupDiff.formatBackupComparison)
+        File tmpDirDiff = java.nio.file.Files.createTempDirectory("dc-b2b-diff").toFile();
+        try {
+            byte[] cufA = CodingFile.encode("JMBXNGA2WCZ000001", "8637A644", EtacsCatalog.parseHex(DATA));
+            byte[] cufB = CodingFile.encode("JMBXNGA2WCZ000001", "8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO));
+            byte[] cufOtherPart = CodingFile.encode("JMBXNGA2WCZ000002", "8637A645", EtacsCatalog.parseHex(DATA_NOT_AUTO));
+            try (FileOutputStream os = new FileOutputStream(new File(tmpDirDiff, "a.cuf"))) { os.write(cufA); }
+            try (FileOutputStream os = new FileOutputStream(new File(tmpDirDiff, "b.cuf"))) { os.write(cufB); }
+            try (FileOutputStream os = new FileOutputStream(new File(tmpDirDiff, "c.cuf"))) { os.write(cufOtherPart); }
+            List<BackupLibrary.Entry> libDiff = BackupLibrary.scanDirectories(tmpDirDiff);
+            BackupLibrary.Entry ea = null, eb = null, ec = null;
+            for (BackupLibrary.Entry e : libDiff) {
+                if (e.fileName.equals("a.cuf")) ea = e;
+                else if (e.fileName.equals("b.cuf")) eb = e;
+                else if (e.fileName.equals("c.cuf")) ec = e;
+            }
+            String cmpAB = BackupDiff.formatBackupComparison(ea, eb);
+            assert cmpAB.contains("Auto fold mirror: OPN/CLS Keyless → Not Auto")
+                    && cmpAB.contains("B3  30 → 00") : cmpAB;
+            assert BackupDiff.formatBackupComparison(ea, ea).contains("All 25 coding bytes are identical.");
+            assert BackupDiff.formatBackupComparison(ea, ec).contains("Different ETACS part numbers (8637A644 vs 8637A645)");
+        } finally {
+            File[] files = tmpDirDiff.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            tmpDirDiff.delete();
+        }
+
+        // 25e. Emissions Drive-Cycle & Readiness Assistant (Mode.READINESS_ASSIST: Incomplete -> Ready live transition)
+        // Page 0 advertises 01 (MONITORS), 05 (COOLANT), 0C (RPM), 0D (SPEED), 20 (next page) -> 0x88180001
+        // Page 1 (0120) advertises 30 (WARMUPS, bit 16 = 0x00010000) + 31 (DISTANCE, bit 17 = 0x00008000) -> 0x00018000
+        String assistInit = INIT
+                .replace("7E806410000180000>", "7E806410088180001>")
+                + "7E806412000018000>";
+        // Poll 1: Diesel (B=0x08), C=0x40 (PM Filter available), D=0x40 (PM Filter INCOMPLETE), warmups=2, dist=45 km, coolant=85C (0x7D), speed=80 (0x50), rpm=2200 (0x2260)
+        String assistPoll1 = "7E806410100084040>7E803413002>7E8044131002D>7E80341057D>7E803410D50>7E804410C2260>";
+        // Poll 2: Diesel (B=0x08), C=0x40 (PM Filter available), D=0x00 (PM Filter READY!!), warmups=2, dist=62 km (0x003E), coolant=88C (0x80), speed=85 (0x55), rpm=2250 (0x2328)
+        String assistPoll2 = "7E806410100084000>7E803413002>7E8044131003E>7E803410580>7E803410D55>7E804410C2328>";
+        final boolean[] stopAssist = {false};
+        final int[] assistUpdates = {0};
+        VehicleCheck assistCheck = new VehicleCheck(
+                new ByteArrayInputStream((assistInit + assistPoll1 + assistPoll2 + "OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> stopAssist[0], null, NO_SLEEP);
+        assistCheck.setReadinessAssistListener(rep -> {
+            assistUpdates[0]++;
+            if (rep.pollCount >= 2) stopAssist[0] = true;
+        });
+        String assistSum = assistCheck.run(Mode.READINESS_ASSIST);
+        ReadinessAssistant.Report assistRep = assistCheck.lastReadinessAssist();
+        assert assistRep != null && !assistRep.running && assistRep.pollCount == 2
+                && assistRep.allReady()
+                && assistRep.newlyCompleted.size() == 1
+                && assistRep.newlyCompleted.get(0).contains("PM filter")
+                && assistRep.warmupsSinceClear == 2 && assistRep.distanceSinceClearKm == 62
+                && assistRep.coolantC == 88 && assistRep.speedKmh == 85
+                && assistRep.text.contains("Newly completed this session")
+                && assistSum.contains("just completed") : assistRep == null ? assistSum : assistRep.text;
+        assert ReadinessAssistant.driveCycleTip("PM filter (DPF)").contains("70–100 km/h");
+        assert !new ReadinessAssistant("ts").buildReport(true).stopped().running;
+
+        // RetainedDiagnostics 9-arg preserves all v1.3 reports across recreate()
+        long tok9 = retained.save(hr, rd, tf, dieselLog, vi, batRep, fullProf, inspRep, assistRep);
+        RetainedDiagnostics.Snapshot snap9 = retained.restore(tok9);
+        assert snap9 != null && snap9.adapterProfile == fullProf && snap9.inspection == inspRep
+                && snap9.readinessAssist == assistRep;
+
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69) & v1.3.0 (5 workshop/inspection features) checks passed");
     }
 
     private static String singleFrameFor(String rxId, String payload) {

@@ -129,4 +129,67 @@ elements.compare.onclick();
 check(elements.result.textContent.includes('8 vs 32'),
   'compare.html did not surface unequal length error: ' + elements.result.textContent);
 
-console.log('ETACS comparison and decode tests passed.');
+// v1.3.0: .kon/.cuf CRC-16/X25 codec, 172-field Variant decoding (incl. u16 Tire circumference), and compareBank
+function encodeSyntheticCodingFile(vin, part, hex, opts = {}) {
+  const buf = Buffer.alloc(1233, 0x20);
+  buf[0] = 0xEF; buf[1] = 0xBB; buf[2] = 0xBF;
+  buf.write(vin, 5, 'ascii');
+  buf.write('2026/12/28 12:00:00', 83, 'ascii');
+  buf.write('23030103000000D82', 135, 'ascii');
+  buf.write(part, 165, 'ascii');
+  buf.write(hex, 203, 'ascii');
+  buf.write(opts.secondHex || hex, 715, 'ascii');
+  buf.write(opts.crc || Etacs.crc16(hex), 1227, 'ascii');
+  return opts.noBom ? buf.subarray(3) : buf;
+}
+
+check(Etacs.VARIANT_FIELDS.length === 172, 'Expected 172 Variant fields, got ' + Etacs.VARIANT_FIELDS.length);
+
+// Build 50-byte synthetic Variant payload: byte 0 = 0x86 (ASX/RVR/OUTLND S), bytes 7-8 = 0x0822 (2082mm tire), byte 10 = 0x01 (Normal DRL)
+const varBytesA = new Array(50).fill(0);
+varBytesA[0] = 0x86;
+varBytesA[2] = 0x23; // EUR (3) + 6MT (2)
+varBytesA[7] = 0x08; varBytesA[8] = 0x22; // 2082 mm
+varBytesA[10] = 0x01; // Normal DRL
+const varHexA = varBytesA.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+const varBytesB = varBytesA.slice();
+varBytesB[10] = 0x02; // Dimming DRL
+const varHexB = varBytesB.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+
+const konA = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '8637A644', varHexA);
+const konB = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '8637A644', varHexB, {noBom: true});
+check(Etacs.looksLikeCodingFile(konA) && Etacs.looksLikeCodingFile(konB), 'Must recognize .kon with/without BOM');
+
+const decKonA = Etacs.decodeCodingFile(konA, 'backupA.kon');
+check(decKonA.bank === 'VARIANT' && decKonA.part === '8637A644' && decKonA.supportedPart
+  && decKonA.integrityValid && decKonA.copiesMatch && decKonA.crcValid
+  && decKonA.maskedVin === 'JMBXNGA2WCZ******', 'Valid .kon decode failed');
+
+const varDecoded = Etacs.decodeVariant(konA);
+check(varDecoded.length === 172, 'Expected 172 decoded Variant entries');
+check(varDecoded.find(f => f.name === 'Vehicle line').label === 'ASX/RVR/OUTLND S', 'Vehicle line decode failed');
+check(varDecoded.find(f => f.name === 'Tire circumference').label === '2082mm', 'u16 Tire circumference decode failed');
+check(varDecoded.find(f => f.name === 'DRL type').label === 'Normal DRL', 'DRL type decode failed');
+
+// Damaged .kon (bad CRC and copy mismatch) must flag integrityValid = false
+const badCrcKon = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '8637A644', varHexA, {crc: 'DEAD'});
+check(!Etacs.decodeCodingFile(badCrcKon, 'bad.kon').integrityValid, 'Bad CRC .kon must fail integrity');
+const mismatchCopyKon = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '8637A644', varHexA, {secondHex: varHexB});
+const decMismatch = Etacs.decodeCodingFile(mismatchCopyKon, 'mismatch.kon');
+check(!decMismatch.copiesMatch && !decMismatch.integrityValid, 'Copy mismatch .kon must fail integrity');
+
+// Variant bank diff
+const varCmp = Etacs.compareBank('VARIANT', decKonA.bytes, Etacs.decodeCodingFile(konB, 'backupB.kon').bytes);
+check(varCmp.rawChanges.length === 1 && varCmp.decodedChanges.length === 1
+  && varCmp.decodedChanges[0].name === 'DRL type'
+  && varCmp.decodedChanges[0].beforeLabel === 'Normal DRL'
+  && varCmp.decodedChanges[0].afterLabel === 'Dimming DRL', 'Variant bank diff failed');
+
+// Simulated-DOM compare.html handles pasted .kon files directly
+elements.before.value = konA.toString('utf8');
+elements.after.value = konB.toString('utf8');
+elements.compare.onclick();
+check(elements.result.textContent.includes('DRL type') && elements.result.textContent.includes('Dimming DRL'),
+  'compare.html .kon comparison failed: ' + elements.result.textContent);
+
+console.log('ETACS comparison, .kon/.cuf CRC, and 172-field Variant decode tests passed.');
