@@ -84,4 +84,49 @@ for (const bad of [
   try { compare(a, bad); } catch (e) { rejected = e instanceof Error; }
   check(rejected, 'Invalid report accepted: ' + bad.slice(0, 40));
 }
+
+// Regression #27: tools/compare.html reports the actual parsed payload length (8/25/32/64 bytes), not hardcoded 25
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const Etacs = require('./etacs.js');
+const html = fs.readFileSync(path.join(__dirname, 'compare.html'), 'utf8');
+const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+check(scripts.length === 1, 'Expected inline script in compare.html');
+const elements = {};
+for (const id of ['before', 'after', 'result', 'decode', 'compare', 'clear']) {
+  elements[id] = {value: '', textContent: '', focus() {}};
+}
+vm.runInNewContext(scripts[0][1], {
+  Etacs,
+  document: {getElementById: id => elements[id]},
+});
+
+function reportOfLen(hex, byteLen) {
+  return [
+    'Diamond Controller 1.1.2',
+    'Two matching reads. No changes made.',
+    'Experimental · 620 → 504',
+    'ETACS profile matched · 8637A644',
+    'Diagnostic version · 19',
+    'Software part · 8637A644-B',
+    'Custom data · ' + byteLen + ' bytes',
+    hex,
+  ].join('\n');
+}
+
+for (const len of [8, 25, 32, 64]) {
+  const rep = reportOfLen('AB'.repeat(len), len);
+  elements.before.value = rep;
+  elements.after.value = rep;
+  elements.compare.onclick();
+  check(elements.result.textContent === 'All ' + len + ' bytes match. No change observed.',
+    'compare.html reported wrong matching byte count for ' + len + ' bytes: ' + elements.result.textContent);
+}
+elements.before.value = reportOfLen('00'.repeat(8), 8);
+elements.after.value = reportOfLen('00'.repeat(32), 32);
+elements.compare.onclick();
+check(elements.result.textContent.includes('8 vs 32'),
+  'compare.html did not surface unequal length error: ' + elements.result.textContent);
+
 console.log('ETACS comparison and decode tests passed.');

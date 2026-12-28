@@ -225,12 +225,13 @@ public final class VehicleTest {
         assert cwNrc.writeOutcome != null && !cwNrc.writeOutcome.ok && !cwNrc.writeOutcome.wrote;
         assert cwNrc.summary.contains("NRC 0x31") : cwNrc.summary;
 
-        // 8. Phase 2 Mode.WRITE_VARIANT full happy path (DTC off -> 1092 -> 2701/2702 -> 3BB0 + pending -> DTC on -> 1101 -> reconnect -> read-back)
+        // 8. Phase 2 Mode.WRITE_VARIANT full happy path (live 21B0 + live 21B2 -> DTC off -> 1092 -> 2701/2702 -> 3BB0 + pending -> DTC on -> 1101 -> reconnect -> read-back)
         String varEditedReply = frames("61B0" + VARIANT_EDITED + VARIANT_TRAILER) + ">";
         String varWriteInput = SETUP_WRITE
                 + singleFrame("5092") + ">"
                 + ack + frames(VIN_HEX) + ">"
                 + variantReply // live 21B0 (50 data + 4 trailer AABBCCDD)
+                + custom // live pre-write 21B2 (#15)
                 + DTC_TOGGLE_OK // disable DTC storage on 7DF & 01C + restore filter
                 + singleFrame("5092") + ">" // re-open 1092
                 + singleFrame("670100010002") + ">" // 2701 seed
@@ -251,7 +252,7 @@ public final class VehicleTest {
                 + singleFrame("5081") + ">OK>";
         VehicleTest vwOk = new VehicleTest(Mode.WRITE_VARIANT, varWriteInput,
                 new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
-        assert vwOk.writeOutcome != null && vwOk.writeOutcome.ok && vwOk.writeOutcome.wrote && vwOk.writeOutcome.rebooted
+        assert vwOk.writeOutcome != null && vwOk.writeOutcome.ok && vwOk.writeOutcome.wrote && vwOk.writeOutcome.rebooted && vwOk.writeOutcome.verified
                 : vwOk.summary;
         assert vwOk.commands.contains("8502FF0002\r") && vwOk.commands.contains("8502FF0001\r");
         assert vwOk.commands.contains("2702278B2810\r") : vwOk.commands;
@@ -265,6 +266,7 @@ public final class VehicleTest {
                 + singleFrame("5092") + ">"
                 + ack + frames(VIN_HEX) + ">"
                 + variantReply
+                + custom // live pre-write 21B2 (#15)
                 + DTC_TOGGLE_OK // disable DTC
                 + singleFrame("5092") + ">"
                 + singleFrame("670100010002") + ">"
@@ -423,6 +425,7 @@ public final class VehicleTest {
                 + singleFrame("5092") + ">"
                 + ack + frames(VIN_HEX) + ">"
                 + variantReply
+                + custom
                 + DTC_TOGGLE_OK
                 + singleFrame("5092") + ">"
                 + singleFrame("670100010002") + ">"
@@ -438,24 +441,27 @@ public final class VehicleTest {
         assert !vwBadCaf0.commands.contains("10383BB0") && !vwBadCaf0.commands.contains("1101\r");
         assert vwBadCaf0.commands.contains("8502FF0001\r");
 
-        // 18e. Adapter rejecting ATSH7DF during DTC suppression aborts before SecurityAccess
+        // 18e. Adapter rejecting ATSH7DF during DTC suppression skips 8502FF0002 on 7DF & aborts before SecurityAccess (#18)
         String varBadDtcHeader = SETUP_WRITE
                 + singleFrame("5092") + ">"
                 + ack + frames(VIN_HEX) + ">"
                 + variantReply
-                + "?>OK>OK>OK>NO DATA>OK>OK>OK>OK>OK>OK>OK>OK>" // ATSH7DF fails, ATSH01C runs, restore filter OK
+                + custom
+                + "?>OK>OK>NO DATA>" + repeatOk(8) // ATSH7DF fails (bus1 skipped), ATSH01C+ATCRA001+8502FF0002 runs, restore filter OK
                 + DTC_TOGGLE_OK // finally re-enables DTC storage
                 + singleFrame("5081") + ">OK>";
         VehicleTest vwBadDtc = new VehicleTest(Mode.WRITE_VARIANT, varBadDtcHeader,
                 new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
         assert vwBadDtc.writeOutcome != null && !vwBadDtc.writeOutcome.ok && !vwBadDtc.writeOutcome.wrote;
         assert !vwBadDtc.commands.contains("2701\r") && vwBadDtc.commands.contains("8502FF0001\r");
+        assert !vwBadDtc.commands.contains("ATSH7DF\rATCRA001\r8502FF0002\r") : "Must not send 8502FF0002 after ATSH7DF rejection!";
 
         // 18f. Disconnect during 2702 SecurityAccess key must NOT leak key in error summary
         String varDropOnKey = SETUP_WRITE
                 + singleFrame("5092") + ">"
                 + ack + frames(VIN_HEX) + ">"
                 + variantReply
+                + custom
                 + DTC_TOGGLE_OK
                 + singleFrame("5092") + ">"
                 + singleFrame("670100010002") + ">"
@@ -471,6 +477,7 @@ public final class VehicleTest {
                 + singleFrame("5092") + ">"
                 + ack + frames(VIN_HEX) + ">"
                 + variantReply
+                + custom
                 + DTC_TOGGLE_OK
                 + DTC_TOGGLE_OK // finally re-enables DTC storage despite softCancel=true
                 + singleFrame("5081") + ">";
@@ -509,7 +516,7 @@ public final class VehicleTest {
                         .getBytes(StandardCharsets.UTF_8), "report.txt");
         assert badDiag.diagVersion == -1 && badDiag.hasVariant();
 
-        // 18i. Pre-write BackupSink receives exact live ECU bytes on Custom & Variant writes (and skips when unchanged)
+        // 18i. Pre-write BackupSink receives exact live ECU bytes on Custom & Variant writes (BOTH Variant + live Custom on Variant write #15)
         List<String> backupEvents = new ArrayList<>();
         Etacs.BackupSink sink = (vin, part, bank, liveData) -> {
             backupEvents.add(part + ":" + bank + ":" + EtacsCatalog.toHex(liveData) + ":" + vin);
@@ -525,7 +532,7 @@ public final class VehicleTest {
         assert cwSink.run(Mode.WRITE_CUSTOM).contains("written and verified");
         assert backupEvents.size() == 1
                 && backupEvents.get(0).equals("8637A644:CUSTOM:" + DATA + ":JMBXNGA2WCZ000001") : backupEvents;
-        assert sinkReport.toString().contains("Auto-backup saved · Downloads/DiamondController/auto-8637A644.cuf") : sinkReport;
+        assert sinkReport.toString().contains("Auto-backup saved (CUSTOM) · Downloads/DiamondController/auto-8637A644.cuf") : sinkReport;
 
         VehicleCheck cwSameSink = new VehicleCheck(
                 new ByteArrayInputStream(customSameInput.getBytes(StandardCharsets.US_ASCII)),
@@ -542,10 +549,406 @@ public final class VehicleTest {
                 new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)),
                 NO_SLEEP, sink);
         assert vwSink.run(Mode.WRITE_VARIANT).contains("Variant written, verified");
-        assert backupEvents.size() == 2
-                && backupEvents.get(1).equals("8637A644:VARIANT:" + VARIANT_DATA + ":JMBXNGA2WCZ000001") : backupEvents;
-        assert sinkReport.toString().contains("Auto-backup saved · Downloads/DiamondController/auto-8637A644.kon") : sinkReport;
+        assert backupEvents.size() == 3
+                && backupEvents.get(1).equals("8637A644:VARIANT:" + VARIANT_DATA + ":JMBXNGA2WCZ000001")
+                && backupEvents.get(2).equals("8637A644:CUSTOM:" + DATA + ":JMBXNGA2WCZ000001") : backupEvents;
+        assert sinkReport.toString().contains("Auto-backup saved (VARIANT) · Downloads/DiamondController/auto-8637A644.kon") : sinkReport;
+        assert sinkReport.toString().contains("Auto-backup saved (CUSTOM) · Downloads/DiamondController/auto-8637A644.cuf") : sinkReport;
 
-        System.out.println("All Phase 1, Phase 2 & v1.1.1 audit/backup checks passed");
+        // =========================================================================
+        // 19. v1.1.2 Astra Audit Hardening Regression Suite (#15 - #26)
+        // =========================================================================
+
+        // 19a (#15): Variant write aborts before 8502 if live pre-write 21B2 Custom read is unavailable
+        String varNoPreCustom = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply
+                + "NO DATA>" // live 21B2 unavailable
+                + singleFrame("5081") + ">OK>";
+        VehicleTest vwNoCus = new VehicleTest(Mode.WRITE_VARIANT, varNoPreCustom,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwNoCus.writeOutcome != null && !vwNoCus.writeOutcome.ok && !vwNoCus.writeOutcome.wrote : vwNoCus.summary;
+        assert vwNoCus.summary.contains("live Custom coding before Variant write") : vwNoCus.summary;
+        assert !vwNoCus.commands.contains("8502FF0002") && !vwNoCus.commands.contains("2701");
+
+        // 19b (#16): Failed pre-write backup blocks both Custom and Variant writes before touching ECU
+        Etacs.BackupSink failAll = (vin, part, bank, liveData) -> null;
+        ByteArrayOutputStream failCusOut = new ByteArrayOutputStream();
+        VehicleCheck failCusCheck = new VehicleCheck(
+                new ByteArrayInputStream((SETUP_WRITE + singleFrame("5092") + ">" + ack + frames(VIN_HEX) + ">" + custom
+                        + singleFrame("5081") + ">OK>").getBytes(StandardCharsets.US_ASCII)),
+                failCusOut, text -> {}, () -> false,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)),
+                NO_SLEEP, failAll);
+        String failCusSummary = failCusCheck.run(Mode.WRITE_CUSTOM);
+        String failCusCmds = new String(failCusOut.toByteArray(), StandardCharsets.US_ASCII);
+        assert failCusSummary.contains("backup failed") && !failCusCmds.contains("ATCAF0") && !failCusCmds.contains("3BB2") : failCusSummary;
+        assert failCusCheck.lastWriteOutcome() != null && !failCusCheck.lastWriteOutcome().ok && !failCusCheck.lastWriteOutcome().wrote;
+
+        // Variant backup fails on Variant save -> blocked before 8502
+        ByteArrayOutputStream failVarOut1 = new ByteArrayOutputStream();
+        VehicleCheck failVarCheck1 = new VehicleCheck(
+                new ByteArrayInputStream((SETUP_WRITE + singleFrame("5092") + ">" + ack + frames(VIN_HEX) + ">"
+                        + variantReply + custom + singleFrame("5081") + ">OK>").getBytes(StandardCharsets.US_ASCII)),
+                failVarOut1, text -> {}, () -> false,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)),
+                NO_SLEEP, failAll);
+        assert failVarCheck1.run(Mode.WRITE_VARIANT).contains("Write blocked");
+        assert !new String(failVarOut1.toByteArray(), StandardCharsets.US_ASCII).contains("8502FF0002");
+
+        // Variant backup succeeds on VARIANT but fails on companion CUSTOM -> still blocked before 8502!
+        Etacs.BackupSink failCustomOnly = (vin, part, bank, liveData) ->
+                bank == EtacsCatalog.Bank.VARIANT ? "ok.kon" : null;
+        ByteArrayOutputStream failVarOut2 = new ByteArrayOutputStream();
+        VehicleCheck failVarCheck2 = new VehicleCheck(
+                new ByteArrayInputStream((SETUP_WRITE + singleFrame("5092") + ">" + ack + frames(VIN_HEX) + ">"
+                        + variantReply + custom + singleFrame("5081") + ">OK>").getBytes(StandardCharsets.US_ASCII)),
+                failVarOut2, text -> {}, () -> false,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)),
+                NO_SLEEP, failCustomOnly);
+        assert failVarCheck2.run(Mode.WRITE_VARIANT).contains("Write blocked");
+        assert !new String(failVarOut2.toByteArray(), StandardCharsets.US_ASCII).contains("8502FF0002");
+
+        // 19c (#17): Conflicting or unavailable write read-backs are NEVER marked successful or shown as target bytes
+        // Custom 7BB2 ack + stale DATA read-back -> ok=false, verified=false, actual DATA kept (NOT DATA_NOT_AUTO)
+        String customMismatchInput = customWriteInput.replace(
+                frames("61B2" + DATA_NOT_AUTO) + ">", custom);
+        VehicleTest cwMismatch = new VehicleTest(Mode.WRITE_CUSTOM, customMismatchInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwMismatch.writeOutcome != null && !cwMismatch.writeOutcome.ok && !cwMismatch.writeOutcome.verified && !cwMismatch.writeOutcome.uncertain
+                : cwMismatch.summary;
+        assert cwMismatch.summary.contains("Verification FAILED") : cwMismatch.summary;
+        assert cwMismatch.capture != null && EtacsCatalog.toHex(cwMismatch.capture.customData).equals(DATA) : "Must keep actual read-back, not staged bytes!";
+
+        // Custom 7BB2 ack + unavailable read-back -> ok=false, uncertain=true, capture=null
+        String customNoReadbackInput = customWriteInput.replace(
+                frames("61B2" + DATA_NOT_AUTO) + ">", "NO DATA>");
+        VehicleTest cwNoRb = new VehicleTest(Mode.WRITE_CUSTOM, customNoReadbackInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwNoRb.writeOutcome != null && !cwNoRb.writeOutcome.ok && !cwNoRb.writeOutcome.verified && cwNoRb.writeOutcome.uncertain
+                : cwNoRb.summary;
+        assert cwNoRb.capture == null && cwNoRb.writeOutcome.updatedCapture == null : "Must not fabricate live capture on missing read-back!";
+
+        // Variant 7BB0 ack + reboot + stale VARIANT_DATA read-back -> ok=false, verified=false, actual VARIANT_DATA kept
+        String varMismatchInput = varWriteInput.replace(varEditedReply, variantReply);
+        VehicleTest vwMismatch = new VehicleTest(Mode.WRITE_VARIANT, varMismatchInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwMismatch.writeOutcome != null && !vwMismatch.writeOutcome.ok && !vwMismatch.writeOutcome.verified
+                : vwMismatch.summary;
+        assert vwMismatch.summary.contains("Verification FAILED") : vwMismatch.summary;
+        assert vwMismatch.capture != null && EtacsCatalog.toHex(vwMismatch.capture.variantData).equals(VARIANT_DATA);
+
+        // 19d (#18): Variant write checks DTC storage re-enable, retries via cleanup channel, never sends 8502FF0001 on rejected route
+        String dtcFailBus1 = "?>OK>OK>NO DATA>" + repeatOk(8);
+        // Normal re-enable fails ATSH7DF -> cleanup retry succeeds -> overall write succeeds!
+        String varDtcRetryOkInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply + custom
+                + DTC_TOGGLE_OK // disable OK
+                + singleFrame("5092") + ">"
+                + singleFrame("670100010002") + ">"
+                + singleFrame("670234") + ">"
+                + repeatOk(4) + repeatOk(9)
+                + singleFrame("7F3B78") + ">OK>" + singleFrame("7BB0") + ">"
+                + RESTORE_FMT_OK
+                + dtcFailBus1 // normal re-enable fails ATSH7DF
+                + DTC_TOGGLE_OK // cleanup retry succeeds!
+                + "NO DATA>NO DATA>" + singleFrame("5092") + ">"
+                + varEditedReply + custom + singleFrame("5800") + ">" + singleFrame("5081") + ">OK>";
+        VehicleTest vwDtcRetryOk = new VehicleTest(Mode.WRITE_VARIANT, varDtcRetryOkInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwDtcRetryOk.writeOutcome != null && vwDtcRetryOk.writeOutcome.ok && vwDtcRetryOk.writeOutcome.rebooted
+                : vwDtcRetryOk.summary;
+        assert vwDtcRetryOk.report.contains("Retrying DTC storage re-enable via cleanup channel") : vwDtcRetryOk.report;
+
+        // Both normal & cleanup DTC re-enable fail -> ok=false with prominent warning!
+        String varDtcUnresolvedInput = varDtcRetryOkInput.replace(
+                dtcFailBus1 + DTC_TOGGLE_OK,
+                dtcFailBus1 + dtcFailBus1);
+        VehicleTest vwDtcUnresolved = new VehicleTest(Mode.WRITE_VARIANT, varDtcUnresolvedInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwDtcUnresolved.writeOutcome != null && !vwDtcUnresolved.writeOutcome.ok && vwDtcUnresolved.writeOutcome.verified
+                : vwDtcUnresolved.summary;
+        assert vwDtcUnresolved.summary.contains("WARNING: DTC storage re-enable could not be confirmed") : vwDtcUnresolved.summary;
+
+        // 19e (#19): Live baseline drift check blocks staged edits if live ECU changed since reviewed read
+        // Case 1: unrelated byte 0 drifted (00 -> FF)
+        String driftedByte0 = "FF" + DATA.substring(2);
+        String driftCusInput1 = SETUP_WRITE + singleFrame("5092") + ">" + ack + frames(VIN_HEX) + ">"
+                + frames("61B2" + driftedByte0) + ">" + singleFrame("5081") + ">OK>";
+        VehicleTest cwDrift1 = new VehicleTest(Mode.WRITE_CUSTOM, driftCusInput1,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO),
+                        EtacsCatalog.parseHex(DATA), false));
+        assert cwDrift1.writeOutcome != null && !cwDrift1.writeOutcome.ok && !cwDrift1.writeOutcome.wrote;
+        assert cwDrift1.summary.contains("changed since your last read") : cwDrift1.summary;
+        assert !cwDrift1.commands.contains("ATCAF0") && !cwDrift1.commands.contains("3BB2");
+        assert cwDrift1.capture != null && EtacsCatalog.toHex(cwDrift1.capture.customData).equals(driftedByte0);
+
+        // Case 2: unrelated low nibble in edited byte 3 drifted (30 -> 31)
+        String driftedNibble = DATA.substring(0, 6) + "31" + DATA.substring(8);
+        String driftCusInput2 = SETUP_WRITE + singleFrame("5092") + ">" + ack + frames(VIN_HEX) + ">"
+                + frames("61B2" + driftedNibble) + ">" + singleFrame("5081") + ">OK>";
+        VehicleTest cwDrift2 = new VehicleTest(Mode.WRITE_CUSTOM, driftCusInput2,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO),
+                        EtacsCatalog.parseHex(DATA), false));
+        assert cwDrift2.writeOutcome != null && !cwDrift2.writeOutcome.ok && !cwDrift2.writeOutcome.wrote;
+        assert !cwDrift2.commands.contains("3BB2");
+
+        // Case 3: Variant baseline drift aborts before reading Custom / disabling DTCs
+        String driftedVar = "8619" + VARIANT_DATA.substring(4);
+        String driftVarInput = SETUP_WRITE + singleFrame("5092") + ">" + ack + frames(VIN_HEX) + ">"
+                + frames("61B0" + driftedVar + VARIANT_TRAILER) + ">" + singleFrame("5081") + ">OK>";
+        VehicleTest vwDrift = new VehicleTest(Mode.WRITE_VARIANT, driftVarInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED),
+                        EtacsCatalog.parseHex(VARIANT_DATA), false));
+        assert vwDrift.writeOutcome != null && !vwDrift.writeOutcome.ok && !vwDrift.writeOutcome.wrote;
+        assert !vwDrift.commands.contains("21B2") && !vwDrift.commands.contains("8502FF0002");
+        assert vwDrift.capture != null && EtacsCatalog.toHex(vwDrift.capture.variantData).equals(driftedVar);
+
+        // 19f (#20): Damaged coding files are inspection-only; valid offline files cannot direct-write without live baseline
+        byte[] badCrcCuf = Arrays.copyOf(cuf, cuf.length);
+        badCrcCuf[1227] = (badCrcCuf[1227] == '0') ? (byte) '1' : (byte) '0';
+        Etacs.Capture badCrcCap = CustomComparison.loadSavedFile(badCrcCuf, "damaged.cuf");
+        assert !badCrcCap.integrityValid && !badCrcCap.fromLive && badCrcCap.sourceLabel.contains("inspection only");
+
+        byte[] diffCopiesCuf = Arrays.copyOf(cuf, cuf.length);
+        diffCopiesCuf[715] = (diffCopiesCuf[715] == '0') ? (byte) '1' : (byte) '0';
+        Etacs.Capture diffCopiesCap = CustomComparison.loadSavedFile(diffCopiesCuf, "diffcopy.cuf");
+        assert !diffCopiesCap.integrityValid && !diffCopiesCap.fromLive && diffCopiesCap.sourceLabel.contains("inspection only");
+
+        EditorState edGate = new EditorState();
+        edGate.loadCapture(badCrcCap, false, true);
+        assert edGate.isDamagedCapture() && !edGate.canEditOffline() && !edGate.canExportCoding()
+                && !edGate.canDirectWrite(EtacsCatalog.Bank.CUSTOM);
+        Etacs.Capture validOfflineCuf = CustomComparison.loadSavedFile(cuf, "valid.cuf");
+        assert validOfflineCuf.integrityValid && !validOfflineCuf.fromLive;
+        edGate.loadCapture(validOfflineCuf, false, true);
+        assert edGate.canEditOffline() && edGate.canExportCoding() && !edGate.canDirectWrite(EtacsCatalog.Bank.CUSTOM);
+
+        // 19g (#21): Missing/unknown part blocked everywhere; non-8637A644 text reports preserve true part (never default to 8637A644)
+        VehicleTest emptyPartCus = new VehicleTest(Mode.WRITE_CUSTOM, PARK + "OK>",
+                new VehicleCheck.WriteRequest("", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert emptyPartCus.writeOutcome != null && !emptyPartCus.writeOutcome.ok && !emptyPartCus.commands.contains("ATSH620");
+        VehicleTest emptyPartVar = new VehicleTest(Mode.WRITE_VARIANT, PARK + "OK>",
+                new VehicleCheck.WriteRequest("", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert emptyPartVar.writeOutcome != null && !emptyPartVar.writeOutcome.ok && !emptyPartVar.commands.contains("ATSH620");
+
+        String text645 = "Loaded Variant (.kon) · CRC OK\nFile · ETACS-8637A645.kon\nETACS part · 8637A645\n\nCustom data · 25 bytes (CRC 1234)\n" + DATA;
+        Etacs.Capture parsed645 = CustomComparison.loadSavedFile(text645.getBytes(StandardCharsets.UTF_8), "summary.txt");
+        assert "8637A645".equals(parsed645.part) && !parsed645.fromLive : parsed645.part;
+
+        String textNoPart = "Loaded file\nCustom data · 25 bytes\n" + DATA;
+        Etacs.Capture parsedNoPart = CustomComparison.loadSavedFile(textNoPart.getBytes(StandardCharsets.UTF_8), "nopart.txt");
+        assert parsedNoPart.part.isEmpty() && !parsedNoPart.hasKnownSupportedPart() : "Must never default missing part to 8637A644!";
+
+        String textConflict = "ETACS part · 8637A644\nSoftware part · 8637A645-A\nCustom data · 25 bytes\n" + DATA;
+        assert CustomComparison.loadSavedFile(textConflict.getBytes(StandardCharsets.UTF_8), "conflict.txt").part.isEmpty();
+
+        byte[] noPartCuf = CodingFile.encode("JMBXNGA2WCZ000001", "", EtacsCatalog.parseHex(DATA));
+        CodingFile.Record noPartRec = CodingFile.decode(noPartCuf);
+        assert noPartRec.crcValid && noPartRec.copiesMatch && noPartRec.part.isEmpty();
+        assert !EditorState.canRestoreRecord(noPartRec) : "Restore must reject coding files with empty part!";
+
+        // 19h (#22): Explicit 11 01 rejection (7F1122) or failed reconnect never reports rebooted or fabricates Variant bytes
+        String varResetRejectedInput = varWriteInput.replace(
+                "NO DATA>NO DATA>" + singleFrame("5092") + ">",
+                singleFrame("7F1122") + ">"); // 1101 rejected -> skips 1092 polling, reads 21B0/21B2 directly
+        VehicleTest vwResetRej = new VehicleTest(Mode.WRITE_VARIANT, varResetRejectedInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwResetRej.writeOutcome != null && !vwResetRej.writeOutcome.ok && !vwResetRej.writeOutcome.rebooted && vwResetRej.writeOutcome.verified
+                : vwResetRej.summary;
+        assert vwResetRej.summary.contains("rejected reboot") && vwResetRej.summary.contains("0x22") : vwResetRej.summary;
+
+        String varNoReconnectInput = SETUP_WRITE
+                + singleFrame("5092") + ">"
+                + ack + frames(VIN_HEX) + ">"
+                + variantReply + custom
+                + DTC_TOGGLE_OK
+                + singleFrame("5092") + ">"
+                + singleFrame("670100010002") + ">"
+                + singleFrame("670234") + ">"
+                + repeatOk(4) + repeatOk(9)
+                + singleFrame("7F3B78") + ">OK>" + singleFrame("7BB0") + ">"
+                + RESTORE_FMT_OK
+                + DTC_TOGGLE_OK
+                + "NO DATA>" // 1101
+                + "NO DATA>NO DATA>NO DATA>NO DATA>NO DATA>NO DATA>" // all 6 reconnect polls fail
+                + "OK>";
+        VehicleTest vwNoReconn = new VehicleTest(Mode.WRITE_VARIANT, varNoReconnectInput,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)));
+        assert vwNoReconn.writeOutcome != null && !vwNoReconn.writeOutcome.ok && !vwNoReconn.writeOutcome.rebooted
+                && vwNoReconn.writeOutcome.uncertain && vwNoReconn.capture == null : vwNoReconn.summary;
+        assert vwNoReconn.summary.contains("did not reconnect") : vwNoReconn.summary;
+
+        // 19i (#23): Rejected ATCAF1 or ATR1 in restoreFormatting() aborts without unsegmented Custom retry
+        String customBadCaf1 = customFallbackInput.replace(
+                RESTORE_FMT_OK + singleFrame("7BB2") + ">",
+                "OK>OK>?>OK>OK>"); // ATAT1 OK, ATSTFF OK, ATCAF1 -> ?, ATR1 OK, ATAL OK
+        VehicleTest cwBadCaf1 = new VehicleTest(Mode.WRITE_CUSTOM, customBadCaf1,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwBadCaf1.writeOutcome != null && !cwBadCaf1.writeOutcome.ok && cwBadCaf1.writeOutcome.uncertain && cwBadCaf1.capture == null
+                : cwBadCaf1.summary;
+        assert !cwBadCaf1.commands.contains("3BB2" + DATA_NOT_AUTO + "\r") : "Must NOT send unsegmented fallback after ATCAF1 failure!";
+
+        String customBadAtr1 = customFallbackInput.replace(
+                RESTORE_FMT_OK + singleFrame("7BB2") + ">",
+                "OK>OK>OK>?>OK>"); // ATR1 -> ?
+        VehicleTest cwBadAtr1 = new VehicleTest(Mode.WRITE_CUSTOM, customBadAtr1,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        assert cwBadAtr1.writeOutcome != null && !cwBadAtr1.writeOutcome.ok && cwBadAtr1.writeOutcome.uncertain && cwBadAtr1.capture == null
+                : cwBadAtr1.summary;
+        assert !cwBadAtr1.commands.contains("3BB2" + DATA_NOT_AUTO + "\r") : "Must NOT send unsegmented fallback after ATR1 failure!";
+
+        // 19j (#24): WriteSessionHost survives Activity detach() mid-Variant-write without closing socket or racing DTC cleanup
+        WriteSessionHost host = new WriteSessionHost();
+        final java.util.concurrent.CountDownLatch inFlight = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch allowResume = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch workerDone = new java.util.concurrent.CountDownLatch(1);
+        final boolean[] closedEarly = {false};
+        final ByteArrayOutputStream bgCmds = new ByteArrayOutputStream();
+        final WriteSessionHost.Transport bgTransport = new WriteSessionHost.Transport() {
+            private final ByteArrayInputStream in = new ByteArrayInputStream(varWriteInput.getBytes(StandardCharsets.US_ASCII));
+            private final OutputStream out = new FilterOutputStream(bgCmds) {
+                private final StringBuilder seen = new StringBuilder();
+                @Override public void write(byte[] b, int off, int len) throws IOException {
+                    out.write(b, off, len);
+                    seen.append(new String(b, off, len, StandardCharsets.US_ASCII));
+                    if (seen.toString().contains("10383BB0") && inFlight.getCount() > 0) {
+                        inFlight.countDown();
+                        try { allowResume.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                }
+            };
+            @Override public void connect() {}
+            @Override public InputStream input() { return in; }
+            @Override public OutputStream output() { return out; }
+            @Override public void settle(InputStream s) {}
+            @Override public void close() {
+                if (allowResume.getCount() > 0) closedEarly[0] = true;
+                workerDone.countDown();
+            }
+        };
+        WriteSessionHost.Listener ui1 = new WriteSessionHost.Listener() {
+            @Override public void onStatus(String text) {}
+            @Override public void onProgress(String summary) {}
+            @Override public void onCompleted(WriteSessionHost.Completion c) {
+                throw new AssertionError("Detached listener must not receive completion!");
+            }
+        };
+        assert host.start(Mode.WRITE_VARIANT, "2026-12-28 10:00:00 +0000", bgTransport,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED)),
+                NO_SLEEP, sink, 10000L, ui1);
+        assert inFlight.await(5, java.util.concurrent.TimeUnit.SECONDS) : "Write never reached segmented TX";
+        // Simulate Activity onStop(): detach UI while write is mid-frame!
+        host.detach(ui1);
+        assert !closedEarly[0] && host.isRunning() : "detach() must NOT close transport or cancel active write!";
+        // Overlapping write start while running must be rejected
+        assert !host.start(Mode.WRITE_CUSTOM, "now", bgTransport,
+                new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO)),
+                NO_SLEEP, null, 10000L, ui1);
+        // Release transport to finish write + DTC re-enable + reboot while backgrounded
+        allowResume.countDown();
+        assert workerDone.await(5, java.util.concurrent.TimeUnit.SECONDS) : "Background write did not finish";
+        // Wait briefly for finishJob to store pendingCompletion
+        long deadline = System.currentTimeMillis() + 2000L;
+        while (host.isRunning() && System.currentTimeMillis() < deadline) Thread.sleep(10L);
+        assert !host.isRunning() && !closedEarly[0];
+        // Simulate Activity onResume(): reattach and receive buffered completion!
+        WriteSessionHost.Snapshot resumedSnap = host.attach(new WriteSessionHost.Listener() {
+            @Override public void onStatus(String text) {}
+            @Override public void onProgress(String summary) {}
+            @Override public void onCompleted(WriteSessionHost.Completion c) {}
+        });
+        assert resumedSnap != null && !resumedSnap.running && resumedSnap.pendingCompletion != null;
+        assert resumedSnap.pendingCompletion.outcome != null
+                && resumedSnap.pendingCompletion.outcome.ok
+                && resumedSnap.pendingCompletion.outcome.rebooted
+                && resumedSnap.pendingCompletion.outcome.verified : resumedSnap.pendingCompletion.message;
+        assert new String(bgCmds.toByteArray(), StandardCharsets.US_ASCII).contains("8502FF0001\r");
+
+        // 19k (#25): Custom write NEVER relabels offline or different-vehicle Variant bytes as live
+        byte[] varBytesArr = EtacsCatalog.parseHex(VARIANT_DATA);
+        byte[] trBytesArr = EtacsCatalog.parseHex(VARIANT_TRAILER);
+        byte[] cusBytesArr = EtacsCatalog.parseHex(DATA);
+        byte[] cusEditedArr = EtacsCatalog.parseHex(DATA_NOT_AUTO);
+        byte[] varEditedArr = EtacsCatalog.parseHex(VARIANT_EDITED);
+
+        Etacs.Capture offline645Var = new Etacs.Capture("8637A645", "", -1, "VIN_OTHER",
+                varBytesArr, null, null, null, "Loaded Variant (.kon)", true, false);
+        Etacs.Capture live644Cus = new Etacs.Capture("8637A644", "8637A644-B", 19, "JMBXNGA2WCZ000001",
+                null, null, cusEditedArr, null, "Live Custom (verified write)", true, true);
+        Etacs.WriteOutcome okCusOut = new Etacs.WriteOutcome(true, true, false, true, false, "OK", live644Cus);
+
+        EditorState ed25a = new EditorState();
+        ed25a.loadCapture(offline645Var, false, true);
+        ed25a.exportedKon = true;
+        EditorState.ApplyResult r25a = ed25a.applySessionResult(Mode.WRITE_CUSTOM, live644Cus, okCusOut, true);
+        assert r25a.droppedUnrelatedVariant && !ed25a.activeCapture.hasVariant() && !ed25a.exportedKon;
+
+        // Same part, different VIN -> still drops unrelated Variant & resets backup flags
+        Etacs.Capture live644VinB = new Etacs.Capture("8637A644", "8637A644-B", 19, "JMBXNGA2WCZ999999",
+                varBytesArr, trBytesArr, cusBytesArr, null, "Live ETACS", true, true);
+        EditorState ed25b = new EditorState();
+        ed25b.loadCapture(live644VinB, true, true);
+        ed25b.exportedKon = true;
+        ed25b.exportedCuf = true;
+        EditorState.ApplyResult r25b = ed25b.applySessionResult(Mode.WRITE_CUSTOM, live644Cus, okCusOut, true);
+        assert r25b.droppedUnrelatedVariant && !ed25b.activeCapture.hasVariant() && !ed25b.exportedKon && !ed25b.exportedCuf;
+
+        // Same part + same VIN, but previous Variant was OFFLINE -> still must NOT relabel as live!
+        Etacs.Capture offline644SameVin = new Etacs.Capture("8637A644", "", -1, "JMBXNGA2WCZ000001",
+                varBytesArr, null, null, null, "Offline", true, false);
+        EditorState ed25c = new EditorState();
+        ed25c.loadCapture(offline644SameVin, false, true);
+        EditorState.ApplyResult r25c = ed25c.applySessionResult(Mode.WRITE_CUSTOM, live644Cus, okCusOut, true);
+        assert r25c.droppedUnrelatedVariant && !ed25c.activeCapture.hasVariant();
+
+        // 19l (#26): Completing a write preserves staged edits in the other bank (or surfaces unapplied edits explicitly)
+        Etacs.Capture liveBoth = new Etacs.Capture("8637A644", "8637A644-B", 19, "JMBXNGA2WCZ000001",
+                varBytesArr, trBytesArr, cusBytesArr, null, "Live ETACS", true, true);
+        EditorState ed26a = new EditorState();
+        ed26a.loadCapture(liveBoth, true, true);
+        ed26a.exportedKon = true;
+        ed26a.exportedCuf = true;
+        ed26a.stagedCustom = Arrays.copyOf(cusEditedArr, cusEditedArr.length);
+        ed26a.stagedVariant = Arrays.copyOf(varEditedArr, varEditedArr.length);
+        // Write Custom -> preserves live Variant baseline, backup flags, AND pending stagedVariant edits!
+        EditorState.ApplyResult r26a = ed26a.applySessionResult(Mode.WRITE_CUSTOM, live644Cus, okCusOut, true);
+        assert r26a.preservedOtherBankEdits && ed26a.activeCapture.hasVariant()
+                && ed26a.hasVariantEdits() && !ed26a.hasCustomEdits() && ed26a.exportedKon && ed26a.exportedCuf;
+
+        // Write Variant when post-reboot Custom is unchanged -> preserves pending stagedCustom edits!
+        EditorState ed26b = new EditorState();
+        ed26b.loadCapture(liveBoth, true, true);
+        ed26b.stagedCustom = Arrays.copyOf(cusEditedArr, cusEditedArr.length);
+        ed26b.stagedVariant = Arrays.copyOf(varEditedArr, varEditedArr.length);
+        Etacs.Capture postVarSameCus = new Etacs.Capture("8637A644", "8637A644-B", 19, "JMBXNGA2WCZ000001",
+                varEditedArr, trBytesArr, cusBytesArr, null, "Live ETACS (post-Variant reboot)", true, true);
+        Etacs.WriteOutcome okVarOut = new Etacs.WriteOutcome(true, true, true, true, false, "OK", postVarSameCus);
+        EditorState.ApplyResult r26b = ed26b.applySessionResult(Mode.WRITE_VARIANT, postVarSameCus, okVarOut, true);
+        assert r26b.preservedOtherBankEdits && ed26b.hasCustomEdits() && !ed26b.hasVariantEdits();
+
+        // Write Variant when post-reboot Custom was reset by ETACS -> surfaces unapplied Custom edits explicitly (never silently discarded)
+        EditorState ed26c = new EditorState();
+        ed26c.loadCapture(liveBoth, true, true);
+        ed26c.stagedCustom = Arrays.copyOf(cusEditedArr, cusEditedArr.length);
+        ed26c.stagedVariant = Arrays.copyOf(varEditedArr, varEditedArr.length);
+        byte[] resetCustom = new byte[cusBytesArr.length];
+        Etacs.Capture postVarResetCus = new Etacs.Capture("8637A644", "8637A644-B", 19, "JMBXNGA2WCZ000001",
+                varEditedArr, trBytesArr, resetCustom, null, "Live ETACS (post-Variant reboot)", true, true);
+        EditorState.ApplyResult r26c = ed26c.applySessionResult(Mode.WRITE_VARIANT, postVarResetCus, okVarOut, true);
+        assert r26c.hasUnappliedCustomEdits() && Arrays.equals(r26c.unappliedCustomStaged, cusEditedArr)
+                && Arrays.equals(r26c.unappliedCustomBaseline, cusBytesArr);
+
+        // Uncertain write outcome invalidates baseline in EditorState (#17, #22)
+        EditorState edUncertain = new EditorState();
+        edUncertain.loadCapture(liveBoth, true, true);
+        EditorState.ApplyResult rUnc = edUncertain.applySessionResult(Mode.WRITE_CUSTOM, null, cwNoRb.writeOutcome, true);
+        assert rUnc.invalidatedBaseline && edUncertain.activeCapture == null && !edUncertain.liveSessionCapture;
+
+        System.out.println("All Phase 1, Phase 2 & v1.1.2 audit hardening (#15-#26) checks passed");
     }
 }
