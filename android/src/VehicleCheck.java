@@ -128,7 +128,7 @@ final class VehicleCheck {
     private List<Parameter> customLivePids = Collections.emptyList();
     private ClearRequest clearRequest;
     private final BitSet supported = new BitSet();
-    private String current, source, heading;
+    private String current, source, heading, adapterInfo = "";
     private boolean changed, atPrompt, partial, preflightRefused;
     private double adapterVolts = -1;
     private Etacs.Capture capture;
@@ -189,6 +189,7 @@ final class VehicleCheck {
     BatteryTest.Report lastBatteryReport() { return batteryReport; }
     AdapterProfiler.Report lastAdapterProfile() { return adapterProfileReport; }
     InspectionReport.Report lastInspectionReport() { return inspectionReport; }
+    String lastAdapterInfo() { return adapterInfo; }
     ReadinessAssistant.Report lastReadinessAssist() { return readinessAssistReport; }
     TelemetryFrame lastTelemetry() { return lastTelemetry; }
     List<EtacsDtc.Entry> lastObdDtcs() { return lastObdDtcs; }
@@ -258,6 +259,7 @@ final class VehicleCheck {
         }
         heading = adapter.readings.get(0).value;
         adapterVolts = parseAdapterVolts(adapter);
+        adapterInfo = heading + (adapterVolts > 0 ? String.format(Locale.ROOT, " · %.1f V", adapterVolts) : "");
         String result;
         try {
             result = execute(mode);
@@ -668,11 +670,15 @@ final class VehicleCheck {
         }
     }
 
-    private String pidList() {
+    private String supportedPidHexList() {
         StringBuilder list = new StringBuilder();
         for (int i = supported.nextSetBit(1); i >= 0; i = supported.nextSetBit(i + 1))
             list.append(String.format(Locale.ROOT, "%02X ", i));
-        return "Supported PIDs · " + supported.cardinality() + "\n" + list.toString().trim();
+        return list.toString().trim();
+    }
+
+    private String pidList() {
+        return "Supported PIDs · " + supported.cardinality() + "\n" + supportedPidHexList();
     }
 
     private static String cardLabel(Parameter p) {
@@ -1293,8 +1299,9 @@ final class VehicleCheck {
         String snapReason = checkStationaryPair(lastSnapshotRpmRaw, lastSnapshotSpeedRaw, "Stopped after snapshot");
         if (snapReason != null) {
             inspectionReport = new InspectionReport.Report(
-                    ts, "1.3.0", null, null, null, lastTelemetry,
-                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, snapReason);
+                    ts, "1.3.1", null, null, null, lastTelemetry,
+                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, snapReason,
+                    adapterInfo, supportedPidHexList());
             publish(inspectionReport.text);
             return inspectionReport.headline + ". " + snapReason;
         }
@@ -1316,8 +1323,9 @@ final class VehicleCheck {
         if (preScanReason != null) {
             healthReport = new MultiEcuScan.Report(ts, Collections.singletonList(engine), true, preScanReason);
             inspectionReport = new InspectionReport.Report(
-                    ts, "1.3.0", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
-                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, preScanReason);
+                    ts, "1.3.1", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
+                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, preScanReason,
+                    adapterInfo, supportedPidHexList());
             publish(inspectionReport.text);
             return inspectionReport.headline + ". " + preScanReason;
         }
@@ -1333,8 +1341,9 @@ final class VehicleCheck {
         }
 
         inspectionReport = new InspectionReport.Report(
-                ts, "1.3.0", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
-                lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, "");
+                ts, "1.3.1", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
+                lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, "",
+                adapterInfo, supportedPidHexList());
         publish(inspectionReport.text);
         return inspectionReport.headline
                 + (inspectionReport.partial ? ". Partial inspection report." : ". Inspection report complete.");

@@ -16,6 +16,8 @@ final class RetainedDiagnostics {
     static final String PENDING_CSV_FILE = "pending_live_export.csv";
     static final String PENDING_UNAPPLIED_CUF_FILE = "pending_unapplied_custom.cuf";
     static final String PENDING_HTML_FILE = "pending_inspection_report.html";
+    static final String PENDING_PDF_FILE = "pending_inspection_report.pdf";
+    static final String PENDING_MD_FILE = "pending_inspection_report.md";
 
     static final class Snapshot {
         final long token;
@@ -125,6 +127,30 @@ final class RetainedDiagnostics {
 
     static void clearPendingHtml(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_HTML_FILE);
+    }
+
+    static boolean writePendingPdf(File cacheDir, byte[] pdfBytes) {
+        return writeCacheFile(cacheDir, PENDING_PDF_FILE, pdfBytes);
+    }
+
+    static byte[] readPendingPdf(File cacheDir) {
+        return readCacheFile(cacheDir, PENDING_PDF_FILE, 8 * 1024 * 1024);
+    }
+
+    static void clearPendingPdf(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_PDF_FILE);
+    }
+
+    static boolean writePendingMarkdown(File cacheDir, byte[] mdBytes) {
+        return writeCacheFile(cacheDir, PENDING_MD_FILE, mdBytes);
+    }
+
+    static byte[] readPendingMarkdown(File cacheDir) {
+        return readCacheFile(cacheDir, PENDING_MD_FILE, 4 * 1024 * 1024);
+    }
+
+    static void clearPendingMarkdown(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_MD_FILE);
     }
 
     private static boolean writeCacheFile(File cacheDir, String name, byte[] bytes) {

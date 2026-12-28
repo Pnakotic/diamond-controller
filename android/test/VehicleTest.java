@@ -2800,7 +2800,200 @@ public final class VehicleTest {
             }
         }
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features & v1.3 audit (#71-#81) checks passed");
+        // =========================================================================
+        // 27. v1.3.1 Complete Health & Inspection Reports + PDF & Markdown Export
+        // =========================================================================
+
+        // 27a. Full 100%-complete Inspection Report across Text, Markdown, HTML, and PDF
+        Set<Integer> fullInfoTypes = new TreeSet<>(Arrays.asList(0x02, 0x04, 0x06, 0x0B));
+        ObdVehicleInfo.IptData fullIpt = new ObdVehicleInfo.IptData(true, 180, 420, Arrays.asList(
+                new ObdVehicleInfo.IptRatio("NMHC Catalyst", 120, 180),
+                new ObdVehicleInfo.IptRatio("PM Filter (DPF)", 95, 180),
+                new ObdVehicleInfo.IptRatio("EGR / VVT System", 160, 180)));
+        ObdVehicleInfo.Report fullVi = new ObdVehicleInfo.Report(
+                "2026-12-28 14:15:00 +0000", "7E8", fullInfoTypes,
+                "JMBXNGA2WCZ987654", ObdVehicleInfo.FieldState.OK,
+                Collections.singletonList("1860B64201"), ObdVehicleInfo.FieldState.OK,
+                Collections.singletonList("A1B2C3D4"), ObdVehicleInfo.FieldState.OK,
+                fullIpt, ObdVehicleInfo.FieldState.OK);
+
+        MultiEcuScan.Report fullHealth = new MultiEcuScan.Report("2026-12-28 14:15:05 +0000", Arrays.asList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.FAULT,
+                        "", "1 fault code",
+                        Collections.singletonList(new EtacsDtc.Entry("P0401", true, -1, "stored")),
+                        false, "Modes 03 + 07 + 0A"),
+                new MultiEcuScan.ModuleResult("ETACS-ECU", "620", "504", MultiEcuScan.Status.FAULT,
+                        "8637A644", "1 fault code",
+                        Collections.singletonList(new EtacsDtc.Entry("B222C", true, 0x2F, "active"))),
+                new MultiEcuScan.ModuleResult("ABS / ASC", "784", "785", MultiEcuScan.Status.SETUP_ERROR,
+                        "", "ATSH failed", Collections.emptyList()),
+                new MultiEcuScan.ModuleResult("Transmission (CVT / AT)", "7E1", "7E9", MultiEcuScan.Status.NO_REPLY,
+                        "", "No reply", Collections.emptyList())));
+
+        ObdReadiness.MonitorStatus fullMonStatus = new ObdReadiness.MonitorStatus(true, 1, true, Arrays.asList(
+                new ObdReadiness.Monitor("Fuel system", true, true, true),
+                new ObdReadiness.Monitor("PM filter (DPF)", false, true, false)));
+        ObdReadiness.Report fullReadiness = new ObdReadiness.Report(
+                "2026-12-28 14:15:08 +0000", "7E8", fullMonStatus,
+                "P0401", Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Engine speed", "1850 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Coolant", "88 °C", "Engine", false)));
+
+        VehicleCheck.TelemetryFrame fullSnap = new VehicleCheck.TelemetryFrame(1, "2026-12-28 14:15:10 +0000",
+                false, false, true, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Adapter voltage", "11.2V", "Power", true),
+                        new VehicleCheck.TelemetryItem("Engine speed", "0 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Coolant", "88 °C", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+185 kPa (+1.85 bar)", "Air & Turbo", true),
+                        new VehicleCheck.TelemetryItem("Rail pressure", "31.2 MPa", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("MIL / DTCs", "MIL ON · 1 DTC", "Status", true)));
+
+        InspectionReport.Report fullReport = new InspectionReport.Report(
+                "2026-12-28 14:15:10 +0000", "1.3.1", fullVi, fullHealth, fullReadiness, fullSnap,
+                6, 6, false, "", "ELM327 v1.5 · 11.2 V", "01, 05, 0B, 0C, 0D, 23, 33");
+
+        // Verify ALL rich data appears in Plain Text, Markdown, HTML, AND PDF, with ZERO unmasked VIN leak
+        byte[] fullPdf = fullReport.pdfBytes();
+        String fullPdfText = assertValidPdf(fullPdf, 1);
+        String[] requiredTokens = {
+                "ELM327 v1.5", "JMBXNGA2WCZ******", "1860B64201", "A1B2C3D4",
+                "PM Filter (DPF)", "95 / 180", "NMHC Catalyst",
+                "Modes 03 + 07 + 0A", "P0401", "B222C", "[coding]", "8637A644",
+                "ABS / ASC", "Transmission (CVT / AT)",
+                "Fuel system", "PM filter (DPF)", "1850 rpm",
+                "Air & Turbo", "Fuel & Emissions", "31.2 MPa", "01, 05, 0B, 0C, 0D, 23, 33"
+        };
+        for (String reqTok : requiredTokens) {
+            assert fullReport.text.contains(reqTok) : "Plain text missing: " + reqTok + "\n" + fullReport.text;
+            assert fullReport.markdown.contains(reqTok) : "Markdown missing: " + reqTok + "\n" + fullReport.markdown;
+            assert fullReport.html.contains(reqTok.replace("&", "&amp;")) : "HTML missing: " + reqTok;
+            assert fullPdfText.contains(reqTok) : "PDF stream missing: " + reqTok;
+        }
+        assert fullReport.text.contains("(continuous)")
+                && fullReport.markdown.contains("Continuous") && fullReport.markdown.contains("Non-continuous")
+                && fullReport.html.contains("Continuous") && fullReport.html.contains("Non-continuous")
+                && fullPdfText.contains("Continuous") && fullPdfText.contains("Non-continuous");
+        assert !fullReport.text.contains("987654") && !fullReport.markdown.contains("987654")
+                && !fullReport.html.contains("987654") && !fullPdfText.contains("987654")
+                : "Raw VIN leaked into one of the 4 report formats!";
+        assert fullReport.markdown.startsWith("# Diamond Controller")
+                && fullReport.markdown.contains("| Monitor | Completions / Conditions (Ratio) |")
+                && fullReport.markdown.contains("| Module | CAN IDs | Part # | Status | Details & Trouble Codes |");
+        assert Arrays.equals(fullReport.markdownBytes(), fullReport.markdown.getBytes(StandardCharsets.UTF_8));
+        assert fullReport.suggestedFileName("20261228", ".pdf").startsWith("Diamond-Inspection-")
+                && fullReport.suggestedFileName("20261228", ".pdf").endsWith(".pdf");
+        assert fullReport.suggestedFileName("20261228", ".md").endsWith(".md");
+
+        // Independent Freeze Frame rendering even when Mode 01 01 readiness status is unavailable
+        ObdReadiness.Report ffOnly = new ObdReadiness.Report(
+                "2026-12-28 14:16:00 +0000", "7E8", null,
+                "P0401", Collections.singletonList(new VehicleCheck.TelemetryItem("Coolant", "91 °C", "Engine", false)));
+        InspectionReport.Report ffOnlyRep = new InspectionReport.Report(
+                "2026-12-28 14:16:00 +0000", "1.3.1", null, fullHealth, ffOnly, null);
+        assert ffOnlyRep.text.contains("P0401") && ffOnlyRep.text.contains("91")
+                && ffOnlyRep.markdown.contains("P0401") && ffOnlyRep.markdown.contains("91")
+                && ffOnlyRep.html.contains("P0401") && ffOnlyRep.html.contains("91")
+                && assertValidPdf(ffOnlyRep.pdfBytes(), 1).contains("P0401");
+
+        // 27b. Standalone Multi-ECU Health Scan report (InspectionReport.Report.forHealthScan)
+        InspectionReport.Report healthOnlyRep = InspectionReport.Report.forHealthScan(
+                "1.3.1", fullHealth, "JMBXNGA2WCZ987654", "", "ELM327 v1.5 · 12.5 V");
+        assert healthOnlyRep.healthOnly;
+        assert healthOnlyRep.suggestedFileName("20261228", ".pdf").startsWith("Diamond-HealthScan-")
+                && healthOnlyRep.suggestedFileName("20261228", ".md").startsWith("Diamond-HealthScan-");
+        String healthPdfText = assertValidPdf(healthOnlyRep.pdfBytes(), 1);
+        for (String hTok : new String[]{"Multi-ECU Health", "ELM327 v1.5", "8637A644", "P0401", "B222C", "[coding]", "ABS / ASC", "Transmission (CVT / AT)"}) {
+            assert healthOnlyRep.text.contains(hTok) : "Health text missing: " + hTok;
+            assert healthOnlyRep.markdown.contains(hTok) : "Health markdown missing: " + hTok;
+            assert healthOnlyRep.html.contains(hTok) : "Health html missing: " + hTok;
+            assert healthPdfText.contains(hTok) : "Health PDF missing: " + hTok;
+        }
+        assert !healthOnlyRep.text.contains("987654") && !healthOnlyRep.markdown.contains("987654")
+                && !healthOnlyRep.html.contains("987654") && !healthPdfText.contains("987654");
+        assert !healthOnlyRep.text.contains("Mode 09") && !healthOnlyRep.markdown.contains("Mode 09")
+                && !healthOnlyRep.html.contains("Engine Sensor Snapshot");
+
+        // 27c. PdfReportWriter multi-page pagination & special WinAnsi escaping
+        PdfReportWriter multiPagePdf = new PdfReportWriter();
+        multiPagePdf.drawHeaderBanner("TEST SUITE", "Multi-Page Test (WinAnsi) — 88 °C → OK", "Subtitle · 12.6 V");
+        multiPagePdf.drawSectionHeader("1. Long Sensor Table");
+        float[] colWidths = new float[]{220f, 195f, 100f};
+        multiPagePdf.drawTableRow(new String[]{"Sensor", "Reading", "State"}, colWidths, true, false);
+        for (int i = 1; i <= 55; i++) {
+            multiPagePdf.drawTableRow(new String[]{
+                    "Sensor #" + i + " (test\\path)",
+                    i + " °C → " + (i * 2) + " kPa",
+                    i % 5 == 0 ? "WARN" : "OK"
+            }, colWidths, false, (i % 2) == 0);
+        }
+        byte[] multiPageBytes = multiPagePdf.build("Diamond Controller v1.3.1");
+        String multiPageText = assertValidPdf(multiPageBytes, 2);
+        assert multiPageText.contains("Page 1 of ") && multiPageText.contains("Page 2 of ") : "Expected multi-page footer";
+
+        // 27d. RetainedDiagnostics pending PDF & Markdown cache round-trip
+        File tmpCache27 = java.nio.file.Files.createTempDirectory("dc-cache-27").toFile();
+        try {
+            assert RetainedDiagnostics.writePendingPdf(tmpCache27, fullPdf);
+            assert Arrays.equals(RetainedDiagnostics.readPendingPdf(tmpCache27), fullPdf);
+            RetainedDiagnostics.clearPendingPdf(tmpCache27);
+            assert RetainedDiagnostics.readPendingPdf(tmpCache27) == null;
+
+            byte[] mdBytes = fullReport.markdownBytes();
+            assert RetainedDiagnostics.writePendingMarkdown(tmpCache27, mdBytes);
+            assert Arrays.equals(RetainedDiagnostics.readPendingMarkdown(tmpCache27), mdBytes);
+            RetainedDiagnostics.clearPendingMarkdown(tmpCache27);
+            assert RetainedDiagnostics.readPendingMarkdown(tmpCache27) == null;
+        } finally {
+            File[] files = tmpCache27.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            tmpCache27.delete();
+        }
+
+        // 27e. End-to-end VehicleCheck inspection report captures adapterInfo & supportedPids
+        assert inspRep.adapterInfo.contains("ELM327") && !inspRep.supportedPids.isEmpty()
+                : "Expected adapterInfo & supportedPids on live inspection: " + inspRep.adapterInfo + " / " + inspRep.supportedPids;
+        assertValidPdf(inspRep.pdfBytes(), 1);
+
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81) & v1.3.1 report/PDF/Markdown checks passed");
+    }
+
+    /**
+     * Validates PDF 1.4 header, exact xref object byte offsets, trailer, page count, and returns decoded content text.
+     */
+    private static String assertValidPdf(byte[] pdf, int minPages) {
+        assert pdf != null && pdf.length > 200 : "PDF too small";
+        String raw = new String(pdf, StandardCharsets.ISO_8859_1);
+        assert raw.startsWith("%PDF-1.4\n") : "Missing PDF-1.4 header";
+        assert raw.endsWith("%%EOF\n") : "Missing %%EOF trailer";
+        int startXrefIdx = raw.lastIndexOf("startxref\n");
+        assert startXrefIdx > 0 : "Missing startxref";
+        int eofIdx = raw.indexOf("%%EOF", startXrefIdx);
+        int xrefOffset = Integer.parseInt(raw.substring(startXrefIdx + 10, eofIdx).trim());
+        assert raw.startsWith("xref\n", xrefOffset) : "startxref offset does not point to xref table: " + xrefOffset;
+        int trailerIdx = raw.indexOf("trailer\n", xrefOffset);
+        assert trailerIdx > xrefOffset : "Missing trailer";
+        String xrefBody = raw.substring(xrefOffset, trailerIdx);
+        String[] lines = xrefBody.split("\n");
+        int objNum = 0;
+        for (int i = 2; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.length() < 18) continue;
+            if (line.endsWith("n")) {
+                int off = Integer.parseInt(line.substring(0, 10));
+                String expected = objNum + " 0 obj\n";
+                assert raw.startsWith(expected, off)
+                        : "Object " + objNum + " xref offset mismatch at " + off + ": found '" + raw.substring(off, Math.min(raw.length(), off + 16)) + "'";
+            }
+            objNum++;
+        }
+        int countIdx = raw.indexOf("/Count ");
+        assert countIdx > 0 : "Missing /Pages /Count";
+        int countEnd = countIdx + 7;
+        while (countEnd < raw.length() && Character.isDigit(raw.charAt(countEnd))) countEnd++;
+        int pages = Integer.parseInt(raw.substring(countIdx + 7, countEnd));
+        assert pages >= minPages : "Expected >= " + minPages + " PDF pages, got " + pages;
+        // Unescape basic PDF literal escapes so substring checks match visible text
+        return raw.replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\");
     }
 
     private static String singleFrameFor(String rxId, String payload) {

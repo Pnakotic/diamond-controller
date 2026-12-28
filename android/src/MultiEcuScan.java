@@ -493,6 +493,9 @@ final class MultiEcuScan {
             if (!m.detail.isEmpty()) {
                 sb.append("    ").append(m.detail).append('\n');
             }
+            if (!m.modeCoverage.isEmpty() && !m.detail.contains(m.modeCoverage)) {
+                sb.append("    Coverage: ").append(m.modeCoverage).append('\n');
+            }
             for (EtacsDtc.Entry dtc : m.dtcs) {
                 sb.append("    ").append(dtc.formatLine()).append('\n');
                 if (!dtc.hint.isEmpty()) {
