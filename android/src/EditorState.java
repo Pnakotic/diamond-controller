@@ -73,11 +73,13 @@ final class EditorState {
     }
 
     boolean canEditOffline() {
-        return activeCapture != null && activeCapture.hasCoding() && activeCapture.integrityValid;
+        return activeCapture != null && activeCapture.hasCoding()
+                && activeCapture.integrityValid && activeCapture.hasKnownSupportedPart();
     }
 
     boolean canExportCoding() {
-        return activeCapture != null && activeCapture.hasCoding() && activeCapture.integrityValid;
+        return activeCapture != null && activeCapture.hasCoding()
+                && activeCapture.integrityValid && activeCapture.hasKnownSupportedPart();
     }
 
     boolean canDirectWrite(EtacsCatalog.Bank bank) {
@@ -128,13 +130,25 @@ final class EditorState {
      * - #17/#22: uncertain or failed-without-readback writes invalidate the live baseline
      * - #25: Custom writes only preserve previous Variant bytes & backup flags for the same live vehicle
      * - #26: writing one bank preserves staged edits in the other bank when still valid, or surfaces unapplied edits explicitly
+     * - #65: confirmed preflight refusal before touching ETACS preserves baseline and staged edits
      */
     ApplyResult applySessionResult(Mode mode, Etacs.Capture cap, Etacs.WriteOutcome outcome, boolean transportConnected) {
+        return applySessionResult(mode, cap, outcome, transportConnected, false);
+    }
+
+    ApplyResult applySessionResult(Mode mode, Etacs.Capture cap, Etacs.WriteOutcome outcome,
+                                   boolean transportConnected, boolean preflightRefused) {
         boolean isCodingWrite = mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT;
         if (!isCodingWrite) {
             if (cap != null && cap.hasCoding()) {
                 loadCapture(cap, true, true);
             }
+            return new ApplyResult(false, false, false, null, null);
+        }
+
+        // Confirmed preflight refusal (e.g. battery voltage < 11.5 V, engine running) before any write started (#65):
+        // preserve existing baseline and staged edits so the user can fix the condition and retry.
+        if (preflightRefused && outcome == null && cap == null) {
             return new ApplyResult(false, false, false, null, null);
         }
 
@@ -148,7 +162,7 @@ final class EditorState {
         }
 
         if (cap == null || !cap.hasCoding()) {
-            // Pre-write gate rejection (e.g., engine running, voltage out of range, backup blocked) before any ECU write:
+            // Pre-write gate rejection (e.g., backup blocked, SecurityAccess denied) before any ECU write:
             // keep existing baseline and staged edits intact so the user can correct the condition and retry.
             return new ApplyResult(false, false, false, null, null);
         }

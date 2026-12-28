@@ -23,6 +23,7 @@ final class CodingFile {
     static final class Record {
         final String vin;
         final String part;
+        final String timestamp;
         final byte[] coding;
         final boolean copiesMatch;
         final boolean crcValid;
@@ -31,8 +32,14 @@ final class CodingFile {
 
         Record(String vin, String part, byte[] coding, boolean copiesMatch,
                boolean crcValid, String declaredCrc, String computedCrc) {
+            this(vin, part, "", coding, copiesMatch, crcValid, declaredCrc, computedCrc);
+        }
+
+        Record(String vin, String part, String timestamp, byte[] coding, boolean copiesMatch,
+               boolean crcValid, String declaredCrc, String computedCrc) {
             this.vin = vin;
             this.part = part;
+            this.timestamp = timestamp == null ? "" : timestamp;
             this.coding = coding;
             this.copiesMatch = copiesMatch;
             this.crcValid = crcValid;
@@ -72,6 +79,7 @@ final class CodingFile {
         }
         String vin = readToken(file, shift + VIN_OFFSET);
         String part = readToken(file, shift + PART_OFFSET);
+        String timestamp = readFixed(file, shift + DATE_OFFSET, 19);
         String primary = readToken(file, shift + CODING_OFFSET);
         String secondary = readToken(file, shift + CODING_COPY_OFFSET);
         byte[] coding = EtacsCatalog.parseHex(primary);
@@ -83,7 +91,7 @@ final class CodingFile {
             declared = new String(file, crcPos, 4, StandardCharsets.US_ASCII).trim().toUpperCase(Locale.ROOT);
         }
         boolean crcValid = !declared.isEmpty() && declared.equals(computed);
-        return new Record(vin, part, coding, primary.equalsIgnoreCase(secondary), crcValid, declared, computed);
+        return new Record(vin, part, timestamp, coding, primary.equalsIgnoreCase(secondary), crcValid, declared, computed);
     }
 
     static boolean looksLikeCodingFile(byte[] file) {
@@ -119,6 +127,18 @@ final class CodingFile {
                 && (file[0] & 0xFF) == 0xEF
                 && (file[1] & 0xFF) == 0xBB
                 && (file[2] & 0xFF) == 0xBF;
+    }
+
+    private static String readFixed(byte[] file, int offset, int maxLen) {
+        if (offset < 0 || offset >= file.length) return "";
+        int end = Math.min(file.length, offset + maxLen);
+        StringBuilder sb = new StringBuilder();
+        for (int i = offset; i < end; i++) {
+            int c = file[i] & 0xFF;
+            if (c < 0x20 || c > 0x7E) break;
+            sb.append((char) c);
+        }
+        return sb.toString().trim();
     }
 
     private static String readToken(byte[] file, int offset) {

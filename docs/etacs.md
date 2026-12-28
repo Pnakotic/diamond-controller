@@ -120,9 +120,25 @@ All vehicle communication uses **ISO 15765-4 CAN 11-bit, 500 kbit/s** (`ATTP6` /
 
 | Channel | TX Header | RX Filter | Role |
 | --- | --- | --- | --- |
-| Engine OBD-II | `7DF` (functional) | `7E8` | Stationary safety gate (`01 00`, `01 0C` RPM = `0000`, `01 0D` speed = `00`) + snapshots / Mode `03` |
+| Engine OBD-II | `7DF` (functional) / `7E0` | `7E8` | Stationary safety gate (`01 00`, `01 0C` RPM = `0000`, `01 0D` speed = `00`), snapshots, live data, Mode `03`/`07`/`0A` |
 | ETACS KWP2000 | `620` | `504` | Identification, Variant & Custom read/write, SecurityAccess, ETACS DTC read/clear, reboot |
 | CAN Broadcast (DTC control) | `7DF` and `01C` | `001` | Pause (`85 02 FF 00 02`) / resume (`85 02 FF 00 01`) DTC storage across buses during Variant writes |
+
+### Multi-ECU Read-Only Health Scan (`MultiEcuScan.java`, `v1.2.0`)
+In addition to Engine OBD-II (`7E0 → 7E8`) and ETACS (`620 → 504`), **Scan all ECUs (read-only)** probes the following Mitsubishi ASX / GS-platform CAN diagnostic pairs (`ATST32` fast probe, `ATSTFF` on responding modules, `1A 87` / `22 F1 87` part read, KWP2000 `18 00 FF 00` with UDS `19 02 FF` fallback, and guaranteed `10 81` / `10 01` session close; strictly read-only — zero writes or clears):
+
+| Module | TX Header | RX Filter | Fallback TX → RX |
+| --- | --- | --- | --- |
+| ETACS (Body Control) | `620` | `504` | — |
+| Combination Meter (Cluster) | `6A0` | `514` | `782` → `783` |
+| ABS / ASC | `784` | `785` | — |
+| 4WD / AWC | `787` | `78F` | — |
+| KOS / WCM / Immobilizer | `703` | `70B` | — |
+| EPS (Electric Power Steering) | `796` | `797` | — |
+| OSS (One-Touch Start) | `773` | `774` | — |
+| AS&G (Auto Stop & Go) | `758` | `759` | — |
+| SAS (Steering Angle Sensor) | `622` | `484` | — |
+| Transmission (CVT / AT) | `7E1` | `7E9` | — |
 
 Adapter initialization before ETACS communication:
 

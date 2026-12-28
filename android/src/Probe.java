@@ -138,10 +138,23 @@ final class Probe {
         throw new IOException("Serial input did not settle");
     }
 
+    static int replyCharLimit(String cmd) {
+        if (cmd == null) return 512;
+        String upper = cmd.trim().toUpperCase(Locale.ROOT);
+        if (upper.equals("03") || upper.equals("07") || upper.equals("0A")
+                || upper.startsWith("09")
+                || upper.startsWith("18") || upper.startsWith("19")
+                || upper.startsWith("1A") || upper.startsWith("21")
+                || upper.startsWith("22")) {
+            return 16384;
+        }
+        return 512;
+    }
+
     static String readReply(InputStream in, String cmd) throws IOException {
         boolean diagnostic = !cmd.startsWith("AT");
         boolean startup = false;
-        int limit = (cmd.equals("03") || cmd.startsWith("18") || cmd.startsWith("21")) ? 16384 : 512;
+        int limit = replyCharLimit(cmd);
         StringBuilder buf = new StringBuilder();
         for (int i = 0; i < limit; i++) {
             int b = in.read();

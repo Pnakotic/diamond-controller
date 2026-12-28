@@ -20,7 +20,9 @@ final class IsoTp {
             if (frame.startsWith("SEARCHING...")) frame = frame.substring(12);
             if (frame.isEmpty()) continue;
             if (frame.equals("NODATA") && expected == 0) return null;
-            String header = request.equals("03") ? "7E[89A-F]" : source;
+            boolean obdMulti = request.equals("03") || request.equals("04")
+                    || request.equals("07") || request.equals("0A") || request.startsWith("09");
+            String header = obdMulti ? "7E[89A-F]" : source;
             if (!frame.matches(header + "[0-9A-F]+")) throw new IllegalArgumentException();
             if (!frame.startsWith(source)) continue;
             String hex = frame.substring(3);
@@ -100,7 +102,8 @@ final class IsoTp {
 
     /**
      * Parses a raw single-frame CAN reply returned under ATCAF0 (with or without the 3-char CAN header).
-     * Skips echoed requests, TesterPresent (3E/7E) frames, and ResponsePending (7F xx 78) frames when a final reply follows.
+     * Skips echoed requests, TesterPresent (3E/7E) frames, mismatched CAN headers (#40),
+     * and ResponsePending (7F xx 78) frames when a final reply follows.
      * Returns null if no frame is present, or "7Fxx78" if only ResponsePending was seen.
      */
     static String parseRawReply(String raw, String source) {
@@ -127,8 +130,16 @@ final class IsoTp {
                     || s.equals("?") || s.contains("ERROR") || s.contains("UNABLE")) {
                 continue;
             }
-            if (!srcClean.isEmpty() && s.startsWith(srcClean) && s.length() >= srcClean.length() + 4) {
-                s = s.substring(srcClean.length());
+            if (!srcClean.isEmpty()) {
+                if (s.startsWith(srcClean) && s.length() >= srcClean.length() + 4) {
+                    s = s.substring(srcClean.length());
+                } else if (srcClean.length() == 3) {
+                    // Reject frames from other CAN IDs (standard odd-length 3+even, ATD1 3+1+16=20, or OBD 7E8..7EF) (#40).
+                    boolean hasOtherCanHeader = (s.length() % 2 == 1 && s.length() >= 7 && s.matches("[0-7][0-9A-F]{2}[0-9A-F]+"))
+                            || (s.length() == 20 && s.matches("[0-7][0-9A-F]{2}8[0-9A-F]{16}"))
+                            || s.matches("7E[89A-F][0-9A-F]{4,}");
+                    if (hasOtherCanHeader) continue;
+                }
             }
             if (s.length() == 17 && s.startsWith("8")) s = s.substring(1);
             if (!s.matches("[0-9A-F]+") || s.length() < 4 || s.length() % 2 != 0) continue;

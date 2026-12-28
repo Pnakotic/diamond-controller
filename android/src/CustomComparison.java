@@ -34,9 +34,13 @@ final class CustomComparison {
             "(?m)^(?:ETACS profile matched|ETACS part|ETACS candidate|ETACS unsupported) · (8637[A-Z][0-9]{3})$");
     private static final Pattern FLEX_SW = Pattern.compile("(?m)^Software part · (8637[A-Z][0-9]{3}(?:-[A-Z0-9]+)?)$");
     private static final Pattern FLEX_DIAG = Pattern.compile("(?m)^Diagnostic version · ([0-9]{1,5})$");
-    private static final Pattern FLEX_VARIANT = Pattern.compile("(?m)^Variant data · [0-9]+ bytes[^\n]*\n([0-9A-F]{80,256})$");
+    private static final Pattern FLEX_VARIANT = Pattern.compile(
+            "(?m)^Variant data · ([0-9]+) bytes(?: \\(CRC ([0-9A-F]{4})\\))?[^\n]*\n([0-9A-F]{80,256})$");
     private static final Pattern FLEX_TRAILER = Pattern.compile("(?m)^Variant trailer · ([0-9A-F]{8})$");
-    private static final Pattern FLEX_CUSTOM = Pattern.compile("(?m)^Custom data · [0-9]+ bytes[^\n]*\n([0-9A-F]{16,128})$");
+    private static final Pattern FLEX_CUSTOM = Pattern.compile(
+            "(?m)^Custom data · ([0-9]+) bytes(?: \\(CRC ([0-9A-F]{4})\\))?[^\n]*\n([0-9A-F]{16,128})$");
+    private static final Pattern INTEGRITY_FAIL_MARKER = Pattern.compile(
+            "(?i)(?:CRC mismatch|copies differ|inspection only|damaged file|Integrity\\s*·\\s*FAILED|CRC unverified)");
 
     private final String time, data;
 
@@ -114,24 +118,53 @@ final class CustomComparison {
         String sw = matchGroup(FLEX_SW, text);
         String diagStr = matchGroup(FLEX_DIAG, text);
         int diag = diagStr.isEmpty() ? -1 : Integer.parseInt(diagStr);
-        String varHex = matchGroup(FLEX_VARIANT, text);
+        ParsedBank varBank = matchBank(FLEX_VARIANT, text);
         String trailerHex = matchGroup(FLEX_TRAILER, text);
-        String cusHex = matchGroup(FLEX_CUSTOM, text);
-        if (varHex.isEmpty() && cusHex.isEmpty()) {
+        ParsedBank cusBank = matchBank(FLEX_CUSTOM, text);
+        if (varBank == null && cusBank == null) {
             throw new IllegalArgumentException("File is neither a valid .kon/.cuf backup nor an ETACS report.");
         }
+        boolean hasFailureMarker = INTEGRITY_FAIL_MARKER.matcher(text).find();
+        boolean banksValid = (varBank == null || varBank.valid) && (cusBank == null || cusBank.valid);
+        boolean integrityOk = !hasFailureMarker && banksValid;
+        String label = !integrityOk
+                ? "Loaded text report · integrity failed · inspection only"
+                : (part.isEmpty() ? "Loaded text report (unknown ETACS part)" : "Loaded text report");
         return new Etacs.Capture(
                 part,
                 sw,
                 diag,
                 "",
-                varHex.isEmpty() ? null : EtacsCatalog.parseHex(varHex),
+                varBank == null ? null : EtacsCatalog.parseHex(varBank.hex),
                 trailerHex.isEmpty() ? null : EtacsCatalog.parseHex(trailerHex),
-                cusHex.isEmpty() ? null : EtacsCatalog.parseHex(cusHex),
+                cusBank == null ? null : EtacsCatalog.parseHex(cusBank.hex),
                 null,
-                part.isEmpty() ? "Loaded text report (unknown ETACS part)" : "Loaded text report",
-                true,
+                label,
+                integrityOk,
                 false);
+    }
+
+    private static final class ParsedBank {
+        final String hex;
+        final boolean valid;
+
+        ParsedBank(String hex, boolean valid) {
+            this.hex = hex;
+            this.valid = valid;
+        }
+    }
+
+    private static ParsedBank matchBank(Pattern p, String text) {
+        Matcher m = p.matcher(text);
+        if (!m.find()) return null;
+        int declaredBytes = Integer.parseInt(m.group(1));
+        String declaredCrc = m.group(2);
+        String hex = m.group(3).toUpperCase(Locale.ROOT);
+        boolean valid = (hex.length() % 2 == 0) && (hex.length() / 2 == declaredBytes);
+        if (valid && declaredCrc != null && !declaredCrc.isEmpty()) {
+            valid = declaredCrc.equalsIgnoreCase(CodingFile.crc16(hex));
+        }
+        return new ParsedBank(hex, valid);
     }
 
     /**
