@@ -721,7 +721,116 @@ public final class VehicleTest {
         assert liveFrames.size() == 1 && liveFrames.get(0).live && liveFrames.get(0).extended
                 && liveFrames.get(0).sampleNumber == 1;
 
-        System.out.println("All Phase 1, Phase 2, v1.1.1 & v1.2.0 diagnostic checks passed");
+        // 20. v1.2.0 Extended feature tests (Readiness/Freeze, CSV/Peaks, Presets, BackupLibrary)
+        // 20a. ObdReadiness diesel & petrol monitor decoding
+        // Diesel: MIL on + 1 DTC (0x81), B=0x0E (compression=1, fuel+comp avail, all complete),
+        // C=0xE8 (Boost+EGS+DPF+EGR avail), D=0x40 (PM filter/DPF incomplete)
+        ObdReadiness.MonitorStatus dieselMon = ObdReadiness.decodeMonitors("810EE840");
+        assert dieselMon.milOn && dieselMon.dtcCount == 1 && dieselMon.compression;
+        ObdReadiness.Report dieselRep = new ObdReadiness.Report("2026-12-28 09:00:00 +0000", "7E8", dieselMon, "", Collections.emptyList());
+        assert dieselRep.readyCount == 5 && dieselRep.incompleteCount == 1 : dieselRep.text;
+        assert dieselRep.text.contains("PM filter (DPF)  —  INCOMPLETE") && dieselRep.text.contains("Boost pressure  —  READY") : dieselRep.text;
+
+        // Petrol: MIL off + 0 DTCs (0x00), B=0x07 (spark, misfire+fuel+comp avail & complete), C=0x25 (Cat+Evap+O2 avail), D=0x00
+        ObdReadiness.MonitorStatus petrolMon = ObdReadiness.decodeMonitors("00072500");
+        assert !petrolMon.milOn && !petrolMon.compression;
+        ObdReadiness.Report petrolRep = new ObdReadiness.Report("2026-12-28 09:00:00 +0000", "7E8", petrolMon, "", Collections.emptyList());
+        assert petrolRep.readyCount == 6 && petrolRep.incompleteCount == 0 && petrolRep.text.contains("Evaporative system");
+
+        // 20b. Mode.READINESS end-to-end with Freeze Frame P0401 + frozen sensors + computed Boost
+        StringBuilder readinessIn = new StringBuilder();
+        readinessIn.append(initWithMon);          // 0100 advertises PID 01
+        readinessIn.append("7E8064101810EE840>"); // 0101 diesel monitors (1 incomplete DPF)
+        readinessIn.append("7E8054202000401>");   // 020200 freeze DTC = P0401
+        // 10 FREEZE_PIDS: LOAD, COOLANT, MAP, BARO, RPM, SPEED, IAT, MAF, RAIL, EGR
+        readinessIn.append("7E80442040080>");     // Load 50.2%
+        readinessIn.append("7E80442050082>");     // Coolant 90 C
+        readinessIn.append("7E804420B0082>");     // MAP 130 kPa
+        readinessIn.append("7E80442330064>");     // Baro 100 kPa -> Boost +30 kPa (+0.30 bar)
+        readinessIn.append("7E805420C001F40>");   // RPM 2000 rpm
+        readinessIn.append("7E804420D0050>");     // Speed 80 km/h
+        readinessIn.append("NO DATA>NO DATA>7E8054223000DAC>NO DATA>"); // IAT/MAF/EGR no data, Rail 35000 kPa
+        readinessIn.append("OK>");                // ATD
+        VehicleCheck rdCheck = new VehicleCheck(
+                new ByteArrayInputStream(readinessIn.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String rdSummary = rdCheck.run(Mode.READINESS);
+        ObdReadiness.Report rd = rdCheck.lastReadiness();
+        assert rd != null && rd.freezeDtc.equals("P0401") && rd.milOn && rd.incompleteCount == 1 : rdSummary;
+        assert rd.text.contains("Boost (gauge)  +30 kPa (+0.30 bar)") && rd.text.contains("2000 rpm") : rd.text;
+        assert rdSummary.contains("Freeze frame: P0401") : rdSummary;
+
+        // 20c. LiveSessionLog Min/Max peak tracking & CSV export
+        LiveSessionLog liveLog = new LiveSessionLog();
+        liveLog.record(new VehicleCheck.TelemetryFrame(1, "2026-12-28 09:10:00 +0000", true, true, false, Arrays.asList(
+                new VehicleCheck.TelemetryItem("Engine speed", "850 rpm", "Engine", false),
+                new VehicleCheck.TelemetryItem("Boost (gauge)", "-2 kPa (-0.02 bar)", "Air & Turbo", false),
+                new VehicleCheck.TelemetryItem("ECU voltage", "14.100 V", "Power", false)
+        )));
+        liveLog.record(new VehicleCheck.TelemetryFrame(2, "2026-12-28 09:10:01 +0000", true, true, false, Arrays.asList(
+                new VehicleCheck.TelemetryItem("Engine speed", "2400 rpm", "Engine", false),
+                new VehicleCheck.TelemetryItem("Boost (gauge)", "+85 kPa (+0.85 bar)", "Air & Turbo", false),
+                new VehicleCheck.TelemetryItem("ECU voltage", "13.850 V", "Power", false)
+        )));
+        assert liveLog.rowCount() == 2 && liveLog.isExtended();
+        assert liveLog.peakFor("Engine speed").summary().equals("Min 850 rpm  ·  Max 2400 rpm")
+                : liveLog.peakFor("Engine speed").summary();
+        assert liveLog.peakFor("Boost (gauge)").summary().equals("Min -2 kPa  ·  Max +85 kPa")
+                : liveLog.peakFor("Boost (gauge)").summary();
+        String csv = liveLog.toCsv();
+        assert csv.startsWith("Timestamp,Sample,Engine speed,Boost (gauge),ECU voltage\n")
+                && csv.contains("2026-12-28 09:10:01 +0000,2,2400 rpm,+85 kPa (+0.85 bar),13.850 V") : csv;
+
+        // 20d. EtacsPresets catalog integrity & safe apply (including skipping 0x0F Cannot select)
+        for (EtacsPresets.Preset preset : EtacsPresets.ALL) {
+            assert !preset.steps.isEmpty();
+            for (EtacsPresets.Step s : preset.steps) {
+                EtacsCatalog.Field f = EtacsCatalog.findField(preset.bank, s.fieldName);
+                assert f != null : "Unknown preset field: " + s.fieldName;
+                boolean validCode = false;
+                for (int c : f.codes) if (c == s.targetCode) validCode = true;
+                assert validCode : "Invalid code " + s.targetCode + " for " + s.fieldName;
+            }
+        }
+        byte[] presetCus = EtacsCatalog.parseHex(DATA);
+        EtacsPresets.Preset noFold = EtacsPresets.forBank(EtacsCatalog.Bank.CUSTOM).get(0);
+        EtacsPresets.ApplyResult r1 = EtacsPresets.apply(noFold, presetCus);
+        assert r1.changed == 1 && EtacsCatalog.findField(EtacsCatalog.Bank.CUSTOM, "Auto fold mirror").readCode(presetCus) == 0;
+        EtacsPresets.ApplyResult r2 = EtacsPresets.apply(noFold, presetCus);
+        assert r2.changed == 0 && r2.alreadyMatching == 1;
+        // Mark Auto fold mirror as 0x0F (Cannot select) and verify preset skips it safely
+        EtacsCatalog.findField(EtacsCatalog.Bank.CUSTOM, "Auto fold mirror").writeCode(presetCus, 0x0F);
+        EtacsPresets.ApplyResult rSkip = EtacsPresets.apply(noFold, presetCus);
+        assert rSkip.changed == 0 && rSkip.skipped.size() == 1
+                && EtacsCatalog.findField(EtacsCatalog.Bank.CUSTOM, "Auto fold mirror").readCode(presetCus) == 0x0F;
+
+        byte[] presetVar = EtacsCatalog.parseHex(VARIANT_DATA);
+        EtacsPresets.ApplyResult rv = EtacsPresets.apply(EtacsPresets.forBank(EtacsCatalog.Bank.VARIANT).get(1), presetVar);
+        assert rv.changed >= 2 : rv.summary();
+
+        // 20e. BackupLibrary directory scan, VIN masking, embedded timestamp, and toCapture()
+        assert BackupLibrary.maskVin("JMBXNGA2WCZ000001").equals("JMBXNGA2WCZ******");
+        File tmpLib = java.nio.file.Files.createTempDirectory("dc-lib-test").toFile();
+        try {
+            File fKon = new File(tmpLib, "ETACS-8637A644-20261228.kon");
+            File fAutoCuf = new File(tmpLib, "auto-8637A644-20261228.cuf");
+            try (FileOutputStream os1 = new FileOutputStream(fKon)) { os1.write(kon); }
+            try (FileOutputStream os2 = new FileOutputStream(fAutoCuf)) { os2.write(cuf); }
+            fKon.setLastModified(1000L);
+            fAutoCuf.setLastModified(2000L);
+            List<BackupLibrary.Entry> libEntries = BackupLibrary.scanDirectories(tmpLib);
+            assert libEntries.size() == 2 : libEntries.size();
+            assert libEntries.get(0).autoBackup && libEntries.get(0).bank == EtacsCatalog.Bank.CUSTOM
+                    && libEntries.get(0).valid && !libEntries.get(0).timestamp.isEmpty();
+            assert !libEntries.get(1).autoBackup && libEntries.get(1).bank == EtacsCatalog.Bank.VARIANT
+                    && libEntries.get(1).profileKey().equals("8637A644 · JMBXNGA2WCZ******") : libEntries.get(1).profileKey();
+            assert libEntries.get(1).toCapture().hasVariant() && libEntries.get(0).toCapture().hasCustom();
+        } finally {
+            for (File f : tmpLib.listFiles()) f.delete();
+            tmpLib.delete();
+        }
+
+        System.out.println("All Phase 1, Phase 2, v1.1.1 & v1.2.0 diagnostic/preset/library checks passed");
     }
 
     private static String singleFrameFor(String rxId, String payload) {

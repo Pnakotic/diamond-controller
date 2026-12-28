@@ -31,21 +31,22 @@ Unsupported ETACS part numbers can still be identified (`Identify ETACS`) and ch
 ## Features
 
 - **Full ETACS Read & Decode**: Opens extended KWP2000 session (`10 92`), reads module ID (`1A 87`), software (`1A 9C`), VIN (`1A 90`), duplicate **Variant** (`21 B0`, preserving the 4-byte trailer) and **Custom** (`21 B2`) payloads, and **ETACS DTCs** (`18 00 FF 00`).
-- **Interactive Custom & Variant Editor**:
+- **Interactive Custom & Variant Editor + Coding Presets**:
   - Decodes all **40 Custom** settings and **172 Variant** settings into searchable, tap-to-edit cards.
+  - Includes curated, reversible **Coding Presets / Recipes** (e.g. *Disable Auto-Fold Mirrors*, *Comfort Flasher + Welcome & Coming-Home Lights*, *Auto Door Lock by Speed*, *Quiet Lock/Unlock*, plus Variant unlock recipes) that safely skip options unavailable in Variant (`0x0F`) and stage changes for review before writing.
   - Filter by keyword (e.g. `mirror`, `wiper`, `drl`, `lock`) or toggle **Show modified settings only**.
   - Highlights `GEN2` hardware/module advisories inline before you stage a change.
 - **Safe Custom (`3B B2`) & Variant (`3B B0`) Writes**:
   - Manual 8-byte ISO-TP multi-frame TX over ELM327 (with `ATCAF1` fallback on Custom and `7F xx 78` ResponsePending / `3E 02` handling).
   - Variant writes pause CAN DTC storage (`85 02`), unlock KWP2000 SecurityAccess (`27 01`/`27 02`), preserve the live 4-byte trailer, re-enable DTC storage in `finally`, reboot ETACS (`11 01`), verify post-reboot read-back, and prompt to restore your `.cuf` Custom backup afterward.
-- **Standard `.kon` & `.cuf` Backups + Offline Mode**:
+- **Standard `.kon` & `.cuf` Backups, Backup Library & Offline Mode**:
   - Exports and imports standard 1,233-byte UTF-8 BOM Mitsubishi `.kon` (Variant) and `.cuf` (Custom) files with CRC-16/X25 (`0x8408`) verification, interoperable with MMCodingWriter / MUT Coding Mitsubishi.
-  - Inspect, edit, and compare saved `.kon`, `.cuf`, and `.txt` reports completely **offline** without Bluetooth.
+  - Built-in **Backup Library** automatically indexes saved and pre-write `.kon`/`.cuf` vehicle profiles (part number, masked VIN, timestamp, CRC status) for one-tap offline inspect, diff against your current capture, or restore.
 - **Deeper Diagnostics (`v1.2.0`, strictly read-only)**:
   - **Multi-ECU Health Scan**: Stationary read-only scan across Engine OBD-II (`7E0 → 7E8`) plus up to 10 verified Mitsubishi ASX / GS-platform CAN modules (ETACS, Combination Meter, ABS/ASC, 4WD/AWC, KOS/WCM/Immo, EPS, OSS, AS&G, SAS, Transmission) with fast probing (`ATST32`), part-number read (`1A 87` / `22 F1 87`), KWP2000 `18 00 FF 00` + UDS `19 02 FF` fallback, and guaranteed session close (`10 81` / `10 01`).
   - **Offline Mitsubishi & OBD-II DTC Descriptions**: Built-in `DtcCatalog` translates ETACS (`B1xxx`/`B2xxx`), CAN (`U0xxx`/`U1xxx`), chassis/ABS/4WD/EPS (`C1xxx`/`C2xxx`), and OBD-II / 1.8L DI-DC diesel (`P0xxx`/`P1xxx`/`P2xxx`) codes into plain English, highlights `[coding]`-related faults (`B222C`, `U1415`–`U1419`), and falls back to SAE J2012 subsystem decoding for unlisted codes.
-  - **OBD-II Mode `03` / `07` / `0A` + Monitor Status**: Reads Stored, Pending, and Permanent emissions trouble codes alongside `01 01` MIL/monitor status without clearing anything.
-  - **Card-Based Live & Snapshot Sensor Dashboard**: Displays live readings and 26-PID snapshots in a 2-column sensor card grid with **Core (4 PIDs · fast)** and **Extended Engine / Diesel (11 PIDs + computed Boost gauge `MAP - Baro`)** presets, voltage/coolant warning highlights, and a one-tap **Show raw log** toggle.
+  - **OBD-II Mode `03` / `07` / `0A` + Readiness & Freeze Frame**: Reads Stored, Pending, and Permanent codes plus a full Mode `01 01` diesel/petrol emissions readiness breakdown (PM Filter/DPF, Boost, EGR, Exhaust Gas Sensor, etc.) and Mode `02` freeze-frame sensor snapshot.
+  - **Card-Based Live Sensor Dashboard, Min/Max Peaks & CSV Logger**: Displays live readings and 26-PID snapshots in a 2-column sensor card grid with **Core (4 PIDs · fast)** and **Extended Engine / Diesel (11 PIDs + computed Boost gauge `MAP - Baro`)** presets, live **Min / Max** peak tracking per sensor, one-tap **CSV export**, and a **Show raw log** toggle.
 - **Dashboard Layout & Dark Mode**: Organizes actions into compact, collapsible sections (*Diagnostics*, *ETACS Coding*, *Backups & Offline Tools*) with a built-in **Auto / Dark / Light** theme switcher (protected against mid-session ambient night-mode restarts) and remembers your last-used Bluetooth adapter automatically.
 
 ---

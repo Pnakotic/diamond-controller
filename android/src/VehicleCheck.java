@@ -7,7 +7,7 @@ import java.util.*;
 
 final class VehicleCheck {
     enum Mode {
-        ADAPTER, SNAPSHOT, LIVE, LIVE_EXTENDED, CODES, HEALTH_SCAN,
+        ADAPTER, SNAPSHOT, LIVE, LIVE_EXTENDED, CODES, READINESS, HEALTH_SCAN,
         ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS
     }
 
@@ -85,6 +85,7 @@ final class VehicleCheck {
     private Etacs.Capture capture;
     private Etacs.WriteOutcome writeOutcome;
     private MultiEcuScan.Report healthReport;
+    private ObdReadiness.Report readinessReport;
     private TelemetryFrame lastTelemetry;
     private List<EtacsDtc.Entry> lastObdDtcs = Collections.emptyList();
 
@@ -117,6 +118,7 @@ final class VehicleCheck {
     Etacs.Capture lastCapture() { return capture; }
     Etacs.WriteOutcome lastWriteOutcome() { return writeOutcome; }
     MultiEcuScan.Report lastHealthReport() { return healthReport; }
+    ObdReadiness.Report lastReadiness() { return readinessReport; }
     TelemetryFrame lastTelemetry() { return lastTelemetry; }
     List<EtacsDtc.Entry> lastObdDtcs() { return lastObdDtcs; }
 
@@ -227,8 +229,50 @@ final class VehicleCheck {
         if (mode == Mode.CODES) {
             return readObdCodes(bitmap(first.get(source)));
         }
+        if (mode == Mode.READINESS) {
+            return readReadinessAndFreeze(bitmap(first.get(source)));
+        }
         discover(first.get(source));
         return readValues(mode);
+    }
+
+    private String readReadinessAndFreeze(BitSet first) throws IOException {
+        String ts = timestamp();
+        publish("Reading emissions readiness (01 01) and freeze frame (Mode 02)…");
+        ObdReadiness.MonitorStatus monStatus = null;
+        if (first != null && first.get(Parameter.MONITORS.pid)) {
+            String monRaw = read(Parameter.MONITORS.query, Parameter.MONITORS.size).get(source);
+            if (monRaw != null) {
+                monStatus = ObdReadiness.decodeMonitors(monRaw);
+            }
+        }
+        String freezeDtcRaw = ObdReadiness.parseMode02Reply(query("020200"), source, "02", 2);
+        String freezeDtc = ObdReadiness.decodeFreezeDtc(freezeDtcRaw);
+        List<TelemetryItem> freezeItems = new ArrayList<>();
+        if (!freezeDtc.isEmpty()) {
+            publish("Freeze frame triggered by " + freezeDtc + " · reading frozen sensors…");
+            Integer mapKpa = null, baroKpa = null;
+            boolean boostAdded = false;
+            for (Parameter p : ObdReadiness.FREEZE_PIDS) {
+                String pidHex = String.format(Locale.ROOT, "%02X", p.pid);
+                String raw = ObdReadiness.parseMode02Reply(query("02" + pidHex + "00"), source, pidHex, p.size);
+                if (raw == null) continue;
+                int rawVal = (int) Long.parseLong(raw, 16);
+                if (p == Parameter.INTAKE_PRESSURE) mapKpa = rawVal;
+                if (p == Parameter.BAROMETER) baroKpa = rawVal;
+                boolean itemWarn = (p == Parameter.COOLANT && (rawVal - 40) >= 105);
+                freezeItems.add(new TelemetryItem(cardLabel(p), p.decode(raw), cardGroup(p), itemWarn));
+                if (!boostAdded && mapKpa != null && baroKpa != null) {
+                    boostAdded = true;
+                    freezeItems.add(new TelemetryItem("Boost (gauge)", formatBoost(mapKpa - baroKpa), "Air & Turbo", false));
+                }
+            }
+        }
+        readinessReport = new ObdReadiness.Report(ts, source, monStatus, freezeDtc, freezeItems);
+        publish(readinessReport.text);
+        if (monStatus == null) return "Readiness status unavailable from ECU " + source + ".";
+        String freezeSuffix = freezeDtc.isEmpty() ? " No freeze frame." : " Freeze frame: " + freezeDtc + ".";
+        return readinessReport.headline() + "." + freezeSuffix;
     }
 
     private MultiEcuScan.ModuleResult queryEngineModule(BitSet first) throws IOException {
