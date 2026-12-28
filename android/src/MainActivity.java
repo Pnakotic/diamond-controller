@@ -25,7 +25,7 @@ import app.asx.adaptercheck.VehicleCheck.Mode;
 import java.util.*;
 
 public final class MainActivity extends Activity {
-    private static final String VERSION = "1.2.0";
+    private static final String VERSION = "1.3.0";
     private static final UUID SPP = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
     private static final String PREFS = "diamond_prefs";
     private static final String PREF_THEME = "theme_mode";
