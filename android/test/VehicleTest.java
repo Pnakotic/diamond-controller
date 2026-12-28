@@ -1233,7 +1233,301 @@ public final class VehicleTest {
         EditorState.ApplyResult rUnc = edUncertain.applySessionResult(Mode.WRITE_CUSTOM, null, cwNoRb.writeOutcome, true);
         assert rUnc.invalidatedBaseline && edUncertain.activeCapture == null && !edUncertain.liveSessionCapture;
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2 (#15-#26) & v1.2.0 diagnostic/preset/library checks passed");
+        // =========================================================================
+        // 22. v1.2.0 Astra Audit Hardening Regression Suite (#28 - #38)
+        // =========================================================================
+
+        // 22a (#28): BackupLibrary.sortNewestFirst works on empty and populated lists without List.sort (API 24+)
+        List<BackupLibrary.Entry> emptyLib = new ArrayList<>();
+        BackupLibrary.sortNewestFirst(emptyLib);
+        assert emptyLib.isEmpty();
+
+        // 22b (#29): Adapter setup failures (? on ATSH) are marked SETUP_ERROR (unscanned), NEVER responding ECUs
+        StringBuilder setupFailIn = new StringBuilder();
+        setupFailIn.append(PARK.replace("00180000", "80180000"));
+        setupFailIn.append("7E806410100080000>");             // 0101 MIL off
+        setupFailIn.append("7E8024300>7E8024700>7E8024A00>");  // Engine clean across 03/07/0A
+        setupFailIn.append("OK>");                             // ATAL
+        for (int m = 0; m < MultiEcuScan.MODULES.size(); m++) {
+            setupFailIn.append("?>");                          // ATSH rejected on every module
+        }
+        setupFailIn.append("OK>");                             // final ATD
+        VehicleCheck setupFailCheck = new VehicleCheck(
+                new ByteArrayInputStream(setupFailIn.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String setupFailSummary = setupFailCheck.run(Mode.HEALTH_SCAN);
+        MultiEcuScan.Report sfHr = setupFailCheck.lastHealthReport();
+        assert sfHr != null && sfHr.respondedCount == 1 && sfHr.unscannedCount == MultiEcuScan.MODULES.size()
+                && sfHr.incomplete && sfHr.totalDtcs == 0 : sfHr == null ? setupFailSummary : sfHr.text;
+        assert !setupFailSummary.contains("11 ECUs responded") && !setupFailSummary.contains("Read-only scan complete")
+                && setupFailSummary.contains("1 ECU responded") && setupFailSummary.contains("10 unscanned")
+                : setupFailSummary;
+        assert sfHr.text.contains("Unscanned modules (adapter setup failed)") : sfHr.text;
+
+        // 22c (#30): Unavailable readiness (no PID 01) and unavailable/declined Mode 02 freeze-frame are reported honestly
+        // Case 1: PID 01 unsupported + Mode 02 NO DATA
+        VehicleCheck rdUnavailCheck = new VehicleCheck(
+                new ByteArrayInputStream((INIT + "NO DATA>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String rdUnavailSum = rdUnavailCheck.run(Mode.READINESS);
+        ObdReadiness.Report rdUnavail = rdUnavailCheck.lastReadiness();
+        assert rdUnavail != null && !rdUnavail.statusAvailable
+                && rdUnavail.freezeState == ObdReadiness.FreezeFrameState.UNAVAILABLE : rdUnavailSum;
+        assert !rdUnavail.text.contains("Spark ignition") && !rdUnavail.text.contains("MIL off")
+                && !rdUnavail.text.contains("Confirmed emissions DTCs: 0")
+                && !rdUnavail.text.contains("No freeze frame stored") : rdUnavail.text;
+        assert rdUnavail.headline().contains("unavailable") && !rdUnavailSum.contains("0 incomplete")
+                && !rdUnavailSum.contains("No freeze frame stored") : rdUnavailSum;
+
+        // Case 2: Valid 0101 + Mode 02 negative response 7F 02 11
+        VehicleCheck rdDeclCheck = new VehicleCheck(
+                new ByteArrayInputStream((initWithMon + "7E806410100072500>7E8037F0211>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String rdDeclSum = rdDeclCheck.run(Mode.READINESS);
+        ObdReadiness.Report rdDecl = rdDeclCheck.lastReadiness();
+        assert rdDecl != null && rdDecl.statusAvailable
+                && rdDecl.freezeState == ObdReadiness.FreezeFrameState.DECLINED : rdDeclSum;
+        assert rdDecl.text.contains("7F0211") && !rdDecl.text.contains("No freeze frame stored") : rdDecl.text;
+
+        // Case 3: Valid 0101 + confirmed 0000 freeze frame DTC -> explicitly confirmed NONE_STORED
+        VehicleCheck rdNoneCheck = new VehicleCheck(
+                new ByteArrayInputStream((initWithMon + "7E806410100072500>7E8054202000000>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        rdNoneCheck.run(Mode.READINESS);
+        ObdReadiness.Report rdNone = rdNoneCheck.lastReadiness();
+        assert rdNone != null && rdNone.freezeState == ObdReadiness.FreezeFrameState.NONE_STORED
+                && rdNone.text.contains("No freeze frame stored (confirmed 0000)") : rdNone.text;
+
+        // 22d (#31): Malformed Mode 07 or Mode 0A replies fail honestly instead of producing OK / "No codes"
+        VehicleCheck bad07Check = new VehicleCheck(
+                new ByteArrayInputStream((INIT + "7E8024300>7E8024701>NO DATA>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String bad07Sum = bad07Check.run(Mode.CODES);
+        assert bad07Check.lastHealthReport() != null
+                && bad07Check.lastHealthReport().modules.get(0).status == MultiEcuScan.Status.ERROR
+                && bad07Check.lastHealthReport().incomplete : bad07Sum;
+        assert !bad07Sum.contains("No trouble codes reported") && bad07Sum.contains("Mode 07") : bad07Sum;
+
+        VehicleCheck bad0ACheck = new VehicleCheck(
+                new ByteArrayInputStream((INIT + "7E8024300>7E8024700>7E8024A01>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String bad0ASum = bad0ACheck.run(Mode.CODES);
+        assert bad0ACheck.lastHealthReport() != null
+                && bad0ACheck.lastHealthReport().modules.get(0).status == MultiEcuScan.Status.ERROR
+                && bad0ASum.contains("Mode 0A") && !bad0ASum.contains("No trouble codes reported") : bad0ASum;
+
+        // Valid stored fault P0401 + malformed pending 07 preserves P0401 AND surfaces Mode 07 partial-coverage failure
+        VehicleCheck partial07Check = new VehicleCheck(
+                new ByteArrayInputStream((INIT + "7E80443010401>7E8024701>NO DATA>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String partial07Sum = partial07Check.run(Mode.CODES);
+        assert partial07Check.lastHealthReport() != null
+                && partial07Check.lastHealthReport().modules.get(0).status == MultiEcuScan.Status.FAULT
+                && partial07Check.lastHealthReport().totalDtcs == 1
+                && partial07Sum.contains("Mode 07") : partial07Sum;
+
+        // Health scan with malformed Mode 07 marks Engine ERROR + incomplete (never "No stored, pending, or permanent codes")
+        StringBuilder badHealth07 = new StringBuilder();
+        badHealth07.append(PARK.replace("00180000", "80180000"))
+                .append("7E806410100080000>")
+                .append("7E8024300>7E8024701>NO DATA>")
+                .append("OK>");
+        for (int m = 0; m < MultiEcuScan.MODULES.size(); m++) {
+            badHealth07.append(cfgOk).append("NO DATA>");
+            if (MultiEcuScan.MODULES.get(m).altTxId != null) badHealth07.append(cfgOk).append("NO DATA>");
+        }
+        badHealth07.append("OK>");
+        VehicleCheck badH07Check = new VehicleCheck(
+                new ByteArrayInputStream(badHealth07.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        badH07Check.run(Mode.HEALTH_SCAN);
+        MultiEcuScan.Report badH07Rep = badH07Check.lastHealthReport();
+        assert badH07Rep != null && badH07Rep.modules.get(0).status == MultiEcuScan.Status.ERROR
+                && badH07Rep.incomplete
+                && !badH07Rep.text.contains("No stored, pending, or permanent codes") : badH07Rep.text;
+
+        // 22e (#32): Large valid multi-frame UDS 1902FF (48 records = 559+ chars) and Mode 07/0A succeed; mid-scan failure preserves partial report
+        StringBuilder uds48Payload = new StringBuilder("5902FF");
+        for (int i = 0; i < 48; i++) {
+            uds48Payload.append(String.format(Locale.ROOT, "52%02X1101", i + 1));
+        }
+        String uds48Wire = framesFor("785", uds48Payload.toString()) + ">";
+        assert uds48Wire.length() > 512 : "Test payload should exceed legacy 512-char limit: " + uds48Wire.length();
+        String uds48Raw = Probe.readReply(new ByteArrayInputStream(uds48Wire.getBytes(StandardCharsets.US_ASCII)), "1902FF");
+        String uds48Asm = IsoTp.assemble(uds48Raw, "785", "1902FF");
+        EtacsDtc.Result uds48Res = EtacsDtc.decodeUdsPayload(uds48Asm, "ABS / ASC");
+        assert uds48Res.ok && uds48Res.entries.size() == 48 : uds48Res.summary + " size=" + uds48Res.entries.size();
+
+        // Mode 07 and 0A multi-frame > 512 chars succeed with elevated reply budget
+        StringBuilder bigObd07 = new StringBuilder("4760");
+        for (int i = 0; i < 96; i++) bigObd07.append(String.format(Locale.ROOT, "01%02X", i));
+        String big07Wire = framesFor("7E8", bigObd07.toString()) + ">";
+        assert big07Wire.length() > 512;
+        assert Probe.readReply(new ByteArrayInputStream(big07Wire.getBytes(StandardCharsets.US_ASCII)), "07").contains("7E81");
+        assert Probe.readReply(new ByteArrayInputStream(big07Wire.replace("4760", "4A60").getBytes(StandardCharsets.US_ASCII)), "0A").contains("7E81");
+
+        // Short command > 512 chars still fails closed, and > 16384 chars on 1902FF fails closed
+        char[] overShort = new char[600];
+        Arrays.fill(overShort, 'A');
+        boolean shortThrew = false;
+        try {
+            Probe.readReply(new ByteArrayInputStream((new String(overShort) + ">").getBytes(StandardCharsets.US_ASCII)), "010C");
+        } catch (IOException e) { shortThrew = true; }
+        assert shortThrew : "Short command >512 chars must throw IOException/InvalidFrame";
+
+        char[] overLong = new char[17000];
+        Arrays.fill(overLong, 'A');
+        boolean longThrew = false;
+        try {
+            Probe.readReply(new ByteArrayInputStream((new String(overLong) + ">").getBytes(StandardCharsets.US_ASCII)), "1902FF");
+        } catch (IOException e) { longThrew = true; }
+        assert longThrew : "Long command >16384 chars must throw IOException/InvalidFrame";
+
+        // Mid-scan transport drop after ETACS + Meter preserves completed partial health report
+        StringBuilder midDropIn = new StringBuilder();
+        midDropIn.append(PARK.replace("00180000", "80180000"))
+                .append("7E806410100080000>")
+                .append("7E8024300>7E8024700>NO DATA>")
+                .append("OK>")
+                .append(cfgOk).append(singleFrameFor("504", "5092")).append(">OK>")
+                .append(framesFor("504", ID)).append(">")
+                .append(singleFrameFor("504", "5801D41780")).append(">")
+                .append(singleFrameFor("504", "5081")).append(">")
+                .append(cfgOk).append("NO DATA>")
+                .append(cfgOk).append(singleFrameFor("783", "5092")).append(">OK>")
+                .append(framesFor("783", meterId)).append(">")
+                .append(singleFrameFor("783", "5800")).append(">")
+                .append(singleFrameFor("783", "5081")).append(">")
+                .append("OK>OK>"); // stream cuts off mid-config on ABS/ASC (EOF)
+        VehicleCheck midDropCheck = new VehicleCheck(
+                new ByteArrayInputStream(midDropIn.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String midDropSum = midDropCheck.run(Mode.HEALTH_SCAN);
+        MultiEcuScan.Report partialHr = midDropCheck.lastHealthReport();
+        assert partialHr != null && partialHr.interrupted && partialHr.incomplete
+                && partialHr.respondedCount == 3 && partialHr.totalDtcs == 1 : midDropSum;
+        assert midDropSum.contains("incomplete") && partialHr.text.contains("U1417") && partialHr.text.contains("8100B361")
+                : partialHr.text;
+
+        // 22f (#33): EtacsDtc.decodeUdsPayload retains the 3rd byte (FTB) and distinguishes 521C11 vs 521C12
+        EtacsDtc.Result ftbRes = EtacsDtc.decodeUdsPayload("5902FF521C1101521C1201", "ABS / ASC");
+        assert ftbRes.ok && ftbRes.entries.size() == 2 : ftbRes.summary;
+        EtacsDtc.Entry e11 = ftbRes.entries.get(0);
+        EtacsDtc.Entry e12 = ftbRes.entries.get(1);
+        assert e11.rawCodeHex.equals("521C11") && e11.failureTypeByte == 0x11 && e11.displayCode().equals("C121C-11")
+                && e11.fullDescription().toLowerCase(Locale.ROOT).contains("short to ground") : e11.formatLine();
+        assert e12.rawCodeHex.equals("521C12") && e12.failureTypeByte == 0x12 && e12.displayCode().equals("C121C-12")
+                && e12.fullDescription().toLowerCase(Locale.ROOT).contains("short to battery") : e12.formatLine();
+        assert !e11.formatLine().equals(e12.formatLine());
+
+        // 22g (#34): UDS session (1003 -> 5003) queries 22F187 directly for part number; KWP falls back to 22F187 when 1A87 returns NO DATA
+        List<String> uds34Cmds = new ArrayList<>();
+        final String[] uds34Tx = {""};
+        Etacs.Exchange uds34Ex = cmd -> {
+            if (cmd.startsWith("ATSH")) { uds34Tx[0] = cmd.substring(4); return "OK"; }
+            if (cmd.startsWith("AT")) return "OK";
+            if (!"784".equals(uds34Tx[0])) return "NO DATA";
+            uds34Cmds.add(cmd);
+            if (cmd.equals("1092")) return singleFrameFor("785", "7F1012");
+            if (cmd.equals("1003")) return singleFrameFor("785", "5003");
+            if (cmd.equals("22F187")) return framesFor("785", "62F1873436373041353739"); // "4670A579"
+            if (cmd.equals("1902FF")) return singleFrameFor("785", "5902FF");
+            if (cmd.equals("1001")) return singleFrameFor("785", "5001");
+            return "NO DATA";
+        };
+        MultiEcuScan uds34Scan = new MultiEcuScan(uds34Ex, uds34Ex, text -> {});
+        MultiEcuScan.ModuleResult uds34Mod = uds34Scan.run(
+                new MultiEcuScan.ModuleResult("Engine", "7DF", "7E8", MultiEcuScan.Status.OK, "", "OK", Collections.emptyList()),
+                "2026-12-28 10:00:00 +0000").modules.get(3); // ABS / ASC (784 -> 785)
+        assert uds34Mod.status == MultiEcuScan.Status.OK && uds34Mod.partNumber.equals("4670A579") : uds34Mod.partNumber + " " + uds34Mod.detail;
+        assert uds34Cmds.contains("22F187") : uds34Cmds;
+        int idx1003 = uds34Cmds.indexOf("1003");
+        int idx22f187 = uds34Cmds.indexOf("22F187");
+        assert idx1003 >= 0 && idx22f187 > idx1003 && !uds34Cmds.subList(idx1003, idx22f187).contains("1A87")
+                : "UDS session should query 22F187 directly before 1A87: " + uds34Cmds;
+
+        // KWP module where 1A87 returns NO DATA falls back to 22F187
+        final String[] kwp34Tx = {""};
+        Etacs.Exchange kwpFallbackEx = cmd -> {
+            if (cmd.startsWith("ATSH")) { kwp34Tx[0] = cmd.substring(4); return "OK"; }
+            if (cmd.startsWith("AT")) return "OK";
+            if (!"620".equals(kwp34Tx[0])) return "NO DATA";
+            if (cmd.equals("1092")) return singleFrameFor("504", "5092");
+            if (cmd.equals("1A87")) return "NO DATA";
+            if (cmd.equals("22F187")) return framesFor("504", "62F1873836333741363434"); // "8637A644"
+            if (cmd.equals("1800FF00")) return singleFrameFor("504", "5800");
+            if (cmd.equals("1081")) return singleFrameFor("504", "5081");
+            return "NO DATA";
+        };
+        MultiEcuScan kwpFallbackScan = new MultiEcuScan(kwpFallbackEx, kwpFallbackEx, text -> {});
+        MultiEcuScan.ModuleResult kwpMod = kwpFallbackScan.run(
+                new MultiEcuScan.ModuleResult("Engine", "7DF", "7E8", MultiEcuScan.Status.OK, "", "OK", Collections.emptyList()),
+                "2026-12-28 10:00:00 +0000").modules.get(1); // ETACS
+        assert kwpMod.status == MultiEcuScan.Status.OK && kwpMod.partNumber.equals("8637A644") : kwpMod.partNumber;
+
+        // 22h (#35): Collision-safe mirroring, VIN/coding-aware dedupe, honest mirror boolean, and no raw VIN leak
+        File tmpMirror = java.nio.file.Files.createTempDirectory("dc-mirror-test").toFile();
+        File tmpDirA = java.nio.file.Files.createTempDirectory("dc-dedupe-a").toFile();
+        File tmpDirB = java.nio.file.Files.createTempDirectory("dc-dedupe-b").toFile();
+        File notADir = java.nio.file.Files.createTempFile("dc-not-a-dir", ".tmp").toFile();
+        try {
+            byte[] car1Cuf = CodingFile.encode("JMBXNGA2WCZ111111", "8637A644", EtacsCatalog.parseHex(DATA));
+            byte[] car2Cuf = CodingFile.encode("JMBXNGA2WCZ222222", "8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO));
+            assert BackupLibrary.mirrorToDirectory(tmpMirror, "original.cuf", car1Cuf);
+            assert BackupLibrary.mirrorToDirectory(tmpMirror, "original.cuf", car2Cuf);
+            assert !BackupLibrary.mirrorToDirectory(notADir, "original.cuf", car1Cuf) : "Mirror to non-directory must return false";
+
+            List<BackupLibrary.Entry> mirrored = BackupLibrary.scanDirectories(tmpMirror);
+            assert mirrored.size() == 2 : "Both same-named original.cuf exports must be preserved, got " + mirrored.size();
+
+            // Same filename, same coding/part/timestamp, DIFFERENT VIN -> must NOT deduplicate together!
+            byte[] sameCodingVinA = CodingFile.encode("JMBXNGA2WCZ333333", "8637A644", EtacsCatalog.parseHex(DATA));
+            byte[] sameCodingVinB = CodingFile.encode("JMBXNGA2WCZ444444", "8637A644", EtacsCatalog.parseHex(DATA));
+            try (FileOutputStream os = new FileOutputStream(new File(tmpDirA, "backup.cuf"))) { os.write(sameCodingVinA); }
+            try (FileOutputStream os = new FileOutputStream(new File(tmpDirB, "backup.cuf"))) { os.write(sameCodingVinB); }
+            List<BackupLibrary.Entry> deduped = BackupLibrary.scanDirectories(tmpDirA, tmpDirB);
+            assert deduped.size() == 2 : "Different VINs with same coding must NOT collapse into 1 entry, got " + deduped.size();
+            for (BackupLibrary.Entry e : deduped) {
+                assert !e.displayTitle().contains("333333") && !e.displayTitle().contains("444444")
+                        && !e.displaySubtitle().contains("333333") && !e.displaySubtitle().contains("444444")
+                        : "Raw VIN leaked in UI label: " + e.displayTitle() + " / " + e.displaySubtitle();
+            }
+        } finally {
+            for (File d : new File[]{tmpMirror, tmpDirA, tmpDirB}) {
+                File[] files = d.listFiles();
+                if (files != null) for (File f : files) f.delete();
+                d.delete();
+            }
+            notADir.delete();
+        }
+
+        // 22i (#36, #37, #38): RetainedDiagnostics preserves LiveSessionLog/peaks/CSV & telemetry across recreate(), and clears cleanly
+        RetainedDiagnostics retained = new RetainedDiagnostics();
+        long tok = retained.save(hr, rd, tf, liveLog);
+        assert tok > 0L;
+        assert retained.restore(tok + 999L) == null : "Wrong token must not restore stale snapshot";
+        RetainedDiagnostics.Snapshot snap37 = retained.restore(tok);
+        assert snap37 != null && snap37.liveLog == liveLog && snap37.liveLog.rowCount() == 2
+                && snap37.liveLog.peakFor("Engine speed").summary().equals("Min 850 rpm  ·  Max 2400 rpm")
+                && snap37.telemetry == tf && snap37.health == hr && snap37.readiness == rd;
+        retained.clear();
+        assert retained.restore(tok) == null : "clear() must wipe stale diagnostic view models (#36)";
+
+        File tmpCache = java.nio.file.Files.createTempDirectory("dc-csv-cache").toFile();
+        try {
+            byte[] csvBytes = liveLog.toCsvBytes();
+            assert RetainedDiagnostics.writePendingCsv(tmpCache, csvBytes);
+            byte[] readBack = RetainedDiagnostics.readPendingCsv(tmpCache);
+            assert readBack != null && Arrays.equals(csvBytes, readBack) : "Pending CSV cache round-trip failed";
+            RetainedDiagnostics.clearPendingCsv(tmpCache);
+            assert RetainedDiagnostics.readPendingCsv(tmpCache) == null;
+        } finally {
+            File[] files = tmpCache.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            tmpCache.delete();
+        }
+
+        System.out.println("All Phase 1, Phase 2, v1.1.2 (#15-#26) & v1.2.0 (#28-#38) checks passed");
     }
 
     private static String singleFrameFor(String rxId, String payload) {

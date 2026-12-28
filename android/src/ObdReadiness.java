@@ -8,6 +8,20 @@ import java.util.*;
  * freeze-frame snapshot replies. Strictly read-only.
  */
 final class ObdReadiness {
+    enum FreezeFrameState { NONE_STORED, PRESENT, UNAVAILABLE, DECLINED, INVALID }
+
+    static final class FreezeDtcReply {
+        final FreezeFrameState state;
+        final String dtc;
+        final String detail;
+
+        FreezeDtcReply(FreezeFrameState state, String dtc, String detail) {
+            this.state = state;
+            this.dtc = dtc == null ? "" : dtc;
+            this.detail = detail == null ? "" : detail;
+        }
+    }
+
     static final class Monitor {
         final String name;
         final boolean continuous;
@@ -39,12 +53,15 @@ final class ObdReadiness {
     static final class Report {
         final String timestamp;
         final String source;
+        final boolean statusAvailable;
         final boolean milOn;
         final int dtcCount;
         final boolean compression;
         final List<Monitor> monitors;
         final int readyCount;
         final int incompleteCount;
+        final FreezeFrameState freezeState;
+        final String freezeDetail;
         final String freezeDtc;
         final String freezeDtcDesc;
         final List<VehicleCheck.TelemetryItem> freezeItems;
@@ -52,10 +69,20 @@ final class ObdReadiness {
 
         Report(String timestamp, String source, MonitorStatus status,
                String freezeDtc, List<VehicleCheck.TelemetryItem> freezeItems) {
+            this(timestamp, source, status,
+                    (freezeDtc != null && !freezeDtc.isEmpty())
+                            ? new FreezeDtcReply(FreezeFrameState.PRESENT, freezeDtc, "")
+                            : new FreezeDtcReply(FreezeFrameState.NONE_STORED, "", "No freeze frame stored (confirmed 0000)."),
+                    freezeItems);
+        }
+
+        Report(String timestamp, String source, MonitorStatus status,
+               FreezeDtcReply freezeReply, List<VehicleCheck.TelemetryItem> freezeItems) {
             this.timestamp = timestamp == null ? "" : timestamp;
             this.source = source == null ? "" : source;
+            this.statusAvailable = status != null;
             this.milOn = status != null && status.milOn;
-            this.dtcCount = status == null ? 0 : status.dtcCount;
+            this.dtcCount = status == null ? -1 : status.dtcCount;
             this.compression = status != null && status.compression;
             this.monitors = status == null ? Collections.emptyList() : status.monitors;
             int ready = 0, inc = 0;
@@ -66,7 +93,12 @@ final class ObdReadiness {
             }
             this.readyCount = ready;
             this.incompleteCount = inc;
-            this.freezeDtc = freezeDtc == null ? "" : freezeDtc;
+            FreezeDtcReply fr = freezeReply == null
+                    ? new FreezeDtcReply(FreezeFrameState.UNAVAILABLE, "", "Freeze frame unavailable.")
+                    : freezeReply;
+            this.freezeState = fr.state;
+            this.freezeDetail = fr.detail;
+            this.freezeDtc = fr.state == FreezeFrameState.PRESENT ? fr.dtc : "";
             this.freezeDtcDesc = this.freezeDtc.isEmpty() ? "" : DtcCatalog.describe(this.freezeDtc);
             this.freezeItems = freezeItems == null ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(freezeItems));
@@ -74,6 +106,9 @@ final class ObdReadiness {
         }
 
         String headline() {
+            if (!statusAvailable) {
+                return "Readiness status unavailable";
+            }
             String mil = milOn ? "MIL ON" : "MIL off";
             String mon = incompleteCount == 0
                     ? readyCount + " monitors ready"
@@ -81,16 +116,32 @@ final class ObdReadiness {
             return mil + " · " + mon;
         }
 
+        String freezeHeadline() {
+            switch (freezeState) {
+                case PRESENT: return "Freeze frame: " + freezeDtc;
+                case NONE_STORED: return "No freeze frame stored";
+                case DECLINED: return "Freeze frame declined";
+                case INVALID: return "Freeze frame reply invalid";
+                default: return "Freeze frame unavailable";
+            }
+        }
+
         private String formatText() {
             StringBuilder sb = new StringBuilder();
             sb.append("OBD-II Readiness & Freeze Frame · ").append(timestamp).append('\n');
-            sb.append("ECU ").append(source)
-              .append(" · ").append(compression ? "Compression ignition (Diesel)" : "Spark ignition (Petrol)").append('\n');
-            sb.append("MIL ").append(milOn ? "ON" : "off")
-              .append(" · Confirmed emissions DTCs: ").append(dtcCount).append('\n');
+            if (statusAvailable) {
+                sb.append("ECU ").append(source)
+                  .append(" · ").append(compression ? "Compression ignition (Diesel)" : "Spark ignition (Petrol)").append('\n');
+                sb.append("MIL ").append(milOn ? "ON" : "off")
+                  .append(" · Confirmed emissions DTCs: ").append(dtcCount).append('\n');
+            } else {
+                sb.append("ECU ").append(source)
+                  .append(" · Ignition type unknown (Mode 01 PID 01 unavailable)\n");
+                sb.append("MIL status unknown · Confirmed emissions DTCs: unknown\n");
+            }
 
             sb.append("\nEmissions readiness monitors\n");
-            if (monitors.isEmpty()) {
+            if (!statusAvailable || monitors.isEmpty()) {
                 sb.append("• Readiness status unavailable.\n");
             } else {
                 for (Monitor m : monitors) {
@@ -102,9 +153,7 @@ final class ObdReadiness {
             }
 
             sb.append("\nFreeze Frame (Mode 02 · Frame 00)\n");
-            if (freezeDtc.isEmpty()) {
-                sb.append("No freeze frame stored.\n");
-            } else {
+            if (freezeState == FreezeFrameState.PRESENT && !freezeDtc.isEmpty()) {
                 sb.append("Trigger DTC  ").append(freezeDtc).append(" — ").append(freezeDtcDesc).append('\n');
                 if (freezeItems.isEmpty()) {
                     sb.append("No additional freeze-frame sensor PIDs returned.\n");
@@ -113,6 +162,10 @@ final class ObdReadiness {
                         sb.append(item.label).append("  ").append(item.value).append('\n');
                     }
                 }
+            } else if (freezeState == FreezeFrameState.NONE_STORED) {
+                sb.append("No freeze frame stored (confirmed 0000).\n");
+            } else {
+                sb.append(freezeDetail.isEmpty() ? "Freeze frame status unavailable." : freezeDetail).append('\n');
             }
             return sb.toString().trim();
         }
@@ -173,6 +226,59 @@ final class ObdReadiness {
         boolean avail = (availMask & flag) != 0;
         boolean complete = (incMask & flag) == 0;
         list.add(new Monitor(name, false, avail, complete));
+    }
+
+    /**
+     * Parses Mode 02 PID 02 Frame 00 (freeze-frame trigger DTC) reply, distinguishing:
+     * confirmed 0000 (NONE_STORED), non-zero trigger DTC (PRESENT), NO DATA (UNAVAILABLE),
+     * negative response 7F02xx (DECLINED), and malformed/unexpected replies (INVALID) (#30).
+     */
+    static FreezeDtcReply parseFreezeDtcReply(String reply, String source) {
+        if (reply == null || source == null) {
+            return new FreezeDtcReply(FreezeFrameState.UNAVAILABLE, "", "Freeze frame unavailable.");
+        }
+        String command = "020200";
+        String expectedPrefix = "05420200";
+        boolean sawOtherData = false;
+        String declinedHex = null;
+        for (String line : reply.toUpperCase(Locale.ROOT).split("[\\r\\n]+")) {
+            String s = line.replaceAll("\\s+", "");
+            if (s.startsWith(command)) s = s.substring(command.length());
+            if (s.startsWith("SEARCHING...")) s = s.substring(12);
+            if (s.isEmpty() || s.equals("NODATA")) continue;
+            if (!s.matches("7E[89A-F][0-9A-F]+")) {
+                sawOtherData = true;
+                continue;
+            }
+            String ecu = s.substring(0, 3);
+            if (!ecu.equals(source)) continue;
+            String hex = s.substring(3);
+            if (hex.length() == 17 && hex.startsWith("8")) hex = hex.substring(1);
+            if (hex.startsWith("037F02") && hex.length() >= 8) {
+                declinedHex = hex.substring(2, 8);
+                continue;
+            }
+            if ((hex.length() == 12 || hex.length() == 16) && hex.startsWith(expectedPrefix)) {
+                String dtcRaw = hex.substring(8, 12);
+                String dtc = decodeFreezeDtc(dtcRaw);
+                if (dtc.isEmpty()) {
+                    return new FreezeDtcReply(FreezeFrameState.NONE_STORED, "",
+                            "No freeze frame stored (confirmed 0000).");
+                }
+                return new FreezeDtcReply(FreezeFrameState.PRESENT, dtc, "");
+            }
+            sawOtherData = true;
+        }
+        if (declinedHex != null) {
+            return new FreezeDtcReply(FreezeFrameState.DECLINED, "",
+                    "ECU " + source + " declined Mode 02 freeze frame request (" + declinedHex + ").");
+        }
+        if (sawOtherData) {
+            return new FreezeDtcReply(FreezeFrameState.INVALID, "",
+                    "Incomplete or unexpected Mode 02 freeze frame reply from ECU " + source + ".");
+        }
+        return new FreezeDtcReply(FreezeFrameState.UNAVAILABLE, "",
+                "Freeze frame unavailable (no reply from ECU " + source + ").");
     }
 
     /**

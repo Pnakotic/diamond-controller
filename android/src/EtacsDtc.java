@@ -14,25 +14,50 @@ final class EtacsDtc {
         final String stateLabel;
         final String description;
         final boolean codingRelated;
+        final int failureTypeByte;
+        final String rawCodeHex;
+        final String failureTypeDesc;
 
         Entry(String code, boolean active, int status) {
-            this(code, active, status, active ? "active" : "stored");
+            this(code, active, status, active ? "active" : "stored", -1, "");
         }
 
         Entry(String code, boolean active, int status, String stateLabel) {
+            this(code, active, status, stateLabel, -1, "");
+        }
+
+        Entry(String code, boolean active, int status, String stateLabel,
+              int failureTypeByte, String rawCodeHex) {
             this.code = code;
             this.active = active;
             this.status = status;
             this.stateLabel = stateLabel == null ? (active ? "active" : "stored") : stateLabel;
             this.description = DtcCatalog.describe(code);
             this.codingRelated = DtcCatalog.isCodingRelated(code);
+            this.failureTypeByte = failureTypeByte;
+            this.rawCodeHex = rawCodeHex == null ? "" : rawCodeHex.toUpperCase(Locale.ROOT);
+            this.failureTypeDesc = failureTypeByte >= 0 ? describeFtb(failureTypeByte) : "";
+        }
+
+        String displayCode() {
+            return failureTypeByte >= 0
+                    ? String.format(Locale.ROOT, "%s-%02X", code, failureTypeByte)
+                    : code;
+        }
+
+        String fullDescription() {
+            if (failureTypeByte > 0 && !failureTypeDesc.isEmpty()) {
+                return description + " · " + failureTypeDesc;
+            }
+            return description;
         }
 
         String formatLine() {
-            StringBuilder sb = new StringBuilder(code);
+            StringBuilder sb = new StringBuilder(displayCode());
+            if (!rawCodeHex.isEmpty()) sb.append(" [").append(rawCodeHex).append(']');
             sb.append(" (").append(stateLabel);
             if (status >= 0) sb.append(String.format(Locale.ROOT, ", 0x%02X", status));
-            sb.append(") — ").append(description);
+            sb.append(") — ").append(fullDescription());
             if (codingRelated) sb.append(" [coding]");
             return sb.toString();
         }
@@ -93,6 +118,7 @@ final class EtacsDtc {
     /**
      * Decodes UDS Service 19 subfunction 02 (reportDTCByStatusMask) replies:
      * 59 02 <availabilityMask> [dtcHi dtcMid dtcLo status]* (4 bytes per DTC).
+     * Retains the full 3-byte identifier (rawCodeHex) and failure type byte (FTB) (#33).
      */
     static Result decodeUdsPayload(String hexPayload, String moduleName) {
         String label = (moduleName == null || moduleName.isEmpty()) ? "ECU" : moduleName;
@@ -117,15 +143,53 @@ final class EtacsDtc {
         for (int pos = 6; pos + 8 <= upper.length(); pos += 8) {
             int b1 = Integer.parseInt(upper.substring(pos, pos + 2), 16);
             int b2 = Integer.parseInt(upper.substring(pos + 2, pos + 4), 16);
-            // pos+4..pos+6 is UDS failure type byte (FTB)
+            int ftb = Integer.parseInt(upper.substring(pos + 4, pos + 6), 16);
             int status = Integer.parseInt(upper.substring(pos + 6, pos + 8), 16);
-            if ((b1 == 0xFF && b2 == 0xFF) || (b1 == 0x00 && b2 == 0x00)) continue;
+            if ((b1 == 0xFF && b2 == 0xFF && ftb == 0xFF)
+                    || (b1 == 0x00 && b2 == 0x00 && ftb == 0x00)) continue;
             String code = formatCode(b1, b2);
+            String rawHex = upper.substring(pos, pos + 6);
             boolean active = (status & 0x01) != 0;
             String state = active ? "active" : ((status & 0x04) != 0 ? "pending" : "stored");
-            list.add(new Entry(code, active, status, state));
+            list.add(new Entry(code, active, status, state, ftb, rawHex));
         }
         return formatResult(label, list);
+    }
+
+    /**
+     * Standard ISO 15031-6 / SAE J2012-DA failure type byte (FTB) labels for UDS 3-byte DTCs.
+     */
+    static String describeFtb(int ftb) {
+        switch (ftb & 0xFF) {
+            case 0x00: return "No subtype information (FTB 0x00)";
+            case 0x01: return "General electrical failure (FTB 0x01)";
+            case 0x02: return "General signal failure (FTB 0x02)";
+            case 0x04: return "System internal failure (FTB 0x04)";
+            case 0x07: return "Mechanical failure (FTB 0x07)";
+            case 0x08: return "Bus signal / message failure (FTB 0x08)";
+            case 0x09: return "Component failure (FTB 0x09)";
+            case 0x11: return "Circuit short to ground (FTB 0x11)";
+            case 0x12: return "Circuit short to battery (FTB 0x12)";
+            case 0x13: return "Circuit open (FTB 0x13)";
+            case 0x14: return "Circuit short to ground or open (FTB 0x14)";
+            case 0x15: return "Circuit short to battery or open (FTB 0x15)";
+            case 0x16: return "Circuit voltage below threshold (FTB 0x16)";
+            case 0x17: return "Circuit voltage above threshold (FTB 0x17)";
+            case 0x18: return "Circuit current below threshold (FTB 0x18)";
+            case 0x19: return "Circuit current above threshold (FTB 0x19)";
+            case 0x1C: return "Circuit voltage out of range (FTB 0x1C)";
+            case 0x29: return "Signal invalid (FTB 0x29)";
+            case 0x2F: return "Signal erratic (FTB 0x2F)";
+            case 0x49: return "Internal electronic failure (FTB 0x49)";
+            case 0x54: return "Missing calibration (FTB 0x54)";
+            case 0x55: return "Not configured (FTB 0x55)";
+            case 0x62: return "Signal compare failure (FTB 0x62)";
+            case 0x64: return "Signal plausibility failure (FTB 0x64)";
+            case 0x71: return "Actuator stuck (FTB 0x71)";
+            case 0x87: return "Missing message (FTB 0x87)";
+            case 0x88: return "Bus off (FTB 0x88)";
+            default: return String.format(Locale.ROOT, "Failure subtype FTB 0x%02X", ftb & 0xFF);
+        }
     }
 
     private static Result formatResult(String label, List<Entry> list) {

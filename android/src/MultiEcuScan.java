@@ -10,7 +10,7 @@ import java.util.*;
  * and always closes any opened diagnostic session before moving on.
  */
 final class MultiEcuScan {
-    enum Status { OK, FAULT, NO_REPLY, ERROR }
+    enum Status { OK, FAULT, NO_REPLY, ERROR, SETUP_ERROR }
 
     static final class ModuleSpec {
         final String name;
@@ -53,8 +53,12 @@ final class MultiEcuScan {
                     : Collections.unmodifiableList(new ArrayList<>(dtcs));
         }
 
+        /**
+         * Returns true only when an actual CAN/OBD response was observed from this module (#29).
+         * Adapter setup failures (SETUP_ERROR) and silent modules (NO_REPLY) are never counted as responding.
+         */
         boolean responded() {
-            return status != Status.NO_REPLY;
+            return status == Status.OK || status == Status.FAULT || status == Status.ERROR;
         }
 
         boolean hasCodingDtcs() {
@@ -70,33 +74,63 @@ final class MultiEcuScan {
         final List<ModuleResult> modules;
         final int respondedCount;
         final int faultModuleCount;
+        final int unscannedCount;
+        final int errorCount;
         final int totalDtcs;
         final boolean hasCodingDtcs;
+        final boolean interrupted;
+        final String interruptedReason;
+        final boolean incomplete;
         final String text;
 
         Report(String timestamp, List<ModuleResult> modules) {
+            this(timestamp, modules, false, "");
+        }
+
+        Report(String timestamp, List<ModuleResult> modules, boolean interrupted, String interruptedReason) {
             this.timestamp = timestamp == null ? "" : timestamp;
             this.modules = Collections.unmodifiableList(new ArrayList<>(modules));
+            this.interrupted = interrupted;
+            this.interruptedReason = interruptedReason == null ? "" : interruptedReason;
             int responded = 0;
             int faultMods = 0;
+            int unscanned = 0;
+            int errors = 0;
             int total = 0;
             boolean coding = false;
             for (ModuleResult m : this.modules) {
                 if (m.responded()) responded++;
                 if (m.status == Status.FAULT) faultMods++;
+                if (m.status == Status.SETUP_ERROR) unscanned++;
+                if (m.status == Status.ERROR) errors++;
                 total += m.dtcs.size();
                 if (m.hasCodingDtcs()) coding = true;
             }
             this.respondedCount = responded;
             this.faultModuleCount = faultMods;
+            this.unscannedCount = unscanned;
+            this.errorCount = errors;
             this.totalDtcs = total;
             this.hasCodingDtcs = coding;
-            this.text = formatReportText(this.timestamp, this.modules, responded, total, coding);
+            this.incomplete = interrupted || unscanned > 0 || errors > 0;
+            this.text = formatReportText(this.timestamp, this.modules, responded, unscanned, errors,
+                    total, coding, interrupted, this.interruptedReason);
         }
 
         String headline() {
-            return respondedCount + (respondedCount == 1 ? " ECU" : " ECUs") + " responded · "
-                    + totalDtcs + (totalDtcs == 1 ? " trouble code" : " trouble codes");
+            StringBuilder sb = new StringBuilder();
+            sb.append(respondedCount).append(respondedCount == 1 ? " ECU" : " ECUs").append(" responded · ")
+              .append(totalDtcs).append(totalDtcs == 1 ? " trouble code" : " trouble codes");
+            if (unscannedCount > 0) {
+                sb.append(" · ").append(unscannedCount).append(" unscanned");
+            }
+            if (errorCount > 0) {
+                sb.append(" · ").append(errorCount).append(errorCount == 1 ? " read error" : " read errors");
+            }
+            if (interrupted) {
+                sb.append(" · scan incomplete");
+            }
+            return sb.toString();
         }
     }
 
@@ -120,6 +154,7 @@ final class MultiEcuScan {
     private final Etacs.Exchange link;
     private final Etacs.Exchange cleanupLink;
     private final Probe.Display display;
+    private final List<ModuleResult> lastCompleted = new ArrayList<>();
 
     MultiEcuScan(Etacs.Exchange link, Etacs.Exchange cleanupLink, Probe.Display display) {
         this.link = link;
@@ -127,10 +162,14 @@ final class MultiEcuScan {
         this.display = display;
     }
 
+    Report partialReport(String timestamp, String reason) {
+        return new Report(timestamp, lastCompleted, true, reason);
+    }
+
     Report run(ModuleResult engineResult, String timestamp) throws IOException {
-        List<ModuleResult> results = new ArrayList<>();
+        lastCompleted.clear();
         if (engineResult != null) {
-            results.add(engineResult);
+            lastCompleted.add(engineResult);
         }
 
         // Allow long ISO-TP frames when supported by the adapter.
@@ -139,12 +178,12 @@ final class MultiEcuScan {
         int totalSteps = MODULES.size();
         for (int i = 0; i < totalSteps; i++) {
             ModuleSpec spec = MODULES.get(i);
-            publishProgress(results, i + 1, totalSteps, spec.name);
+            publishProgress(lastCompleted, i + 1, totalSteps, spec.name);
             ModuleResult mod = scanModule(spec);
-            results.add(mod);
+            lastCompleted.add(mod);
         }
 
-        Report report = new Report(timestamp, results);
+        Report report = new Report(timestamp, lastCompleted);
         display.update(report.text);
         return report;
     }
@@ -164,17 +203,19 @@ final class MultiEcuScan {
         String activeRx = spec.rxId;
 
         if (!configureChannel(activeTx, activeRx, true)) {
-            return new ModuleResult(spec.name, activeTx, activeRx, Status.ERROR,
-                    "", "Adapter rejected CAN header/filter setup.", Collections.emptyList());
+            return new ModuleResult(spec.name, activeTx, activeRx, Status.SETUP_ERROR,
+                    "", "Adapter rejected CAN header/filter setup (not scanned).", Collections.emptyList());
         }
 
         String sessionReply = queryIsoTp(link, activeRx, "1092");
         if (sessionReply == null && spec.altTxId != null && spec.altRxId != null) {
             activeTx = spec.altTxId;
             activeRx = spec.altRxId;
-            if (configureChannel(activeTx, activeRx, true)) {
-                sessionReply = queryIsoTp(link, activeRx, "1092");
+            if (!configureChannel(activeTx, activeRx, true)) {
+                return new ModuleResult(spec.name, activeTx, activeRx, Status.SETUP_ERROR,
+                        "", "Adapter rejected alternate CAN header/filter setup (not scanned).", Collections.emptyList());
             }
+            sessionReply = queryIsoTp(link, activeRx, "1092");
         }
 
         boolean openedKwp = false;
@@ -203,16 +244,8 @@ final class MultiEcuScan {
             // Switch to full timeout for multi-frame ID and DTC reads.
             link.query("ATSTFF");
 
-            String partNumber = "";
-            String idReply = queryIsoTp(link, activeRx, "1A87");
-            if (idReply != null && idReply.startsWith("5A87")) {
-                partNumber = extractPartNumber(idReply);
-            } else if (idReply != null && idReply.startsWith("7F1A")) {
-                String udsId = queryIsoTp(link, activeRx, "22F187");
-                if (udsId != null && udsId.startsWith("62F187")) {
-                    partNumber = extractPartNumber(udsId);
-                }
-            }
+            // Prefer UDS 22 F1 87 when a UDS session was opened; otherwise try KWP 1A 87 with bounded fallback to 22 F1 87 (#34).
+            String partNumber = readModulePartNumber(activeRx, openedUds);
 
             EtacsDtc.Result dtcResult = null;
             String protocol = openedUds ? "UDS" : "KWP2000";
@@ -221,14 +254,16 @@ final class MultiEcuScan {
                 String kwpDtc = queryIsoTp(link, activeRx, "1800FF00");
                 if (kwpDtc != null && kwpDtc.startsWith("58")) {
                     dtcResult = EtacsDtc.decodePayload(kwpDtc, spec.name);
-                } else if (kwpDtc != null && kwpDtc.startsWith("7F18")) {
+                } else if (kwpDtc == null || kwpDtc.startsWith("7F18")) {
                     // Fallback to UDS ReadDTCInformation (19 02 FF).
                     String udsDtc = queryIsoTp(link, activeRx, "1902FF");
                     if (udsDtc != null && udsDtc.startsWith("5902")) {
                         protocol = "UDS";
                         dtcResult = EtacsDtc.decodeUdsPayload(udsDtc, spec.name);
-                    } else {
+                    } else if (kwpDtc != null) {
                         dtcResult = EtacsDtc.decodePayload(kwpDtc, spec.name);
+                    } else if (udsDtc != null) {
+                        dtcResult = EtacsDtc.decodeUdsPayload(udsDtc, spec.name);
                     }
                 }
             } else {
@@ -266,6 +301,31 @@ final class MultiEcuScan {
                 closeSessionQuietly(activeRx, "1001");
             }
         }
+    }
+
+    private String readModulePartNumber(String rxId, boolean preferUds) throws IOException {
+        if (preferUds) {
+            String udsId = queryIsoTp(link, rxId, "22F187");
+            if (udsId != null && udsId.startsWith("62F187")) {
+                return extractPartNumber(udsId);
+            }
+            String kwpId = queryIsoTp(link, rxId, "1A87");
+            if (kwpId != null && kwpId.startsWith("5A87")) {
+                return extractPartNumber(kwpId);
+            }
+            return "";
+        }
+        String idReply = queryIsoTp(link, rxId, "1A87");
+        if (idReply != null && idReply.startsWith("5A87")) {
+            return extractPartNumber(idReply);
+        }
+        if (idReply == null || idReply.startsWith("7F1A")) {
+            String udsId = queryIsoTp(link, rxId, "22F187");
+            if (udsId != null && udsId.startsWith("62F187")) {
+                return extractPartNumber(udsId);
+            }
+        }
+        return "";
     }
 
     private boolean configureChannel(String txId, String rxId, boolean fastTimeout) throws IOException {
@@ -361,6 +421,9 @@ final class MultiEcuScan {
             case NO_REPLY:
                 sb.append("No reply");
                 break;
+            case SETUP_ERROR:
+                sb.append("UNSCANNED (adapter setup failed)");
+                break;
             case ERROR:
                 sb.append("Responded (read error)");
                 break;
@@ -369,11 +432,19 @@ final class MultiEcuScan {
     }
 
     private static String formatReportText(String timestamp, List<ModuleResult> modules,
-                                           int responded, int totalDtcs, boolean hasCodingDtcs) {
+                                           int responded, int unscanned, int errors, int totalDtcs,
+                                           boolean hasCodingDtcs, boolean interrupted, String interruptedReason) {
         StringBuilder sb = new StringBuilder();
         sb.append("Multi-ECU Health Scan (read-only) · ").append(timestamp).append('\n');
         sb.append(responded).append(responded == 1 ? " ECU" : " ECUs").append(" responded · ")
-          .append(totalDtcs).append(totalDtcs == 1 ? " trouble code" : " trouble codes").append('\n');
+          .append(totalDtcs).append(totalDtcs == 1 ? " trouble code" : " trouble codes");
+        if (unscanned > 0) sb.append(" · ").append(unscanned).append(" unscanned");
+        if (errors > 0) sb.append(" · ").append(errors).append(errors == 1 ? " read error" : " read errors");
+        if (interrupted) sb.append(" · INCOMPLETE");
+        sb.append('\n');
+        if (interrupted && !interruptedReason.isEmpty()) {
+            sb.append("Incomplete scan: ").append(interruptedReason).append('\n');
+        }
         if (hasCodingDtcs) {
             sb.append("Note: [coding] marks trouble codes commonly seen after ETACS Variant coding changes.\n");
         }
@@ -382,7 +453,7 @@ final class MultiEcuScan {
         for (ModuleResult m : modules) {
             if (!m.responded()) continue;
             sb.append("• ").append(formatModuleLine(m)).append('\n');
-            if (!m.detail.isEmpty() && m.status != Status.FAULT) {
+            if (!m.detail.isEmpty()) {
                 sb.append("    ").append(m.detail).append('\n');
             }
             for (EtacsDtc.Entry dtc : m.dtcs) {
@@ -390,10 +461,20 @@ final class MultiEcuScan {
             }
         }
 
+        List<ModuleResult> setupFailed = new ArrayList<>();
         List<String> absent = new ArrayList<>();
         for (ModuleResult m : modules) {
-            if (!m.responded()) {
+            if (m.status == Status.SETUP_ERROR) {
+                setupFailed.add(m);
+            } else if (m.status == Status.NO_REPLY) {
                 absent.add(m.name + " (" + m.txId + "→" + m.rxId + ")");
+            }
+        }
+        if (!setupFailed.isEmpty()) {
+            sb.append("\nUnscanned modules (adapter setup failed)\n");
+            for (ModuleResult m : setupFailed) {
+                sb.append("• ").append(m.name).append(" (").append(m.txId).append("→").append(m.rxId)
+                  .append(") — ").append(m.detail).append('\n');
             }
         }
         if (!absent.isEmpty()) {

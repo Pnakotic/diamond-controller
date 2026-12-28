@@ -254,11 +254,10 @@ final class VehicleCheck {
                 monStatus = ObdReadiness.decodeMonitors(monRaw);
             }
         }
-        String freezeDtcRaw = ObdReadiness.parseMode02Reply(query("020200"), source, "02", 2);
-        String freezeDtc = ObdReadiness.decodeFreezeDtc(freezeDtcRaw);
+        ObdReadiness.FreezeDtcReply freezeReply = ObdReadiness.parseFreezeDtcReply(query("020200"), source);
         List<TelemetryItem> freezeItems = new ArrayList<>();
-        if (!freezeDtc.isEmpty()) {
-            publish("Freeze frame triggered by " + freezeDtc + " · reading frozen sensors…");
+        if (freezeReply.state == ObdReadiness.FreezeFrameState.PRESENT && !freezeReply.dtc.isEmpty()) {
+            publish("Freeze frame triggered by " + freezeReply.dtc + " · reading frozen sensors…");
             Integer mapKpa = null, baroKpa = null;
             boolean boostAdded = false;
             for (Parameter p : ObdReadiness.FREEZE_PIDS) {
@@ -276,11 +275,111 @@ final class VehicleCheck {
                 }
             }
         }
-        readinessReport = new ObdReadiness.Report(ts, source, monStatus, freezeDtc, freezeItems);
+        readinessReport = new ObdReadiness.Report(ts, source, monStatus, freezeReply, freezeItems);
         publish(readinessReport.text);
-        if (monStatus == null) return "Readiness status unavailable from ECU " + source + ".";
-        String freezeSuffix = freezeDtc.isEmpty() ? " No freeze frame." : " Freeze frame: " + freezeDtc + ".";
-        return readinessReport.headline() + "." + freezeSuffix;
+        if (monStatus == null) {
+            return "Readiness status unavailable from ECU " + source + ". " + readinessReport.freezeHeadline() + ".";
+        }
+        return readinessReport.headline() + ". " + readinessReport.freezeHeadline() + ".";
+    }
+
+    private MultiEcuScan.ModuleResult buildEngineDtcResult(
+            String monitorDetail, StoredCodes.Result stored,
+            StoredCodes.Result pending, StoredCodes.Result permanent) {
+        List<EtacsDtc.Entry> all = new ArrayList<>();
+        all.addAll(stored.entries);
+        all.addAll(pending.entries);
+        all.addAll(permanent.entries);
+        lastObdDtcs = Collections.unmodifiableList(all);
+
+        boolean anyFailed = stored.failed() || pending.failed() || permanent.failed();
+        MultiEcuScan.Status status;
+        if (!all.isEmpty()) {
+            status = MultiEcuScan.Status.FAULT;
+        } else if (anyFailed) {
+            status = MultiEcuScan.Status.ERROR;
+        } else {
+            status = MultiEcuScan.Status.OK;
+        }
+
+        StringBuilder detail = new StringBuilder();
+        if (monitorDetail != null && !monitorDetail.isEmpty()) detail.append(monitorDetail);
+
+        String modeSummary = summarizeObdModes(stored, pending, permanent, all.isEmpty());
+        if (!modeSummary.isEmpty()) {
+            if (detail.length() > 0) detail.append(" · ");
+            detail.append(modeSummary);
+        }
+        return new MultiEcuScan.ModuleResult(
+                "Engine ECU (OBD-II)", "7E0", source, status, "", detail.toString(), all);
+    }
+
+    private static String summarizeObdModes(StoredCodes.Result stored,
+                                            StoredCodes.Result pending,
+                                            StoredCodes.Result permanent,
+                                            boolean noneFound) {
+        List<String> failedModes = new ArrayList<>();
+        if (stored.failed()) failedModes.add("stored invalid");
+        if (pending.failed()) failedModes.add("pending invalid");
+        if (permanent.failed()) failedModes.add("permanent invalid");
+
+        List<String> nonConfirmed = new ArrayList<>();
+        if (pending.state == StoredCodes.State.UNSUPPORTED) nonConfirmed.add("pending unsupported");
+        else if (pending.state == StoredCodes.State.UNAVAILABLE) nonConfirmed.add("pending unavailable");
+        if (permanent.state == StoredCodes.State.UNSUPPORTED) nonConfirmed.add("permanent unsupported");
+        else if (permanent.state == StoredCodes.State.UNAVAILABLE) nonConfirmed.add("permanent unavailable");
+
+        if (!failedModes.isEmpty()) {
+            StringBuilder sb = new StringBuilder("Partial OBD coverage: ");
+            sb.append(joinComma(failedModes));
+            if (!nonConfirmed.isEmpty()) sb.append(", ").append(joinComma(nonConfirmed));
+            if (!noneFound) {
+                sb.append(" · decoded ")
+                  .append(stored.entries.size()).append(" stored, ")
+                  .append(pending.entries.size()).append(" pending, ")
+                  .append(permanent.entries.size()).append(" permanent");
+            }
+            return sb.toString();
+        }
+
+        if (noneFound) {
+            List<String> confirmed = new ArrayList<>();
+            if (stored.confirmed()) confirmed.add("stored");
+            if (pending.confirmed()) confirmed.add("pending");
+            if (permanent.confirmed()) confirmed.add("permanent");
+            String base;
+            if (confirmed.size() == 3) {
+                base = "No stored, pending, or permanent codes";
+            } else if (confirmed.size() == 2) {
+                base = "No " + confirmed.get(0) + " or " + confirmed.get(1) + " codes";
+            } else if (confirmed.size() == 1) {
+                base = "No " + confirmed.get(0) + " codes";
+            } else {
+                base = "OBD trouble code status unconfirmed";
+            }
+            if (!nonConfirmed.isEmpty()) {
+                base += " (" + joinComma(nonConfirmed) + ")";
+            }
+            return base;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(stored.entries.size()).append(" stored, ")
+          .append(pending.entries.size()).append(" pending, ")
+          .append(permanent.entries.size()).append(" permanent");
+        if (!nonConfirmed.isEmpty()) {
+            sb.append(" (").append(joinComma(nonConfirmed)).append(')');
+        }
+        return sb.toString();
+    }
+
+    private static String joinComma(List<String> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(items.get(i));
+        }
+        return sb.toString();
     }
 
     private MultiEcuScan.ModuleResult queryEngineModule(BitSet first) throws IOException {
@@ -296,38 +395,7 @@ final class VehicleCheck {
         StoredCodes.Result stored = StoredCodes.decodeMode(query("03"), source, "03");
         StoredCodes.Result pending = StoredCodes.decodeMode(query("07"), source, "07");
         StoredCodes.Result permanent = StoredCodes.decodeMode(query("0A"), source, "0A");
-
-        List<EtacsDtc.Entry> all = new ArrayList<>();
-        all.addAll(stored.entries);
-        all.addAll(pending.entries);
-        all.addAll(permanent.entries);
-        lastObdDtcs = Collections.unmodifiableList(all);
-
-        MultiEcuScan.Status status;
-        if (!stored.ok) {
-            status = MultiEcuScan.Status.ERROR;
-        } else if (!all.isEmpty()) {
-            status = MultiEcuScan.Status.FAULT;
-        } else {
-            status = MultiEcuScan.Status.OK;
-        }
-
-        StringBuilder detail = new StringBuilder();
-        if (!monitorDetail.isEmpty()) detail.append(monitorDetail);
-        if (!stored.ok) {
-            if (detail.length() > 0) detail.append(" · ");
-            detail.append(stored.summary);
-        } else if (all.isEmpty()) {
-            if (detail.length() > 0) detail.append(" · ");
-            detail.append("No stored, pending, or permanent codes");
-        } else {
-            if (detail.length() > 0) detail.append(" · ");
-            detail.append(stored.entries.size()).append(" stored, ")
-                  .append(pending.entries.size()).append(" pending, ")
-                  .append(permanent.entries.size()).append(" permanent");
-        }
-        return new MultiEcuScan.ModuleResult(
-                "Engine ECU (OBD-II)", "7E0", source, status, "", detail.toString(), all);
+        return buildEngineDtcResult(monitorDetail, stored, pending, permanent);
     }
 
     private String readObdCodes(BitSet first) throws IOException {
@@ -345,20 +413,8 @@ final class VehicleCheck {
         StoredCodes.Result pending = StoredCodes.decodeMode(query("07"), source, "07");
         StoredCodes.Result permanent = StoredCodes.decodeMode(query("0A"), source, "0A");
 
-        List<EtacsDtc.Entry> all = new ArrayList<>();
-        all.addAll(stored.entries);
-        all.addAll(pending.entries);
-        all.addAll(permanent.entries);
-        lastObdDtcs = Collections.unmodifiableList(all);
-
-        MultiEcuScan.Status status = !stored.ok
-                ? MultiEcuScan.Status.ERROR
-                : (all.isEmpty() ? MultiEcuScan.Status.OK : MultiEcuScan.Status.FAULT);
-        String detail = monitorLine.isEmpty()
-                ? (stored.ok ? "OBD-II Mode 03 / 07 / 0A" : stored.summary)
-                : monitorLine.replace("Engine monitor  ", "");
-        MultiEcuScan.ModuleResult engine = new MultiEcuScan.ModuleResult(
-                "Engine ECU (OBD-II)", "7E0", source, status, "", detail, all);
+        String monShort = monitorLine.isEmpty() ? "" : monitorLine.replace("Engine monitor  ", "");
+        MultiEcuScan.ModuleResult engine = buildEngineDtcResult(monShort, stored, pending, permanent);
         healthReport = new MultiEcuScan.Report(ts, Collections.singletonList(engine));
 
         StringBuilder report = new StringBuilder("OBD-II trouble codes · ").append(ts);
@@ -368,10 +424,30 @@ final class VehicleCheck {
         report.append("\n\n").append(permanent.summary);
         publish(report.toString());
 
-        if (!stored.ok) return "Stored codes unavailable.";
-        if (all.isEmpty()) return "Code check complete. No trouble codes reported. Nothing cleared.";
-        return "Code check complete. " + all.size()
-                + (all.size() == 1 ? " trouble code" : " trouble codes") + " found. Nothing cleared.";
+        boolean anyFailed = stored.failed() || pending.failed() || permanent.failed();
+        if (!stored.ok && lastObdDtcs.isEmpty()) {
+            return "Stored codes unavailable.";
+        }
+        if (anyFailed) {
+            List<String> bad = new ArrayList<>();
+            if (stored.failed()) bad.add("Mode 03");
+            if (pending.failed()) bad.add("Mode 07");
+            if (permanent.failed()) bad.add("Mode 0A");
+            if (lastObdDtcs.isEmpty()) {
+                return "Incomplete code check: invalid or declined reply for " + joinComma(bad) + ". Nothing cleared.";
+            }
+            return "Partial code check: " + lastObdDtcs.size()
+                    + (lastObdDtcs.size() == 1 ? " trouble code" : " trouble codes")
+                    + " found (" + joinComma(bad) + " failed). Nothing cleared.";
+        }
+        if (lastObdDtcs.isEmpty()) {
+            if (pending.confirmed() && permanent.confirmed()) {
+                return "Code check complete. No stored, pending, or permanent trouble codes reported. Nothing cleared.";
+            }
+            return "Code check complete. " + summarizeObdModes(stored, pending, permanent, true) + ". Nothing cleared.";
+        }
+        return "Code check complete. " + lastObdDtcs.size()
+                + (lastObdDtcs.size() == 1 ? " trouble code" : " trouble codes") + " found. Nothing cleared.";
     }
 
     private String runHealthScan(BitSet first) throws IOException {
@@ -386,7 +462,19 @@ final class VehicleCheck {
         publish("Reading Engine ECU (OBD-II Mode 03 / 07 / 0A)…");
         MultiEcuScan.ModuleResult engine = queryEngineModule(first);
         MultiEcuScan scanner = new MultiEcuScan(this::query, this::queryCleanup, this::publish);
-        healthReport = scanner.run(engine, ts);
+        try {
+            healthReport = scanner.run(engine, ts);
+        } catch (IOException e) {
+            if (cancel.cancelled()) throw e;
+            // Preserve all already-scanned ECU results and clearly mark incomplete coverage (#32).
+            String reason = "Interrupted or invalid reply at " + current + ".";
+            healthReport = scanner.partialReport(ts, reason);
+            publish(healthReport.text);
+            return healthReport.headline() + ". " + reason + " Reconnect and retry.";
+        }
+        if (healthReport.incomplete) {
+            return healthReport.headline() + ". Incomplete coverage — some modules could not be scanned or read.";
+        }
         return healthReport.headline() + ". Read-only scan complete.";
     }
 

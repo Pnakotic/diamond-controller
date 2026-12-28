@@ -3,18 +3,25 @@ package app.asx.adaptercheck;
 import java.util.*;
 
 final class StoredCodes {
+    enum State { OK, UNSUPPORTED, UNAVAILABLE, INVALID }
+
     static final class Result {
         final boolean ok;
         final boolean unsupported;
+        final State state;
         final String summary;
         final List<EtacsDtc.Entry> entries;
 
-        Result(boolean ok, boolean unsupported, String summary, List<EtacsDtc.Entry> entries) {
+        Result(boolean ok, boolean unsupported, State state, String summary, List<EtacsDtc.Entry> entries) {
             this.ok = ok;
             this.unsupported = unsupported;
+            this.state = state;
             this.summary = summary;
             this.entries = Collections.unmodifiableList(entries);
         }
+
+        boolean confirmed() { return state == State.OK; }
+        boolean failed() { return state == State.INVALID; }
     }
 
     private StoredCodes() {}
@@ -24,7 +31,8 @@ final class StoredCodes {
     }
 
     /**
-     * Decodes OBD-II Mode 03 (stored / confirmed), Mode 07 (pending), or Mode 0A (permanent) DTC replies.
+     * Decodes OBD-II Mode 03 (stored / confirmed), Mode 07 (pending), or Mode 0A (permanent) DTC replies,
+     * distinguishing confirmed empty, unsupported, unavailable (NO DATA), and malformed responses (#31).
      */
     static Result decodeMode(String reply, String source, String modeHex) {
         String mode = modeHex == null ? "03" : modeHex.trim().toUpperCase(Locale.ROOT);
@@ -60,26 +68,34 @@ final class StoredCodes {
             if (hex == null) {
                 boolean optional = !"03".equals(mode);
                 String msg = optional
-                        ? "No " + emptyLabel + " reply from ECU " + source + " (mode " + mode + " unsupported or empty)."
+                        ? "No " + emptyLabel + " reply from ECU " + source + " (mode " + mode + " unavailable)."
                         : "No reply from ECU " + source + ". Stored codes unknown.";
-                return new Result(optional, optional, msg, Collections.emptyList());
+                return new Result(optional, optional, optional ? State.UNAVAILABLE : State.INVALID,
+                        msg, Collections.emptyList());
             }
             if (hex.startsWith("7F" + mode)) {
                 boolean optional = !"03".equals(mode);
+                boolean nrcUnsupported = hex.length() >= 6
+                        && (hex.endsWith("11") || hex.endsWith("12"));
+                if (optional && nrcUnsupported) {
+                    return new Result(true, true, State.UNSUPPORTED,
+                            "ECU " + source + " does not support mode " + mode + " (" + hex + ").",
+                            Collections.emptyList());
+                }
                 String msg = optional
-                        ? "ECU " + source + " does not support mode " + mode + " (" + hex + ")."
+                        ? "ECU " + source + " declined mode " + mode + " (" + hex + ")."
                         : "ECU declined the request. Stored codes unknown.";
-                return new Result(optional, optional, msg, Collections.emptyList());
+                return new Result(false, false, State.INVALID, msg, Collections.emptyList());
             }
             if (!hex.startsWith(positivePrefix) || hex.length() < 4) {
-                return new Result(false, false, invalid, Collections.emptyList());
+                return new Result(false, false, State.INVALID, invalid, Collections.emptyList());
             }
             int count = Integer.parseInt(hex.substring(2, 4), 16);
             if (hex.length() != 4 + 4 * count) {
-                return new Result(false, false, invalid, Collections.emptyList());
+                return new Result(false, false, State.INVALID, invalid, Collections.emptyList());
             }
             if (count == 0) {
-                return new Result(true, false,
+                return new Result(true, false, State.OK,
                         "No " + emptyLabel + " codes reported by ECU " + source + ".",
                         Collections.emptyList());
             }
@@ -87,15 +103,15 @@ final class StoredCodes {
             StringBuilder result = new StringBuilder(heading + " · " + count);
             for (int i = 4; i < hex.length(); i += 4) {
                 int raw = Integer.parseInt(hex.substring(i, i + 4), 16);
-                if (raw == 0) return new Result(false, false, invalid, Collections.emptyList());
+                if (raw == 0) return new Result(false, false, State.INVALID, invalid, Collections.emptyList());
                 String code = "" + "PCBU".charAt(raw >>> 14) + String.format(Locale.ROOT, "%04X", raw & 0x3fff);
                 EtacsDtc.Entry entry = new EtacsDtc.Entry(code, activeState, -1, stateLabel);
                 list.add(entry);
                 result.append('\n').append(entry.formatLine());
             }
-            return new Result(true, false, result.toString(), list);
+            return new Result(true, false, State.OK, result.toString(), list);
         } catch (IllegalArgumentException ex) {
-            return new Result(false, false, invalid, Collections.emptyList());
+            return new Result(false, false, State.INVALID, invalid, Collections.emptyList());
         }
     }
 }

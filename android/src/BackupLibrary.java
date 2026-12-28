@@ -67,12 +67,13 @@ final class BackupLibrary {
         }
 
         Etacs.Capture toCapture() {
+            String label = "Backup Library (" + fileName + ")" + (valid ? "" : " · inspection only");
             if (bank == EtacsCatalog.Bank.VARIANT) {
                 return new Etacs.Capture(part, "", -1, vin, codingBytes, null, null, null,
-                        "Backup Library (" + fileName + ")");
+                        label, valid, false);
             }
             return new Etacs.Capture(part, "", -1, vin, null, null, codingBytes, null,
-                    "Backup Library (" + fileName + ")");
+                    label, valid, false);
         }
     }
 
@@ -106,8 +107,50 @@ final class BackupLibrary {
     }
 
     /**
-     * Scans one or more local directories for valid .kon / .cuf files, deduplicates by
-     * filename+CRC, and sorts newest first.
+     * Mirrors a coding backup into a local library directory using a collision-safe filename derived
+     * from the full file content (including VIN, timestamp, part, and coding bytes) so same-named
+     * backups from different vehicles never overwrite each other (#35). Returns true only on success.
+     */
+    static boolean mirrorToDirectory(File dir, String originalName, byte[] data) {
+        if (dir == null || data == null || data.length == 0) return false;
+        String safeName = collisionSafeFileName(originalName, data);
+        try {
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            File target = new File(dir, safeName);
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+                out.write(data);
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    static String collisionSafeFileName(String originalName, byte[] data) {
+        String raw = (originalName == null || originalName.trim().isEmpty()) ? "backup.cuf" : originalName.trim();
+        String clean = raw.replace('/', '_').replace('\\', '_');
+        int dot = clean.lastIndexOf('.');
+        String stem = dot > 0 ? clean.substring(0, dot) : clean;
+        String ext = dot > 0 ? clean.substring(dot) : "";
+        String hash = shortContentHash(data);
+        if (stem.endsWith("-" + hash)) return clean;
+        return stem + "-" + hash + ext;
+    }
+
+    private static String shortContentHash(byte[] data) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
+            return String.format(Locale.ROOT, "%02x%02x%02x%02x",
+                    digest[0] & 0xFF, digest[1] & 0xFF, digest[2] & 0xFF, digest[3] & 0xFF);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return String.format(Locale.ROOT, "%08x", Arrays.hashCode(data));
+        }
+    }
+
+    /**
+     * Scans one or more local directories for valid .kon / .cuf files, deduplicates only
+     * genuinely equivalent backups (preserving distinct VINs, coding bytes, and timestamps),
+     * and sorts newest first using API 23-compatible Collections.sort (#28, #35).
      */
     static List<Entry> scanDirectories(File... dirs) {
         List<Entry> list = new ArrayList<>();
@@ -136,15 +179,25 @@ final class BackupLibrary {
         return list;
     }
 
+    /**
+     * Deduplication key covering bank, part, full vehicle VIN (internal only — never shown unmasked),
+     * embedded timestamp, integrity status, and exact coding bytes (#35).
+     */
     static String dedupeKey(Entry e) {
-        return e.bank + ":" + e.part + ":" + e.crc + ":" + e.fileName.toLowerCase(Locale.ROOT);
+        String vinNorm = e.vin == null ? "" : e.vin.trim().toUpperCase(Locale.ROOT);
+        String partNorm = e.part == null ? "" : e.part.trim().toUpperCase(Locale.ROOT);
+        return e.bank + "|" + partNorm + "|" + vinNorm + "|" + e.timestamp + "|"
+                + e.valid + "|" + e.crc + "|" + EtacsCatalog.toHex(e.codingBytes);
     }
 
     static void sortNewestFirst(List<Entry> entries) {
-        entries.sort((a, b) -> {
+        if (entries == null || entries.size() < 2) return;
+        Collections.sort(entries, (a, b) -> {
             int t = Long.compare(b.modifiedMs, a.modifiedMs);
             if (t != 0) return t;
-            return b.timestamp.compareTo(a.timestamp);
+            int ts = b.timestamp.compareTo(a.timestamp);
+            if (ts != 0) return ts;
+            return a.fileName.compareToIgnoreCase(b.fileName);
         });
     }
 
