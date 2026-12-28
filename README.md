@@ -1,6 +1,7 @@
 # Diamond Controller
 
 [![CI](https://github.com/Pnakotic/diamond-controller/actions/workflows/ci.yml/badge.svg)](https://github.com/Pnakotic/diamond-controller/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Pnakotic/diamond-controller?color=006857)](https://github.com/Pnakotic/diamond-controller/releases/latest)
 
 **Diamond Controller** is a lightweight, zero-dependency Android diagnostic and **ETACS Variant & Custom coding editor** for Mitsubishi ASX / RVR / Outlander Sport vehicles using the `8637A640`–`8637A647` ETACS family. It communicates directly over a standard **Bluetooth Classic (SPP) ELM327** adapter — no Windows laptop, proprietary dongle, or third-party cloud service required.
 
@@ -8,12 +9,43 @@ Verified end-to-end on a 2012 EUR LHD 4WD 1.8L DI-DC 6MT Mitsubishi ASX (`8637A6
 
 ---
 
+## App Preview
+
+### Dashboard (Light & Dark Mode)
+Compact, collapsible sections (*Diagnostics*, *ETACS Coding*, *Backups & Offline Tools*) with native Light / Dark / Auto themes and automatic last-adapter memory.
+
+![Diamond Controller Dashboard — Light and Dark Themes](docs/images/app-dashboard.png)
+
+### Complete Vehicle Inspection Report & ELM327 Adapter Bench
+One-tap 4-step stationary inspection with printable offline HTML5 export, Multi-ECU DTC hints, and a zero-bus-traffic ELM327 local capability & latency profiler.
+
+![Vehicle Inspection Report and ELM327 Local Capability Profiler](docs/images/app-inspection-bench.png)
+
+### 1.8L DI-DC Diesel & Turbo Live Dashboard & Drive-Cycle Readiness Assistant
+Live sparklines, `Min · Avg · Max` stats, monotonic sample-rate tracking, active DPF/boost/coolant/voltage threshold alerts, and real-time `Incomplete → Ready` monitor guidance.
+
+![1.8L DI-DC Diesel Live Telemetry and Emissions Drive-Cycle Readiness Assistant](docs/images/app-live-diesel.png)
+
+### ETACS Custom (40) & Variant (172) Coding Editor
+Searchable tap-to-edit setting cards, curated reversible presets, staged diff banners, `GEN2` hardware advisories, and fail-closed `.kon`/`.cuf` backup gates.
+
+![ETACS Custom and Variant Coding Editor](docs/images/app-etacs-editor.png)
+
+### Offline Browser Decoder & Comparator (`tools/compare.html`)
+Drag-and-drop `.kon`, `.cuf`, Diamond Controller reports, or raw hex completely offline with CRC-16/X25 verification, copy-match checks, and 172-field Variant / 40-field Custom diffs.
+
+![Offline Browser ETACS Decoder and Comparator](docs/images/offline-compare.png)
+
+*(All previews use synthetic data and masked VINs — never real vehicle backups.)*
+
+---
+
 ## Download & Requirements
 
-Download the latest CI-built APK and SHA-256 checksum from **[Releases (`v1.2.0`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
+Download the latest CI-built APK (~218 KB) and SHA-256 checksum from **[Releases (`v1.3.0`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
 
-- **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, lightweight zero-dependency native Java APK).
-- **Adapter**: Paired **Bluetooth Classic (SPP)** ELM327 v1.5 adapter supporting ISO 15765-4 CAN 11-bit / 500 kbit/s (`ATTP6`). *(BLE-only adapters are not supported.)*
+- **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, zero-dependency native Java APK).
+- **Adapter**: Paired **Bluetooth Classic (SPP)** ELM327 v1.5 adapter supporting ISO 15765-4 CAN 11-bit / 500 kbit/s (`ATTP6`). Use **Adapter bench test** inside the app to verify your adapter's local ISO-TP framing/flow-control commands before attempting ETACS writes. *(BLE-only adapters are not supported.)*
 - **Vehicle state**: Parked safely, parking brake ON, **ignition ON**, **engine OFF** (`0 RPM`, `0 km/h`), and battery voltage between **11.5 V and 15.5 V**.
 
 ---
@@ -41,58 +73,59 @@ Unsupported ETACS part numbers can still be identified (`Identify ETACS`) and ch
   - Variant writes pause CAN DTC storage (`85 02`), unlock KWP2000 SecurityAccess (`27 01`/`27 02`), preserve the live 4-byte trailer, re-enable DTC storage with cleanup retry, verify ETACS reboot (`11 01`) and post-reboot read-back, and prompt to restore your `.cuf` Custom backup afterward.
 - **Standard `.kon` & `.cuf` Backups, Backup Library, Direct Diff, Cherry-Pick & Offline Mode**:
   - Exports and imports standard 1,233-byte UTF-8 BOM Mitsubishi `.kon` (Variant) and `.cuf` (Custom) files with CRC-16/X25 (`0x8408`) verification, interoperable with MMCodingWriter / MUT Coding Mitsubishi. Damaged, blank-part, or unsupported-part files are strictly inspection-only (offline editing, export, cherry-picking, and restore are blocked).
-  - Built-in **Backup Library** automatically indexes saved and pre-write `.kon`/`.cuf` vehicle profiles (part number, masked VIN, timestamp, CRC status) for one-tap offline inspect, **direct Backup-to-Backup Diff** between any two `.kon` or `.cuf` files, diff against your current capture, or restore.
+  - Built-in **Backup Library** automatically indexes saved and pre-write `.kon`/`.cuf` vehicle profiles (part number, masked VIN, timestamp, CRC status) for one-tap offline inspect, **direct Backup-to-Backup Diff** between any two `.kon` or `.cuf` files (with Copy/Save strictly bound to the compared pair without leaking unrelated open editor captures), diff against your current capture, or restore.
   - **Interactive Backup Diff & Selective Setting Cherry-Pick**: Diffs your active Custom or Variant buffer against any verified same-part backup in the library, lets you selectively stage individual settings via a checklist, and skips non-applicable (`0x0F` / unknown) values automatically.
 - **Deeper Diagnostics & Workshop Suite (`v1.2.0` – `v1.3.0`)**:
-  - **One-Tap Complete Vehicle Inspection Report (HTML + Text)**: Runs a 4-step read-only stationary pass (Engine Snapshot → Emissions Readiness & Freeze Frame → Mode `09` ECU Info → Multi-ECU Health Scan) and exports a self-contained, offline, print-ready **HTML workshop report** (masked VIN, ECU inventory, DTC hints, readiness table, and sensor grid) alongside a plain-text report.
+  - **One-Tap Complete Vehicle Inspection Report (HTML + Text)**: Runs a 4-step read-only stationary pass (Engine Snapshot → Emissions Readiness & Freeze Frame → Mode `09` ECU Info → Multi-ECU Health Scan) with post-snapshot and pre-scan stationary rechecks, honest 4-step coverage tracking (excluding `"Unavailable"`/`"No data"` placeholders from measured sensor counts), and offline print-ready **HTML5 workshop report** export (masked VIN, ECU inventory, DTC hints, readiness table, freeze-frame status & frozen sensor values, and sensor grid).
   - **Multi-ECU Health Scan (read-only)**: Stationary scan across Engine OBD-II (`7E0 → 7E8`) plus up to 10 verified Mitsubishi ASX / GS-platform CAN modules (ETACS, Combination Meter, ABS/ASC, 4WD/AWC, KOS/WCM/Immo, EPS, OSS, AS&G, SAS, Transmission) with fast probing (`ATST32`), part-number read (`1A 87` / `22 F1 87`), KWP2000 `18 00 FF 00` + UDS `19 02 FF` fallback, and guaranteed session close (`10 81` / `10 01`).
   - **Per-Module Trouble Code Clear (stationary & voltage-gated)**: Clears DTCs on individual faulted modules directly from Health Scan cards — using physical Engine OBD-II addressing (`ATSH7E0`/`ATCRA7E8`, Mode `04`, never broadcast to TCM) or module-specific UDS (`14 FF FF FF`) / KWP2000 (`14 FF 00`) with immediate read-back verification and explicit coverage reporting.
-  - **ELM327 Capability & Latency Profiler (Adapter Bench Test)**: Sends only local AT commands (0 CAN bus frames) to measure ms/query latency and test required ISO-TP framing/flow-control commands (`ATAL`, `ATST`, `ATSH`, `ATCRA`, `ATCAF0/1`, `ATR0/1`, `ATFC*`), grading any adapter for **Diagnostics** vs **Safe ETACS Writing** before you attempt a write.
-  - **Emissions Drive-Cycle & Readiness Assistant**: Live Mode `01 01` monitor tracker paired with warm-ups & distance since DTC clear (`01 30`/`01 31`), coolant, speed, and RPM — highlights `Incomplete → Ready` transitions live and gives Mitsubishi/EOBD drive-cycle tips for remaining incomplete monitors.
+  - **ELM327 Capability & Latency Profiler (Adapter Bench Test)**: Sends only local `AT` commands (0 CAN/OBD bus frames) sharing the exact mandatory setup definitions (`VehicleCheck.SETUP`, `Etacs.SETUP` including `ATCFC1` and `ATFCSD30000A`) and `Probe` identity validation to measure min/avg/max latency, grade local **Diagnostics** vs **ETACS Writing** support, stop immediately on incomplete serial prompts, and verify final `ATD` reset confirmation.
+  - **Emissions Drive-Cycle & Readiness Assistant**: Live Mode `01 01` monitor tracker paired with warm-ups & distance since DTC clear (`01 30`/`01 31`), coolant, speed, and RPM — tracks `Incomplete → Ready` transitions live, reflects the latest monitor state accurately even if a monitor regresses, shares one inspection-eligibility predicate (handling 0 supported monitors and MIL ON), clears unavailable live readings, finalizes `STOPPED` with preserved error/timeout reasons on every exit, and provides Mitsubishi/EOBD drive-cycle tips.
   - **Expanded Offline Mitsubishi & OBD-II DTC Dictionary + Probable-Cause Hints**: Built-in `DtcCatalog` translates ETACS (`B1xxx`/`B2xxx`), CAN (`U0xxx`/`U1xxx`), chassis/ABS/4WD/EPS (`C1xxx`/`C2xxx`), CVT, and OBD-II / 1.8L DI-DC diesel (`P0xxx`/`P1xxx`/`P2xxx`) codes into plain English with workshop probable-cause hints, highlights `[coding]`-related faults (`B222C`, `U1415`–`U1419`), and falls back to SAE J2012 subsystem decoding for unlisted codes.
   - **OBD-II Mode `03` / `07` / `0A`, Readiness & Freeze Frame**: Reads Stored, Pending, and Permanent codes plus a full Mode `01 01` diesel/petrol emissions readiness breakdown (PM Filter/DPF, Boost, EGR, Exhaust Gas Sensor, etc.) and Mode `02` freeze-frame sensor snapshot.
   - **Mode `09` ECU Info (read-only)**: Physically addresses Engine ECU (`7E0 → 7E8`) to read masked VIN (`09 02`), Calibration IDs (`09 04`), Calibration Verification Numbers (`09 06`), and Diesel/Spark In-Use Performance Tracking (`09 0B` / `09 08`) with strict payload validation.
   - **Battery, Cranking & Alternator Health Test**: High-rate (~4 Hz) voltage & RPM monitor that grades resting battery voltage, starter cranking voltage dip, and alternator charging output with a live voltage sparkline and automatic finalization on Stop or timeout.
-  - **1.8L DI-DC Diesel & Turbo Live Dashboard, Threshold Alerts & Min/Avg/Max CSV Logger**: Displays live readings and 26-PID snapshots in a 2-column sensor card grid with **Core (4 PIDs · fast)**, **1.8L DI-DC Diesel & Turbo (11 PIDs — Boost, Fuel Rail, EGR + Error, Cat/DPF)**, **Extended Engine / Diesel**, and a persisted **Custom PID Watchlist**, inline sparklines, automatic **Threshold Alerts** (low/overcharging battery, overheating coolant, overboost, EGR error, DPF regen temp), full **Min / Avg / Max + sample rate (Hz)** session summaries, one-tap **CSV export**, and a **Show raw log** toggle.
-  - **Local Diagnostic History & Scan-to-Scan Comparison**: Automatically stores completed Health Scans and Readiness snapshots locally (grouped by masked vehicle profile with custom vehicle nicknames) and diffs scans into New, Recurring, and Resolved faults — surfacing per-module and per-mode coverage gaps and using neutral cross-vehicle wording when comparing different profiles.
+  - **1.8L DI-DC Diesel & Turbo Live Dashboard, Threshold Alerts & Min/Avg/Max CSV Logger**: Displays live readings and 26-PID snapshots in a 2-column sensor card grid with **Core (4 PIDs · fast)**, **1.8L DI-DC Diesel & Turbo (11 PIDs — Boost, Fuel Rail, EGR + Error, Cat/DPF)**, **Extended Engine / Diesel**, and a persisted **Custom PID Watchlist**, inline sparklines, automatic **Threshold Alerts** (low/overcharging battery, overheating coolant, overboost, EGR error, DPF regen temp), monotonic whole-session **Min / Avg / Max + sample rate (Hz)** tracking (accurate even beyond the 5,000-row CSV buffer cap), one-tap **CSV export**, and a **Show raw log** toggle.
+  - **Local Diagnostic History & Scan-to-Scan Comparison**: Automatically stores completed Health Scans, Inspections, and Readiness snapshots locally with masked VINs and a non-reversible SHA-256 vehicle fingerprint (never persisting raw VINs), and diffs scans into New, Recurring, and Resolved faults — surfacing per-module and per-mode coverage gaps and using neutral wording whenever vehicle identity is distinct, legacy part-only, missing, or conflicting.
 - **Dashboard Layout & Dark Mode**: Organizes actions into compact, collapsible sections (*Diagnostics*, *ETACS Coding*, *Backups & Offline Tools*) with a built-in **Auto / Dark / Light** theme switcher (protected against mid-session ambient night-mode restarts) and remembers your last-used Bluetooth adapter automatically.
 
 ---
 
 ## Built-In Safety Gates
 
-Every write and clear path is guarded by multiple independent checks (verified by virtual-adapter JVM tests):
+Every write, clear, and stationary diagnostic path is guarded by multiple independent checks (verified by virtual-adapter JVM tests):
 
 | Safeguard | How it protects your vehicle |
 | --- | --- |
-| **Stationary & voltage gate** | Blocks all ETACS writes and per-module DTC clears if engine `RPM != 0`, speed `!= 0`, ECU `7E8` missing, or battery `< 11.5 V` / `> 15.5 V`; preflight refusals leave your reviewed session baseline and staged edits intact. |
+| **Stationary & voltage gate** | Blocks all ETACS writes, per-module DTC clears, and Inspection scans if engine `RPM != 0`, speed `!= 0`, ECU `7E8` missing, or battery `< 11.5 V` / `> 15.5 V`; Inspection also aborts on contradictory snapshot motion and rechecks `01 0C`/`01 0D` immediately before opening CAN module sessions. |
 | **Fail-closed pre-write backups** | Requires exporting an **unedited original** `.cuf` before Custom writes and **both original `.kon` and `.cuf`** before Variant writes; automatically reads and saves the connected ECU's live coding (both live Variant **and** live Custom before Variant writes) to **`Downloads/DiamondController/`** (Android 10+; `Android/data/.../files/backups/` on Android 6–9) and **aborts before writing** if backup storage fails. |
 | **Strict identity & baseline drift check** | Requires a verified, supported part number (never wildcards or fabricates a default part), restricts cherry-picking to matching supported parts, re-reads `1A 87` and `21 B2`/`21 B0` immediately before writing, and aborts staged edits if live ECU bytes drifted since your reviewed read. |
-| **Validated framing & physical addressing** | Disables adapter echo (`ATE0`), strips echoed frames, filters mismatched CAN headers during ISO-TP assembly, verifies `OK` on `ATCAF0`/`ATR0`/`ATSH*`/`ATCRA*` before transmitting, uses physical Engine addressing (`ATSH7E0`/`ATCRA7E8`) for Mode `04` clears so TCM is never broadcast-cleared, and refuses fallback retries if `ATCAF1`/`ATR1` recovery fails. |
+| **Validated framing, prompt sync & physical addressing** | Disables adapter echo (`ATE0`), strips echoed frames, filters mismatched CAN headers during ISO-TP assembly, stops immediately on incomplete serial prompts without writing on desynchronized links, uses physical Engine addressing (`ATSH7E0`/`ATCRA7E8`) for Mode `04` clears so TCM is never broadcast-cleared, and refuses fallback retries if `ATCAF1`/`ATR1` recovery fails. |
 | **Trailer preservation** | Slices and re-attaches the live 4-byte ETACS trailer untouched on every Variant (`3B B0`) write. |
-| **Staged diff confirmation & offline guard** | Displays every modified setting (`Old → New`), raw byte changes, CRC-16, and `GEN2` warnings before transmitting; damaged or unknown-part files remain strictly inspection-only (including across text-report round-trips) and offline files cannot bypass live baseline / backup gates. |
-| **Background-safe writes & cancel guard** | Decouples active writes and DTC clears from Activity backgrounding/rotation, confirms before force-cancelling a write, prevents stale dialog clicks from cancelling an active session, and redacts `27 02` SecurityAccess keys from error reports. |
+| **Staged diff confirmation & offline guard** | Displays every modified setting (`Old → New`), raw byte changes, CRC-16, and `GEN2` warnings before transmitting; damaged or unknown-part files remain strictly inspection-only (including across text-report round-trips), standalone backup comparisons never leak unrelated editor captures, and offline files cannot bypass live baseline / backup gates. |
+| **Background-safe writes & cancel guard** | Decouples active writes and DTC clears from Activity backgrounding/rotation, confirms before force-cancelling a write, prevents stale dialog clicks from cancelling an active session, and redacts `27 02` SecurityAccess keys and full VINs from persisted files and exports. |
 | **Verified DTC re-enable & reboot** | Skips `85 02` on unconfirmed CAN routes, checks explicit CAN bus errors on DTC storage re-enable, retries failed re-enable on the cleanup channel, refuses to send `11 01` or `10 81` if ETACS routing cannot be re-confirmed, and checks explicit `11 01` reboot rejection (`7F 11 xx`) and reconnect before claiming reboot. |
-| **Honest read-back verification** | Marks writes and DTC clears successful only when live read-back confirms the target state (reporting partial/unavailable OBD modes and non-active DTC states honestly), never substitutes staged bytes as live state, invalidates uncertain baselines, and preserves pending edits in the other coding bank. |
+| **Honest read-back & coverage reporting** | Marks writes, DTC clears, and inspections complete only when live read-back confirms all required steps (reporting partial/unavailable OBD modes, missing advertised PIDs, and unconfirmed vehicle identities honestly), never substitutes staged bytes as live state, and preserves pending edits in the other coding bank. |
 
 ---
 
 ## Safe Field Workflow
 
-1. **Read & back up**: Park safely (parking brake ON, ignition ON, engine OFF), run **Read ETACS Variant + Custom**, and save both **Variant (`.kon`)** and **Custom (`.cuf`)** backups. Keep backups, VINs, and logs private and out of Git.
-2. **Start with a Custom change**: Open the **Custom** tab, edit a setting (for example, `Auto fold mirror` at `B3 &0xF0` from `OPN/CLS Keyless` → `Not Auto` to stop automatic lock/unlock folding while keeping the cabin switch active), tap **Write Custom changes to car**, confirm the diff, and wait for read-back verification.
-3. **Variant changes**: Confirm both `.kon` and `.cuf` backups are saved first, review any `GEN2` hardware warnings, expect ETACS to reboot (`11 01`), and use the post-reboot prompt to restore your `.cuf` Custom backup if ETACS reset Custom settings.
-4. **Verify**: Run **Scan all ECUs** (or check ETACS DTCs, clearing transient coding DTCs via **Clear ETACS DTCs** or per-module Clear if needed), compare against your previous scan in **Diagnostic history**, and test the physical vehicle function.
+1. **Bench-test your adapter (optional, no ignition needed)**: Run **Adapter bench test** once on any new ELM327 adapter to verify local `AT` framing/flow-control commands (`ATCFC1`, `ATFCSD30000A`, `ATCAF0`, `ATR0`) and latency before touching ETACS.
+2. **Read & back up**: Park safely (parking brake ON, ignition ON, engine OFF), run **Read ETACS Variant + Custom**, and save both **Variant (`.kon`)** and **Custom (`.cuf`)** backups. Keep backups, VINs, and logs private and out of Git.
+3. **Start with a Custom change**: Open the **Custom** tab, edit a setting (for example, `Auto fold mirror` at `B3 &0xF0` from `OPN/CLS Keyless` → `Not Auto` to stop automatic lock/unlock folding while keeping the cabin switch active), tap **Write Custom changes to car**, confirm the diff, and wait for read-back verification.
+4. **Variant changes**: Confirm both `.kon` and `.cuf` backups are saved first, review any `GEN2` hardware warnings, expect ETACS to reboot (`11 01`), and use the post-reboot prompt to restore your `.cuf` Custom backup if ETACS reset Custom settings.
+5. **Verify**: Run **Inspection report** or **Scan all ECUs** (clearing transient coding DTCs via **Clear ETACS DTCs** or per-module Clear if needed), compare against your previous scan in **Diagnostic history**, and test the physical vehicle function.
 
 ---
 
 ## Repository Layout & Building from Source
 
 ```text
-android/   Zero-dependency Java 8 Android app (src/, res/, test/, build.sh, test.sh)
-docs/      Technical ETACS protocol, field tables, .kon/.cuf format, and field notes
-tools/     Offline browser .kon/.cuf & Variant/Custom decoder + comparator (compare.html, etacs.js)
-.github/   GitHub Actions CI and automated Release APK workflows
+android/      Zero-dependency Java 8 Android app (src/, res/, test/, build.sh, test.sh)
+docs/         Technical ETACS & diagnostic protocol reference, field notes, and README images (docs/images/)
+tools/        Offline browser .kon/.cuf/report/raw-hex decoder + comparator (compare.html, etacs.js, etacs.test.cjs)
+.github/      GitHub Actions CI and automated Release APK workflows
 ```
 
 ### Build & test locally (Linux)
@@ -110,15 +143,15 @@ Requires **JDK 17 or 21**, **`zip`**, **Node.js**, and **Android SDK Platform 35
 node tools/etacs.test.cjs
 ```
 
-See [`android/README.md`](android/README.md) for signing-key (`ASX_TEST_KEY`) and device testing details.
+See [`android/README.md`](android/README.md) for signing-key (`ASX_TEST_KEY`), API-23 DEX verification, and on-device testing details.
 
 ---
 
 ## Documentation & References
 
-- **[ETACS Technical Reference & Field Notes](docs/etacs.md)** — supported hardware, complete 40-field Custom table, Variant overview, CAN/KWP2000/ISO-TP wire protocol, NRC codes, `.kon`/`.cuf` byte layout, and recovery checklist.
-- **[Android Build & Device Guide](android/README.md)** — build instructions and on-device verification checklist.
-- **[Offline Browser Decoder & Comparator](tools/compare.html)** — open locally alongside [`tools/etacs.js`](tools/etacs.js) to drag-and-drop `.kon` (172 Variant fields), `.cuf` (40 Custom fields), or Diamond Controller text reports with offline CRC-16/X25 verification and side-by-side diffs.
+- **[ETACS & Diagnostics Technical Reference](docs/etacs.md)** — supported hardware, complete 40-field Custom table, 172-field Variant overview, CAN/KWP2000/ISO-TP/OBD-II wire protocol, Mode `09` & Adapter Bench AT matrix, NRC codes, `.kon`/`.cuf` byte layout, and recovery checklist.
+- **[Android Build & Device Guide](android/README.md)** — build instructions, test suite coverage, API-23 DEX verification, and `v1.3.0` on-device verification checklist.
+- **[Offline Browser Decoder & Comparator](tools/compare.html)** — open locally alongside [`tools/etacs.js`](tools/etacs.js) to drag-and-drop `.kon` (172 Variant fields), `.cuf` (40 Custom fields), Diamond Controller text reports, or raw hex with offline CRC-16/X25 verification, copy-match checks, and side-by-side diffs.
 - **2012 Mitsubishi ASX Workshop Manual (JDMFSM)**:
   - [ETACS customisation table](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500250151600ENG.HTM)
   - [M.U.T.-III data list](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500130051600ENG.HTM) & [ETACS diagnostic codes](https://www.jdmfsm.info/Auto/Japan/Mitsubishi/ASX/GA%20ASX%20RVR%20Outlander%20Sport%20%282011-2022%29/2012%20ASX%20GA%20Service%20Manual/SEARCH/2012/54/html/M154500110132200ENG.HTM)
