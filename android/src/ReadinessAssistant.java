@@ -12,53 +12,121 @@ final class ReadinessAssistant {
     static final class Report {
         final String timestamp;
         final boolean running;
+        final String stopReason;
         final int pollCount;
         final ObdReadiness.Report latestReadiness;
+        /** Monitors that transitioned Incomplete → Ready during this session AND are still currently Ready. */
         final List<String> newlyCompleted;
-        final int warmupsSinceClear;    // -1 if unavailable
-        final int distanceSinceClearKm; // -1 if unavailable
-        final int distanceMilKm;        // -1 if unavailable
-        final int coolantC;             // Integer.MIN_VALUE if unavailable
-        final int speedKmh;             // -1 if unavailable
-        final double rpm;               // -1 if unavailable
+        /** All monitors that transitioned Incomplete → Ready at any point during this session (past events). */
+        final List<String> pastCompletions;
+        final int warmupsSinceClear;    // -1 if unavailable on latest poll
+        final int distanceSinceClearKm; // -1 if unavailable on latest poll
+        final int distanceMilKm;        // -1 if unavailable on latest poll
+        final int coolantC;             // Integer.MIN_VALUE if unavailable on latest poll
+        final int speedKmh;             // -1 if unavailable on latest poll
+        final double rpm;               // -1 if unavailable on latest poll
         final String headline;
+        final String verdict;
         final String text;
 
         Report(String timestamp, boolean running, int pollCount, ObdReadiness.Report latestReadiness,
                List<String> newlyCompleted, int warmupsSinceClear, int distanceSinceClearKm,
                int distanceMilKm, int coolantC, int speedKmh, double rpm) {
+            this(timestamp, running, "", pollCount, latestReadiness, newlyCompleted, newlyCompleted,
+                    warmupsSinceClear, distanceSinceClearKm, distanceMilKm, coolantC, speedKmh, rpm);
+        }
+
+        Report(String timestamp, boolean running, String stopReason, int pollCount,
+               ObdReadiness.Report latestReadiness,
+               List<String> newlyCompleted, List<String> pastCompletions,
+               int warmupsSinceClear, int distanceSinceClearKm,
+               int distanceMilKm, int coolantC, int speedKmh, double rpm) {
             this.timestamp = timestamp == null ? "" : timestamp;
             this.running = running;
+            this.stopReason = running || stopReason == null ? "" : stopReason.trim();
             this.pollCount = pollCount;
             this.latestReadiness = latestReadiness;
             this.newlyCompleted = newlyCompleted == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(newlyCompleted));
+            this.pastCompletions = pastCompletions == null
+                    ? this.newlyCompleted
+                    : Collections.unmodifiableList(new ArrayList<>(pastCompletions));
             this.warmupsSinceClear = warmupsSinceClear;
             this.distanceSinceClearKm = distanceSinceClearKm;
             this.distanceMilKm = distanceMilKm;
             this.coolantC = coolantC;
             this.speedKmh = speedKmh;
             this.rpm = rpm;
+            this.verdict = computeVerdict();
             this.headline = buildHeadline();
             this.text = buildText();
         }
 
         Report stopped() {
-            if (!running) return this;
-            return new Report(timestamp, false, pollCount, latestReadiness, newlyCompleted,
+            return stopped("");
+        }
+
+        Report stopped(String reason) {
+            String cleanReason = reason == null ? "" : reason.trim();
+            if (!running && (cleanReason.isEmpty() || cleanReason.equals(this.stopReason))) return this;
+            String useReason = !this.stopReason.isEmpty() ? this.stopReason : cleanReason;
+            return new Report(timestamp, false, useReason, pollCount, latestReadiness,
+                    newlyCompleted, pastCompletions,
                     warmupsSinceClear, distanceSinceClearKm, distanceMilKm, coolantC, speedKmh, rpm);
         }
 
-        boolean allReady() {
+        /** True when at least one monitor is supported and all supported monitors are currently complete. */
+        boolean allSupportedMonitorsReady() {
             return latestReadiness != null && latestReadiness.statusAvailable
-                    && !latestReadiness.milOn && latestReadiness.incompleteCount == 0
-                    && latestReadiness.readyCount > 0;
+                    && latestReadiness.readyCount > 0 && latestReadiness.incompleteCount == 0;
+        }
+
+        /** Single predicate shared by UI and export for inspection eligibility: all supported monitors complete AND MIL off. */
+        boolean allReady() {
+            return allSupportedMonitorsReady() && !latestReadiness.milOn;
+        }
+
+        /** Monitors that completed earlier in this session but are NOT currently complete. */
+        List<String> regressedCompletions() {
+            if (pastCompletions.isEmpty()) return Collections.emptyList();
+            List<String> out = new ArrayList<>();
+            for (String m : pastCompletions) {
+                if (!newlyCompleted.contains(m)) out.add(m);
+            }
+            return Collections.unmodifiableList(out);
+        }
+
+        private String computeVerdict() {
+            if (latestReadiness == null || !latestReadiness.statusAvailable) {
+                return running
+                        ? "Waiting for Mode 01 01 readiness status…"
+                        : "Readiness monitor status unavailable.";
+            }
+            int supportedCount = latestReadiness.readyCount + latestReadiness.incompleteCount;
+            if (supportedCount == 0) {
+                return latestReadiness.milOn
+                        ? "No supported readiness monitors reported and MIL is ON — not eligible for emissions inspection."
+                        : "No supported readiness monitors reported by this ECU — inspection readiness cannot be confirmed.";
+            }
+            if (latestReadiness.incompleteCount > 0) {
+                return latestReadiness.milOn
+                        ? (latestReadiness.incompleteCount + " monitor(s) incomplete and MIL is ON — resolve faults and complete drive cycle.")
+                        : (latestReadiness.incompleteCount + " monitor(s) still incomplete — follow drive-cycle tips below.");
+            }
+            if (latestReadiness.milOn) {
+                return "All supported readiness monitors are complete, but MIL is ON — NOT ready for emissions inspection.";
+            }
+            return "All supported readiness monitors are READY and MIL is off — eligible for emissions inspection.";
         }
 
         private String buildHeadline() {
             if (latestReadiness == null || !latestReadiness.statusAvailable) {
                 return running ? "Waiting for Mode 01 01 readiness…" : "Readiness monitor status unavailable";
+            }
+            int supportedCount = latestReadiness.readyCount + latestReadiness.incompleteCount;
+            if (supportedCount == 0) {
+                return latestReadiness.milOn ? "0 supported monitors · MIL ON" : "0 supported monitors";
             }
             String base = latestReadiness.readyCount + " Ready · " + latestReadiness.incompleteCount + " Incomplete";
             if (!newlyCompleted.isEmpty()) {
@@ -74,7 +142,11 @@ final class ReadinessAssistant {
             StringBuilder sb = new StringBuilder();
             sb.append("Emissions Drive-Cycle & Readiness Assistant\n");
             sb.append("Status · ").append(running ? "LIVE MONITORING" : "STOPPED")
-              .append(" (").append(pollCount).append(pollCount == 1 ? " poll" : " polls").append(")\n");
+              .append(" (").append(pollCount).append(pollCount == 1 ? " poll" : " polls").append(")");
+            if (!running && !stopReason.isEmpty()) {
+                sb.append(" · ").append(stopReason);
+            }
+            sb.append('\n');
             if (latestReadiness != null && latestReadiness.statusAvailable) {
                 sb.append("Ignition · ").append(latestReadiness.compression ? "Compression (Diesel)" : "Spark (Petrol)")
                   .append(" · MIL ").append(latestReadiness.milOn ? "ON" : "OFF")
@@ -109,6 +181,8 @@ final class ReadinessAssistant {
                     sb.append(live.get(i));
                 }
                 sb.append('\n');
+            } else if (pollCount > 0) {
+                sb.append("Live drive · Unavailable on latest poll\n");
             }
 
             if (!newlyCompleted.isEmpty()) {
@@ -116,16 +190,22 @@ final class ReadinessAssistant {
                 for (String m : newlyCompleted) sb.append("\n✓ ").append(m);
                 sb.append('\n');
             }
+            List<String> regressed = regressedCompletions();
+            if (!regressed.isEmpty()) {
+                sb.append("\nPreviously completed earlier in session (currently incomplete):");
+                for (String m : regressed) sb.append("\n↺ ").append(m);
+                sb.append('\n');
+            }
+
+            sb.append('\n').append(verdict);
 
             if (latestReadiness != null && latestReadiness.statusAvailable) {
                 List<ObdReadiness.Monitor> incomplete = new ArrayList<>();
                 for (ObdReadiness.Monitor m : latestReadiness.monitors) {
                     if (m.available && !m.complete) incomplete.add(m);
                 }
-                if (incomplete.isEmpty()) {
-                    sb.append("\nAll supported readiness monitors are READY for emissions inspection.");
-                } else {
-                    sb.append("\nIncomplete monitors & drive-cycle tips:");
+                if (!incomplete.isEmpty()) {
+                    sb.append("\n\nIncomplete monitors & drive-cycle tips:");
                     for (ObdReadiness.Monitor m : incomplete) {
                         sb.append("\n• ").append(m.name).append(" — ").append(driveCycleTip(m.name));
                     }
@@ -135,9 +215,18 @@ final class ReadinessAssistant {
         }
     }
 
+    static String monitorBadge(ObdReadiness.Monitor monitor, Report report) {
+        if (monitor == null || !monitor.available) return "N/A";
+        // Always reflect the latest monitor state first; never show READY for an incomplete monitor (#75).
+        if (!monitor.complete) return "INCOMPLETE";
+        if (report != null && report.newlyCompleted.contains(monitor.name)) return "READY ✓ NEW";
+        return "READY";
+    }
+
     private final String timestamp;
-    private final Set<String> initiallyIncomplete = new LinkedHashSet<>();
-    private final Set<String> newlyCompleted = new LinkedHashSet<>();
+    private final Set<String> seenIncomplete = new LinkedHashSet<>();
+    private final Set<String> pastCompletions = new LinkedHashSet<>();
+    private final Set<String> currentlyNewlyCompleted = new LinkedHashSet<>();
     private boolean baselineCaptured;
     private int pollCount;
     private ObdReadiness.Report latestReadiness;
@@ -155,39 +244,47 @@ final class ReadinessAssistant {
     void update(ObdReadiness.Report readiness, int warmups, int distClearKm, int distMilKm,
                 int coolantC, int speedKmh, double rpm) {
         pollCount++;
-        if (readiness != null) {
-            this.latestReadiness = readiness;
-            if (readiness.statusAvailable) {
-                if (!baselineCaptured) {
-                    baselineCaptured = true;
-                    for (ObdReadiness.Monitor m : readiness.monitors) {
-                        if (m.available && !m.complete) {
-                            initiallyIncomplete.add(m.name);
-                        }
+        this.latestReadiness = readiness;
+        currentlyNewlyCompleted.clear();
+        if (readiness != null && readiness.statusAvailable) {
+            if (!baselineCaptured) {
+                baselineCaptured = true;
+                for (ObdReadiness.Monitor m : readiness.monitors) {
+                    if (m.available && !m.complete) {
+                        seenIncomplete.add(m.name);
                     }
-                } else {
-                    for (ObdReadiness.Monitor m : readiness.monitors) {
-                        if (m.available && m.complete && initiallyIncomplete.contains(m.name)) {
-                            newlyCompleted.add(m.name);
-                        }
+                }
+            } else {
+                for (ObdReadiness.Monitor m : readiness.monitors) {
+                    if (!m.available) continue;
+                    if (!m.complete) {
+                        seenIncomplete.add(m.name);
+                    } else if (seenIncomplete.contains(m.name)) {
+                        pastCompletions.add(m.name);
+                        currentlyNewlyCompleted.add(m.name);
                     }
                 }
             }
         }
-        if (warmups >= 0) this.warmupsSinceClear = warmups;
-        if (distClearKm >= 0) this.distanceSinceClearKm = distClearKm;
-        if (distMilKm >= 0) this.distanceMilKm = distMilKm;
-        if (coolantC != Integer.MIN_VALUE) this.coolantC = coolantC;
-        if (speedKmh >= 0) this.speedKmh = speedKmh;
-        if (rpm >= 0.0) this.rpm = rpm;
+        // Always reflect the latest poll; clear unavailable values instead of retaining stale readings (#76).
+        this.warmupsSinceClear = warmups >= 0 ? warmups : -1;
+        this.distanceSinceClearKm = distClearKm >= 0 ? distClearKm : -1;
+        this.distanceMilKm = distMilKm >= 0 ? distMilKm : -1;
+        this.coolantC = coolantC;
+        this.speedKmh = speedKmh >= 0 ? speedKmh : -1;
+        this.rpm = rpm >= 0.0 ? rpm : -1.0;
     }
 
     int pollCount() { return pollCount; }
 
     Report buildReport(boolean running) {
-        return new Report(timestamp, running, pollCount, latestReadiness,
-                new ArrayList<>(newlyCompleted), warmupsSinceClear, distanceSinceClearKm,
-                distanceMilKm, coolantC, speedKmh, rpm);
+        return buildReport(running, "");
+    }
+
+    Report buildReport(boolean running, String stopReason) {
+        return new Report(timestamp, running, stopReason, pollCount, latestReadiness,
+                new ArrayList<>(currentlyNewlyCompleted), new ArrayList<>(pastCompletions),
+                warmupsSinceClear, distanceSinceClearKm, distanceMilKm, coolantC, speedKmh, rpm);
     }
 
     static String driveCycleTip(String monitorName) {

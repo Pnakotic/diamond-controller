@@ -14,10 +14,18 @@ final class InspectionReport {
         final String timestamp;
         final String appVersion;
         final String profileKey;
+        final String maskedVin;
+        final String vehicleId;
         final ObdVehicleInfo.Report vehicleInfo;
         final MultiEcuScan.Report health;
         final ObdReadiness.Report readiness;
         final VehicleCheck.TelemetryFrame snapshot;
+        final int snapshotMeasuredCount;
+        final int snapshotReceivedAdvertised;
+        final int snapshotExpectedAdvertised;
+        final boolean snapshotIncomplete;
+        final String interruptionReason;
+        final List<String> coverageGaps;
         final boolean partial;
         final String headline;
         final String text;
@@ -26,17 +34,47 @@ final class InspectionReport {
         Report(String timestamp, String appVersion, ObdVehicleInfo.Report vehicleInfo,
                MultiEcuScan.Report health, ObdReadiness.Report readiness,
                VehicleCheck.TelemetryFrame snapshot) {
+            this(timestamp, appVersion, vehicleInfo, health, readiness, snapshot, -1, -1, false, "");
+        }
+
+        Report(String timestamp, String appVersion, ObdVehicleInfo.Report vehicleInfo,
+               MultiEcuScan.Report health, ObdReadiness.Report readiness,
+               VehicleCheck.TelemetryFrame snapshot,
+               int snapshotReceivedAdvertised, int snapshotExpectedAdvertised,
+               boolean snapshotPartialFlag, String interruptionReason) {
             this.timestamp = timestamp == null ? "" : timestamp;
             this.appVersion = appVersion == null ? "" : appVersion;
             this.vehicleInfo = vehicleInfo;
             this.health = health;
             this.readiness = readiness;
             this.snapshot = snapshot;
+            this.interruptionReason = interruptionReason == null ? "" : interruptionReason.trim();
             String vinForProfile = (vehicleInfo != null && vehicleInfo.vinState == ObdVehicleInfo.FieldState.OK)
                     ? vehicleInfo.vin : "";
+            this.maskedVin = BackupLibrary.maskVin(vinForProfile);
+            this.vehicleId = DiagnosticHistory.vehicleIdFromVin(vinForProfile);
             this.profileKey = DiagnosticHistory.deriveProfileKey(health, vinForProfile);
-            this.partial = (health == null || health.incomplete)
-                    || (readiness == null || !readiness.statusAvailable);
+
+            this.snapshotMeasuredCount = countMeasuredSensors(snapshot);
+            this.snapshotReceivedAdvertised = snapshotReceivedAdvertised;
+            this.snapshotExpectedAdvertised = snapshotExpectedAdvertised;
+            int missingAdvertised = computeMissingAdvertised(snapshot, snapshotReceivedAdvertised, snapshotExpectedAdvertised);
+            this.snapshotIncomplete = (snapshot == null)
+                    || snapshotMeasuredCount == 0
+                    || snapshotPartialFlag
+                    || missingAdvertised > 0;
+
+            List<String> gaps = new ArrayList<>();
+            if (!this.interruptionReason.isEmpty()) {
+                gaps.add(this.interruptionReason);
+            }
+            evaluateMode09Coverage(vehicleInfo, gaps);
+            evaluateHealthCoverage(health, this.interruptionReason, gaps);
+            evaluateReadinessCoverage(readiness, gaps);
+            evaluateSnapshotCoverage(snapshot, snapshotMeasuredCount, missingAdvertised, snapshotPartialFlag, gaps);
+
+            this.coverageGaps = Collections.unmodifiableList(gaps);
+            this.partial = !this.coverageGaps.isEmpty();
             this.headline = buildHeadline();
             this.text = formatPlainText(this);
             this.html = formatHtml(this);
@@ -44,6 +82,18 @@ final class InspectionReport {
 
         byte[] htmlBytes() {
             return html.getBytes(StandardCharsets.UTF_8);
+        }
+
+        String snapshotSummary() {
+            if (snapshot == null) return "Unavailable";
+            int missing = computeMissingAdvertised(snapshot, snapshotReceivedAdvertised, snapshotExpectedAdvertised);
+            if (missing > 0) {
+                return snapshotMeasuredCount + " measured (" + missing + " advertised missing)";
+            }
+            if (snapshotIncomplete) {
+                return snapshotMeasuredCount + " measured (partial)";
+            }
+            return snapshotMeasuredCount + (snapshotMeasuredCount == 1 ? " sensor measured" : " sensors measured");
         }
 
         String suggestedFileName(String dateStamp, String ext) {
@@ -73,6 +123,114 @@ final class InspectionReport {
 
     private InspectionReport() {}
 
+    static boolean isMeasuredValue(String value) {
+        if (value == null) return false;
+        String t = value.trim();
+        return !t.isEmpty()
+                && !"Unavailable".equalsIgnoreCase(t)
+                && !"No data".equalsIgnoreCase(t);
+    }
+
+    static int countMeasuredSensors(VehicleCheck.TelemetryFrame snapshot) {
+        if (snapshot == null || snapshot.items.isEmpty()) return 0;
+        int count = 0;
+        for (VehicleCheck.TelemetryItem it : snapshot.items) {
+            if (isMeasuredValue(it.value)) count++;
+        }
+        return count;
+    }
+
+    private static int computeMissingAdvertised(VehicleCheck.TelemetryFrame snapshot,
+                                                int receivedAdvertised, int expectedAdvertised) {
+        if (expectedAdvertised >= 0 && receivedAdvertised >= 0) {
+            return Math.max(0, expectedAdvertised - receivedAdvertised);
+        }
+        if (snapshot == null) return 0;
+        int missing = 0;
+        for (VehicleCheck.TelemetryItem it : snapshot.items) {
+            if (it.value != null && "No data".equalsIgnoreCase(it.value.trim())) {
+                missing++;
+            }
+        }
+        return missing;
+    }
+
+    private static boolean isFailedOrUnavailable(ObdVehicleInfo.FieldState st) {
+        return st == ObdVehicleInfo.FieldState.UNAVAILABLE
+                || st == ObdVehicleInfo.FieldState.DECLINED
+                || st == ObdVehicleInfo.FieldState.INVALID;
+    }
+
+    private static void evaluateMode09Coverage(ObdVehicleInfo.Report vi, List<String> gaps) {
+        if (vi == null) {
+            gaps.add("Mode 09 ECU identification not run");
+            return;
+        }
+        boolean anyFailed = isFailedOrUnavailable(vi.vinState)
+                || isFailedOrUnavailable(vi.calIdState)
+                || isFailedOrUnavailable(vi.cvnState)
+                || isFailedOrUnavailable(vi.iptState);
+        if (!vi.hasAnyData() && (vi.supportedInfoTypes.isEmpty() || anyFailed)) {
+            gaps.add("Mode 09 ECU identification unavailable");
+        } else if (anyFailed) {
+            List<String> missingFields = new ArrayList<>();
+            if (isFailedOrUnavailable(vi.vinState)) missingFields.add("VIN");
+            if (isFailedOrUnavailable(vi.calIdState)) missingFields.add("CALID");
+            if (isFailedOrUnavailable(vi.cvnState)) missingFields.add("CVN");
+            if (isFailedOrUnavailable(vi.iptState)) missingFields.add("IPT");
+            gaps.add("Mode 09 incomplete (" + join(missingFields) + ")");
+        }
+    }
+
+    private static void evaluateHealthCoverage(MultiEcuScan.Report health, String interruptionReason, List<String> gaps) {
+        if (health == null) {
+            if (interruptionReason.isEmpty()) {
+                gaps.add("Multi-ECU health scan not run");
+            }
+            return;
+        }
+        if (health.incomplete) {
+            if (!health.interruptedReason.isEmpty()) {
+                if (!health.interruptedReason.equals(interruptionReason)) {
+                    gaps.add("Multi-ECU health scan incomplete (" + health.interruptedReason + ")");
+                }
+            } else {
+                gaps.add("Multi-ECU health scan incomplete");
+            }
+        }
+    }
+
+    private static void evaluateReadinessCoverage(ObdReadiness.Report rd, List<String> gaps) {
+        if (rd == null) {
+            gaps.add("Emissions readiness & freeze frame not run");
+            return;
+        }
+        if (!rd.statusAvailable) {
+            gaps.add("Emissions readiness (Mode 01 01) unavailable");
+        }
+        if (rd.freezeState == ObdReadiness.FreezeFrameState.UNAVAILABLE
+                || rd.freezeState == ObdReadiness.FreezeFrameState.DECLINED
+                || rd.freezeState == ObdReadiness.FreezeFrameState.INVALID) {
+            gaps.add(rd.freezeHeadline());
+        }
+    }
+
+    private static void evaluateSnapshotCoverage(VehicleCheck.TelemetryFrame snapshot, int measuredCount,
+                                                 int missingAdvertised, boolean partialFlag, List<String> gaps) {
+        if (snapshot == null) {
+            gaps.add("Engine sensor snapshot not run");
+            return;
+        }
+        if (measuredCount == 0) {
+            gaps.add("Engine sensor snapshot returned no measurements");
+        } else if (missingAdvertised > 0) {
+            gaps.add("Engine sensor snapshot missing " + missingAdvertised
+                    + (missingAdvertised == 1 ? " advertised sensor" : " advertised sensors"));
+        } else if (partialFlag) {
+            gaps.add("Engine sensor snapshot partial");
+        }
+    }
+
     static String formatPlainText(Report r) {
         StringBuilder sb = new StringBuilder();
         sb.append("DIAMOND CONTROLLER · VEHICLE INSPECTION REPORT\n");
@@ -81,30 +239,38 @@ final class InspectionReport {
         if (!r.timestamp.isEmpty()) sb.append("Inspected · ").append(r.timestamp).append('\n');
         sb.append("Vehicle profile · ").append(r.profileKey).append('\n');
         sb.append("Summary · ").append(r.headline).append('\n');
+        sb.append("Coverage · ").append(r.partial ? "Partial" : "Complete (all 4 steps)").append('\n');
+        if (!r.interruptionReason.isEmpty()) {
+            sb.append("Interruption · ").append(r.interruptionReason).append('\n');
+        }
+        if (!r.coverageGaps.isEmpty()) {
+            sb.append("Coverage notes · ").append(join(r.coverageGaps)).append('\n');
+        }
 
         sb.append("\n[1. ECU Identification (Mode 09)]\n");
         if (r.vehicleInfo != null) {
             sb.append(r.vehicleInfo.text).append('\n');
         } else {
-            sb.append("Mode 09 ECU Info unavailable.\n");
+            sb.append("Mode 09 ECU Info not run or unavailable.\n");
         }
 
         sb.append("\n[2. Multi-ECU Health Scan]\n");
         if (r.health != null) {
             sb.append(r.health.text).append('\n');
         } else {
-            sb.append("Multi-ECU Health Scan unavailable.\n");
+            sb.append("Multi-ECU Health Scan not run or unavailable.\n");
         }
 
         sb.append("\n[3. Emissions Readiness & Freeze Frame]\n");
         if (r.readiness != null) {
             sb.append(r.readiness.text).append('\n');
         } else {
-            sb.append("Emissions Readiness unavailable.\n");
+            sb.append("Emissions Readiness not run or unavailable.\n");
         }
 
         sb.append("\n[4. Engine Sensor Snapshot]\n");
         if (r.snapshot != null && !r.snapshot.items.isEmpty()) {
+            sb.append("Snapshot coverage · ").append(r.snapshotSummary()).append('\n');
             for (VehicleCheck.TelemetryItem it : r.snapshot.items) {
                 sb.append("• ").append(it.label).append(" · ").append(it.value);
                 SensorAlerts.Alert al = SensorAlerts.evaluate(it.label, it.value);
@@ -129,17 +295,19 @@ final class InspectionReport {
          .append("header h1{margin:4px 0 6px;font-size:22px}header p{margin:0;opacity:.92}\n")
          .append("section{background:#fff;border:1px solid #d5e1e6;border-radius:12px;padding:16px 20px;margin-bottom:14px}\n")
          .append("h2{margin:0 0 10px;font-size:16px;color:#0b3b3c;border-bottom:1px solid #e6eff2;padding-bottom:6px}\n")
+         .append("h3{margin:14px 0 8px;font-size:14px;color:#0b3b3c}\n")
          .append("table{width:100%;border-collapse:collapse;font-size:13px}\n")
          .append("th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #edf3f5;vertical-align:top}\n")
          .append("th{color:#49616d;font-weight:700;background:#f7fafb}\n")
          .append(".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}\n")
          .append(".ok{background:#e1f5ee;color:#0a5c46}.warn{background:#fef3c7;color:#92400e}.err{background:#fde8e8;color:#9b1c1c}.muted{background:#edf2f4;color:#49616d}\n")
+         .append(".notice{background:#fef3c7;color:#92400e;border:1px solid #f6d365;border-radius:10px;padding:10px 14px;margin-bottom:14px}\n")
          .append(".dtc{margin:4px 0 0;padding-left:16px}.hint{display:block;color:#49616d;font-size:12px}\n")
          .append(".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}\n")
          .append(".card{border:1px solid #d5e1e6;border-radius:10px;padding:10px 12px;background:#fafcfd}\n")
          .append(".card .k{font-size:11px;color:#546a76;font-weight:700}.card .v{font-size:16px;font-weight:700;margin-top:2px}\n")
          .append("footer{font-size:12px;color:#5b727e;text-align:center;margin-top:16px}\n")
-         .append("@media print{body{background:#fff;padding:0}section,header{break-inside:avoid}}\n")
+         .append("@media print{body{background:#fff;padding:0}section,header,.notice{break-inside:avoid}}\n")
          .append("</style>\n</head>\n<body>\n");
 
         h.append("<header>\n<small>Diamond Controller ")
@@ -147,6 +315,11 @@ final class InspectionReport {
          .append("<h1>").append(escapeHtml(r.profileKey)).append("</h1>\n")
          .append("<p>").append(escapeHtml(r.timestamp)).append(" · ").append(escapeHtml(r.headline)).append("</p>\n")
          .append("</header>\n");
+
+        if (r.partial && !r.coverageGaps.isEmpty()) {
+            h.append("<div class=\"notice\"><strong>Partial inspection coverage:</strong> ")
+             .append(escapeHtml(join(r.coverageGaps))).append("</div>\n");
+        }
 
         // Section 1: Mode 09 ECU Identification
         h.append("<section>\n<h2>1. ECU Identification (Mode 09)</h2>\n");
@@ -166,10 +339,13 @@ final class InspectionReport {
                  .append(escapeHtml("OBD conditions " + r.vehicleInfo.ipt.obdConditions
                          + " · Ignition cycles " + r.vehicleInfo.ipt.ignitionCycles))
                  .append("</td></tr>\n");
+            } else {
+                h.append("<tr><th>In-Use Performance (IPT)</th><td>")
+                 .append(escapeHtml(stateLabel(r.vehicleInfo.iptState))).append("</td></tr>\n");
             }
             h.append("</tbody></table>\n");
         } else {
-            h.append("<p>Mode 09 ECU identification unavailable.</p>\n");
+            h.append("<p>Mode 09 ECU identification not run or unavailable.</p>\n");
         }
         h.append("</section>\n");
 
@@ -177,6 +353,10 @@ final class InspectionReport {
         h.append("<section>\n<h2>2. Multi-ECU Health Scan</h2>\n");
         if (r.health != null) {
             h.append("<p>").append(escapeHtml(r.health.headline())).append("</p>\n");
+            if (r.health.interrupted && !r.health.interruptedReason.isEmpty()) {
+                h.append("<p><span class=\"badge warn\">INTERRUPTED</span> ")
+                 .append(escapeHtml(r.health.interruptedReason)).append("</p>\n");
+            }
             h.append("<table><thead><tr><th>Module</th><th>Part #</th><th>Status</th><th>Details &amp; Trouble Codes</th></tr></thead><tbody>\n");
             for (MultiEcuScan.ModuleResult m : r.health.modules) {
                 if (m.status == MultiEcuScan.Status.NO_REPLY) continue;
@@ -204,32 +384,63 @@ final class InspectionReport {
             }
             h.append("</tbody></table>\n");
         } else {
-            h.append("<p>Multi-ECU health scan unavailable.</p>\n");
+            h.append("<p>Multi-ECU health scan not run or unavailable.</p>\n");
         }
         h.append("</section>\n");
 
-        // Section 3: Emissions Readiness & Freeze Frame
+        // Section 3: Emissions Readiness & Freeze Frame (freeze frame rendered independently of readiness availability, #74)
         h.append("<section>\n<h2>3. Emissions Readiness &amp; Freeze Frame</h2>\n");
-        if (r.readiness != null && r.readiness.statusAvailable) {
-            h.append("<p>").append(escapeHtml(r.readiness.headline())).append("</p>\n");
-            h.append("<table><thead><tr><th>Monitor</th><th>Status</th></tr></thead><tbody>\n");
-            for (ObdReadiness.Monitor m : r.readiness.monitors) {
-                if (!m.available) continue;
-                h.append("<tr><td>").append(escapeHtml(m.name)).append("</td><td><span class=\"badge ")
-                 .append(m.complete ? "ok\">READY" : "warn\">INCOMPLETE").append("</span></td></tr>\n");
+        if (r.readiness != null) {
+            if (r.readiness.statusAvailable) {
+                h.append("<p>").append(escapeHtml(r.readiness.headline())).append("</p>\n");
+                h.append("<table><thead><tr><th>Monitor</th><th>Status</th></tr></thead><tbody>\n");
+                int renderedMonitors = 0;
+                for (ObdReadiness.Monitor m : r.readiness.monitors) {
+                    if (!m.available) continue;
+                    renderedMonitors++;
+                    h.append("<tr><td>").append(escapeHtml(m.name)).append("</td><td><span class=\"badge ")
+                     .append(m.complete ? "ok\">READY" : "warn\">INCOMPLETE").append("</span></td></tr>\n");
+                }
+                if (renderedMonitors == 0) {
+                    h.append("<tr><td colspan=\"2\">No supported readiness monitors reported.</td></tr>\n");
+                }
+                h.append("</tbody></table>\n");
+            } else {
+                h.append("<p>Emissions readiness monitors unavailable (Mode 01 PID 01).</p>\n");
             }
-            h.append("</tbody></table>\n");
+
+            h.append("<h3>Freeze Frame (Mode 02 · Frame 00)</h3>\n");
             if (r.readiness.freezeState == ObdReadiness.FreezeFrameState.PRESENT && !r.readiness.freezeDtc.isEmpty()) {
-                h.append("<p><strong>Freeze Frame DTC:</strong> ").append(escapeHtml(r.readiness.freezeDtc)).append("</p>\n");
+                h.append("<p><strong>Trigger DTC:</strong> ").append(escapeHtml(r.readiness.freezeDtc));
+                if (!r.readiness.freezeDtcDesc.isEmpty()) {
+                    h.append(" — ").append(escapeHtml(r.readiness.freezeDtcDesc));
+                }
+                h.append("</p>\n");
+                if (!r.readiness.freezeItems.isEmpty()) {
+                    h.append("<div class=\"grid\">\n");
+                    for (VehicleCheck.TelemetryItem fi : r.readiness.freezeItems) {
+                        h.append("<div class=\"card\"><div class=\"k\">").append(escapeHtml(fi.label))
+                         .append("</div><div class=\"v\">").append(escapeHtml(fi.value)).append("</div></div>\n");
+                    }
+                    h.append("</div>\n");
+                } else {
+                    h.append("<p>No additional freeze-frame sensor PIDs returned.</p>\n");
+                }
+            } else if (r.readiness.freezeState == ObdReadiness.FreezeFrameState.NONE_STORED) {
+                h.append("<p>No freeze frame stored (confirmed 0000).</p>\n");
+            } else {
+                String fd = r.readiness.freezeDetail.isEmpty() ? r.readiness.freezeHeadline() : r.readiness.freezeDetail;
+                h.append("<p>").append(escapeHtml(fd)).append("</p>\n");
             }
         } else {
-            h.append("<p>Emissions readiness unavailable.</p>\n");
+            h.append("<p>Emissions readiness and freeze frame not run or unavailable.</p>\n");
         }
         h.append("</section>\n");
 
         // Section 4: Engine Sensor Snapshot
         h.append("<section>\n<h2>4. Engine Sensor Snapshot</h2>\n");
         if (r.snapshot != null && !r.snapshot.items.isEmpty()) {
+            h.append("<p>").append(escapeHtml(r.snapshotSummary())).append("</p>\n");
             h.append("<div class=\"grid\">\n");
             for (VehicleCheck.TelemetryItem it : r.snapshot.items) {
                 SensorAlerts.Alert al = SensorAlerts.evaluate(it.label, it.value);
@@ -271,11 +482,15 @@ final class InspectionReport {
         return out.toString();
     }
 
-    private static String stateLabel(ObdVehicleInfo.FieldState s) {
-        if (s == ObdVehicleInfo.FieldState.UNSUPPORTED) return "Not supported by ECU";
-        if (s == ObdVehicleInfo.FieldState.DECLINED) return "Declined by ECU";
-        if (s == ObdVehicleInfo.FieldState.INVALID) return "Invalid / malformed reply";
-        return "Unavailable";
+    private static String stateLabel(ObdVehicleInfo.FieldState st) {
+        if (st == null) return "Unavailable";
+        switch (st) {
+            case OK: return "OK";
+            case UNSUPPORTED: return "Not supported by ECU";
+            case DECLINED: return "Declined by ECU";
+            case INVALID: return "Invalid reply";
+            default: return "Unavailable";
+        }
     }
 
     private static String join(List<String> items) {

@@ -68,7 +68,7 @@ public final class MainActivity extends Activity {
     private boolean btReady;
     private boolean suppressPickerSave;
 
-    private String started = "", reportStatus = "", summaryText = "";
+    private String started = "", reportStatus = "", summaryText = "", activeStandaloneComparison = "";
     private byte[] pendingBytes;
     private boolean pendingExportOriginal;
     private int pendingExportReq;
@@ -659,10 +659,12 @@ public final class MainActivity extends Activity {
                 activeBatteryReport = diagSnap.battery;
                 activeAdapterProfile = diagSnap.adapterProfile;
                 activeInspection = diagSnap.inspection;
-                activeReadinessAssist = diagSnap.readinessAssist;
+                activeReadinessAssist = diagSnap.readinessAssist != null && diagSnap.readinessAssist.running
+                        ? diagSnap.readinessAssist.stopped() : diagSnap.readinessAssist;
                 activeTelemetry = diagSnap.telemetry;
                 activeLiveLog = diagSnap.liveLog;
             }
+            activeStandaloneComparison = saved.getString("standaloneCmp", "");
             setStatusText(saved.getString("status", ""));
         } else {
             setStatusText("");
@@ -680,6 +682,7 @@ public final class MainActivity extends Activity {
         activeReadinessAssist = null;
         activeTelemetry = null;
         activeLiveLog = null;
+        activeStandaloneComparison = "";
         showRawLog = false;
         RetainedDiagnostics.shared().clear();
         RetainedDiagnostics.clearPendingCsv(getCacheDir());
@@ -841,8 +844,11 @@ public final class MainActivity extends Activity {
         backupRow.setVisibility((showKon || showCuf) ? View.VISIBLE : View.GONE);
         saveCsv.setVisibility(showCsv ? View.VISIBLE : View.GONE);
         if (showCsv) {
-            int n = activeLiveLog.rowCount();
-            saveCsv.setText("Export live CSV log (" + n + (n == 1 ? " sample)" : " samples)"));
+            int retained = activeLiveLog.rowCount();
+            int total = activeLiveLog.totalFrameCount();
+            saveCsv.setText(activeLiveLog.isCapped()
+                    ? "Export live CSV log (latest " + retained + " of " + total + " samples)"
+                    : "Export live CSV log (" + retained + (retained == 1 ? " sample)" : " samples)"));
         }
         reportRow.setVisibility(idleWithReport ? View.VISIBLE : View.GONE);
         compare.setVisibility(canCompare ? View.VISIBLE : View.GONE);
@@ -988,7 +994,7 @@ public final class MainActivity extends Activity {
             if (r.health != null && r.health.modules.size() > 1) {
                 Button cmpBtn = makeOutlinedButton("Compare health scan with history…",
                         theme.surface, theme.border, theme.textPrimary,
-                        v -> compareCurrentHealthWithHistory(r.health));
+                        v -> compareCurrentHealthWithHistory(r.health, r.maskedVin, r.vehicleId));
                 cmpBtn.setTextSize(12);
                 cmpBtn.setMinHeight(dp(36));
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
@@ -1006,17 +1012,27 @@ public final class MainActivity extends Activity {
         slp.topMargin = dp(8);
         summaryCard.setLayoutParams(slp);
         addKeyValueRow(summaryCard, "1. Mode 09 ECU Info",
-                r.vehicleInfo != null ? r.vehicleInfo.headline() : "Unavailable", false);
+                r.vehicleInfo != null ? r.vehicleInfo.headline() : "Not run / unavailable", false);
         addKeyValueRow(summaryCard, "2. Multi-ECU Health Scan",
-                r.health != null ? r.health.headline() : "Unavailable", false);
+                r.health != null ? r.health.headline() : "Not run / unavailable", false);
         addKeyValueRow(summaryCard, "3. Emissions Readiness",
-                r.readiness != null ? r.readiness.headline() : "Unavailable", false);
+                r.readiness != null
+                        ? (r.readiness.headline() + " · " + r.readiness.freezeHeadline())
+                        : "Not run / unavailable", false);
         addKeyValueRow(summaryCard, "4. Engine Sensor Snapshot",
-                r.snapshot != null ? (r.snapshot.items.size() + " sensors captured") : "Unavailable", false);
+                r.snapshotSummary(), false);
+        if (r.partial && !r.coverageGaps.isEmpty()) {
+            StringBuilder gapsSb = new StringBuilder();
+            for (int i = 0; i < r.coverageGaps.size(); i++) {
+                if (i > 0) gapsSb.append("; ");
+                gapsSb.append(r.coverageGaps.get(i));
+            }
+            addKeyValueRow(summaryCard, "Coverage notes", gapsSb.toString(), false);
+        }
         diagPanel.addView(summaryCard);
 
         if (r.health != null) {
-            renderHealthCards(r.health);
+            renderHealthCards(r.health, r.maskedVin, r.vehicleId);
         }
     }
 
@@ -1039,9 +1055,19 @@ public final class MainActivity extends Activity {
         StringBuilder subSb = new StringBuilder("Polls: ").append(r.pollCount);
         if (r.warmupsSinceClear >= 0) subSb.append(" · Warm-ups: ").append(r.warmupsSinceClear);
         if (r.distanceSinceClearKm >= 0) subSb.append(" · Since clear: ").append(r.distanceSinceClearKm).append(" km");
-        if (r.coolantC != Integer.MIN_VALUE) subSb.append("\nCoolant ").append(r.coolantC).append(" °C");
-        if (r.speedKmh >= 0) subSb.append(" · ").append(r.speedKmh).append(" km/h");
-        if (r.rpm >= 0) subSb.append(String.format(Locale.ROOT, " · %.0f rpm", r.rpm));
+        StringBuilder liveLine = new StringBuilder();
+        if (r.coolantC != Integer.MIN_VALUE) liveLine.append("Coolant ").append(r.coolantC).append(" °C");
+        if (r.speedKmh >= 0) {
+            if (liveLine.length() > 0) liveLine.append(" · ");
+            liveLine.append(r.speedKmh).append(" km/h");
+        }
+        if (r.rpm >= 0) {
+            if (liveLine.length() > 0) liveLine.append(" · ");
+            liveLine.append(String.format(Locale.ROOT, "%.0f rpm", r.rpm));
+        }
+        if (liveLine.length() > 0) subSb.append('\n').append(liveLine);
+        if (!r.running && !r.stopReason.isEmpty()) subSb.append('\n').append(r.stopReason);
+        subSb.append('\n').append(r.verdict);
         TextView sub = new TextView(this);
         sub.setText(subSb.toString());
         sub.setTextSize(12);
@@ -1059,12 +1085,30 @@ public final class MainActivity extends Activity {
             dlp.topMargin = dp(8);
             doneCard.setLayoutParams(dlp);
             TextView dt = new TextView(this);
-            dt.setText("Just completed this session: " + joinList(r.newlyCompleted, ", "));
+            dt.setText("Completed & currently ready this session: " + joinList(r.newlyCompleted, ", "));
             dt.setTextSize(13);
             dt.setTypeface(Typeface.DEFAULT_BOLD);
             dt.setTextColor(theme.accentSoftText);
             doneCard.addView(dt);
             diagPanel.addView(doneCard);
+        }
+
+        List<String> regressed = r.regressedCompletions();
+        if (!regressed.isEmpty()) {
+            LinearLayout regCard = new LinearLayout(this);
+            regCard.setOrientation(LinearLayout.VERTICAL);
+            regCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+            regCard.setBackground(theme.borderedPanel(theme.amberBg, theme.amberText, dp(13), dp(1)));
+            LinearLayout.LayoutParams rglp = new LinearLayout.LayoutParams(-1, -2);
+            rglp.topMargin = dp(8);
+            regCard.setLayoutParams(rglp);
+            TextView rt = new TextView(this);
+            rt.setText("Completed earlier in session (currently incomplete): " + joinList(regressed, ", "));
+            rt.setTextSize(12);
+            rt.setTypeface(Typeface.DEFAULT_BOLD);
+            rt.setTextColor(theme.amberText);
+            regCard.addView(rt);
+            diagPanel.addView(regCard);
         }
 
         if (r.latestReadiness != null && r.latestReadiness.statusAvailable) {
@@ -1102,8 +1146,7 @@ public final class MainActivity extends Activity {
                 top.addView(nm, new LinearLayout.LayoutParams(0, -2, 1f));
 
                 TextView st = new TextView(this);
-                boolean justDone = r.newlyCompleted.contains(m.name);
-                st.setText(justDone ? "READY ✓ NEW" : (m.complete ? "READY" : "INCOMPLETE"));
+                st.setText(ReadinessAssistant.monitorBadge(m, r));
                 st.setTextSize(11);
                 st.setTypeface(Typeface.DEFAULT_BOLD);
                 st.setTextColor(m.complete ? theme.accentSoftText : theme.amberText);
@@ -1143,13 +1186,17 @@ public final class MainActivity extends Activity {
         headTitle.setTypeface(Typeface.DEFAULT_BOLD);
         headTitle.setTextColor(frame.voltageWarn ? theme.rust : theme.accentSoftText);
         header.addView(headTitle);
-        if (frame.live && activeLiveLog != null && activeLiveLog.rowCount() > 0) {
+        if (frame.live && activeLiveLog != null && activeLiveLog.totalFrameCount() > 0) {
             TextView rec = new TextView(this);
-            int rows = activeLiveLog.rowCount();
+            int total = activeLiveLog.totalFrameCount();
+            int retained = activeLiveLog.rowCount();
             double hz = activeLiveLog.sampleRateHz();
             String rateStr = hz > 0.0 ? String.format(Locale.ROOT, " · %.2f Hz", hz) : "";
+            String countStr = activeLiveLog.isCapped()
+                    ? (total + " samples (CSV retains latest " + retained + ")")
+                    : (total + (total == 1 ? " sample" : " samples"));
             rec.setText((isSessionActive() ? "Recording CSV · " : "Session complete · ")
-                    + rows + (rows == 1 ? " sample" : " samples") + rateStr + " (Min / Avg / Max & sparklines)");
+                    + countStr + rateStr + " (Min / Avg / Max & sparklines)");
             rec.setTextSize(12);
             rec.setTextColor(theme.textSecondary);
             rec.setPadding(0, dp(2), 0, 0);
@@ -1606,6 +1653,7 @@ public final class MainActivity extends Activity {
                         started = VehicleCheck.timestamp();
                         reportStatus = "Direct backup-to-backup comparison.";
                         summaryText = diff;
+                        activeStandaloneComparison = diff;
                         activeTab = TAB_SUMMARY;
                         showRawLog = true;
                         setStatusText("Compared " + base.fileName + " vs " + other.fileName + ".");
@@ -1631,6 +1679,10 @@ public final class MainActivity extends Activity {
     }
 
     private void renderHealthCards(MultiEcuScan.Report health) {
+        renderHealthCards(health, "", "");
+    }
+
+    private void renderHealthCards(MultiEcuScan.Report health, String maskedVin, String vehicleId) {
         boolean hasFaults = health.totalDtcs > 0;
         boolean warn = hasFaults || health.incomplete;
         LinearLayout banner = new LinearLayout(this);
@@ -1666,7 +1718,7 @@ public final class MainActivity extends Activity {
         if (!isSessionActive() && health.modules.size() > 1) {
             Button cmpHist = makeOutlinedButton("Compare with previous scan…",
                     theme.surface, theme.border, theme.textPrimary,
-                    v -> compareCurrentHealthWithHistory(health));
+                    v -> compareCurrentHealthWithHistory(health, maskedVin, vehicleId));
             cmpHist.setTextSize(12);
             cmpHist.setMinHeight(dp(36));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
@@ -2312,12 +2364,16 @@ public final class MainActivity extends Activity {
     }
 
     private void compareCurrentHealthWithHistory(MultiEcuScan.Report currentHealth) {
+        compareCurrentHealthWithHistory(currentHealth, "", "");
+    }
+
+    private void compareCurrentHealthWithHistory(MultiEcuScan.Report currentHealth, String maskedVin, String vehicleId) {
         if (currentHealth == null || isSessionActive() || !canPresentDialog()) return;
         final int scanToken = ++libraryScanToken;
         final File dir = historyDir();
-        // Derive profile strictly from the live health scan itself (never from an unrelated offline capture, #55).
+        // Derive profile strictly from the live scan/inspection itself (never from an unrelated offline capture, #55, #77).
         final DiagnosticHistory.Record currentRec = DiagnosticHistory.fromHealthReport(
-                currentHealth, "", System.currentTimeMillis());
+                currentHealth, maskedVin, vehicleId, System.currentTimeMillis());
         new Thread(() -> {
             List<DiagnosticHistory.Record> healthRecs = DiagnosticHistory.filterByKind(
                     DiagnosticHistory.loadAll(dir), DiagnosticHistory.Kind.HEALTH);
@@ -2764,6 +2820,7 @@ public final class MainActivity extends Activity {
         b.putString("reportStatus", writeRunning ? "ETACS write running in background…"
                 : (session == null ? reportStatus : interruption()));
         b.putString("summaryText", summaryText);
+        b.putString("standaloneCmp", activeStandaloneComparison);
         b.putInt("activeTab", activeTab);
         b.putBoolean("liveCap", editor.liveSessionCapture);
         b.putBoolean("expKon", editor.exportedKon);
@@ -2931,33 +2988,10 @@ public final class MainActivity extends Activity {
     }
 
     private String fullReportText() {
-        Etacs.Capture cap = editor.activeCapture;
-        StringBuilder sb = new StringBuilder();
-        sb.append("Diamond Controller ").append(VERSION)
-          .append("\nStarted ").append(started)
-          .append("\n").append(reportStatus)
-          .append("\n").append(summaryText);
-        if (cap != null && cap.hasCustom()) {
-            boolean edited = hasCustomEdits();
-            sb.append(edited ? "\n\n=== Decoded Custom (STAGED EDITS — not yet written) ===\n"
-                             : "\n\n=== Decoded Custom ===\n");
-            if (edited) {
-                sb.append(EtacsCatalog.formatDiff(EtacsCatalog.Bank.CUSTOM, cap.customData, editor.stagedCustom))
-                  .append("\n\n");
-            }
-            sb.append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.CUSTOM, editor.stagedCustom, ""));
-        }
-        if (cap != null && cap.hasVariant()) {
-            boolean edited = hasVariantEdits();
-            sb.append(edited ? "\n\n=== Decoded Variant (STAGED EDITS — not yet written) ===\n"
-                             : "\n\n=== Decoded Variant ===\n");
-            if (edited) {
-                sb.append(EtacsCatalog.formatDiff(EtacsCatalog.Bank.VARIANT, cap.variantData, editor.stagedVariant))
-                  .append("\n\n");
-            }
-            sb.append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.VARIANT, editor.stagedVariant, ""));
-        }
-        return sb.toString();
+        return BackupDiff.formatReportExport(
+                VERSION, started, reportStatus, summaryText,
+                activeStandaloneComparison, activeTab == TAB_SUMMARY,
+                editor.activeCapture, editor.stagedCustom, editor.stagedVariant);
     }
 
     private void exportTextReport() {
@@ -3851,7 +3885,8 @@ public final class MainActivity extends Activity {
                 activeAdapterProfile = null;
                 activeReadinessAssist = null;
                 if (inspection.health != null && inspection.health.modules.size() > 1) {
-                    DiagnosticHistory.Record rec = DiagnosticHistory.fromHealthReport(inspection.health, "", System.currentTimeMillis());
+                    DiagnosticHistory.Record rec = DiagnosticHistory.fromHealthReport(
+                            inspection.health, inspection.maskedVin, inspection.vehicleId, System.currentTimeMillis());
                     if (rec != null) {
                         rememberProfileForAdapter(device.getAddress(), rec.profileKey);
                         saveDiagnosticHistoryAsync(rec);
@@ -3866,8 +3901,11 @@ public final class MainActivity extends Activity {
                 activeBatteryReport = null;
                 activeTelemetry = null;
                 activeReadinessAssist = null;
-            } else if (readinessAssist != null) {
-                activeReadinessAssist = readinessAssist;
+            } else if (readinessAssist != null || (mode == Mode.READINESS_ASSIST && activeReadinessAssist != null)) {
+                ReadinessAssistant.Report base = readinessAssist != null ? readinessAssist : activeReadinessAssist;
+                String stopNote = (message != null && !message.startsWith("Readiness assistant stopped.")) ? message : "";
+                activeReadinessAssist = base.stopped(stopNote);
+                summaryText = activeReadinessAssist.text;
                 activeInspection = null;
                 activeAdapterProfile = null;
                 activeHealthReport = null;
@@ -3875,9 +3913,6 @@ public final class MainActivity extends Activity {
                 activeVehicleInfo = null;
                 activeBatteryReport = null;
                 activeTelemetry = null;
-            } else if (mode == Mode.READINESS_ASSIST && activeReadinessAssist != null && activeReadinessAssist.running) {
-                activeReadinessAssist = activeReadinessAssist.stopped();
-                summaryText = activeReadinessAssist.text;
             } else {
                 if (health != null) {
                     activeHealthReport = health;

@@ -44,12 +44,15 @@ final class DiagnosticHistory {
         }
     }
 
+    enum IdentityMatch { CONFIRMED_SAME, AMBIGUOUS, DIFFERENT }
+
     static final class Record {
         final String id;
         final Kind kind;
         final String timestamp;
         final long savedAtMs;
         final String profileKey;
+        final String vehicleId;
         final int respondedCount;
         final int unscannedCount;
         final int totalDtcs;
@@ -64,11 +67,20 @@ final class DiagnosticHistory {
                int respondedCount, int unscannedCount, int totalDtcs, boolean incomplete,
                String headline, List<ModuleRecord> modules,
                String freezeDtc, int readyCount, int incompleteMonitors) {
+            this(id, kind, timestamp, savedAtMs, profileKey, "", respondedCount, unscannedCount,
+                    totalDtcs, incomplete, headline, modules, freezeDtc, readyCount, incompleteMonitors);
+        }
+
+        Record(String id, Kind kind, String timestamp, long savedAtMs, String profileKey, String vehicleId,
+               int respondedCount, int unscannedCount, int totalDtcs, boolean incomplete,
+               String headline, List<ModuleRecord> modules,
+               String freezeDtc, int readyCount, int incompleteMonitors) {
             this.id = id == null ? "" : id;
             this.kind = kind == null ? Kind.HEALTH : kind;
             this.timestamp = timestamp == null ? "" : timestamp;
             this.savedAtMs = savedAtMs;
             this.profileKey = (profileKey == null || profileKey.isEmpty()) ? "OBD Vehicle" : profileKey;
+            this.vehicleId = vehicleId == null ? "" : vehicleId.trim();
             this.respondedCount = respondedCount;
             this.unscannedCount = unscannedCount;
             this.totalDtcs = totalDtcs;
@@ -103,19 +115,23 @@ final class DiagnosticHistory {
     static final class DiffResult {
         final Record older;
         final Record newer;
+        final IdentityMatch identityMatch;
         final boolean differentProfiles;
+        final boolean ambiguousIdentity;
         final List<String> newFaults;
         final List<String> recurringFaults;
         final List<String> resolvedFaults;
         final List<String> coverageNotes;
         final String text;
 
-        DiffResult(Record older, Record newer, boolean differentProfiles,
+        DiffResult(Record older, Record newer, IdentityMatch identityMatch,
                    List<String> newFaults, List<String> recurringFaults,
                    List<String> resolvedFaults, List<String> coverageNotes) {
             this.older = older;
             this.newer = newer;
-            this.differentProfiles = differentProfiles;
+            this.identityMatch = identityMatch == null ? IdentityMatch.AMBIGUOUS : identityMatch;
+            this.differentProfiles = this.identityMatch != IdentityMatch.CONFIRMED_SAME;
+            this.ambiguousIdentity = this.identityMatch == IdentityMatch.AMBIGUOUS;
             this.newFaults = Collections.unmodifiableList(new ArrayList<>(newFaults));
             this.recurringFaults = Collections.unmodifiableList(new ArrayList<>(recurringFaults));
             this.resolvedFaults = Collections.unmodifiableList(new ArrayList<>(resolvedFaults));
@@ -125,13 +141,20 @@ final class DiagnosticHistory {
 
         private String formatDiff() {
             StringBuilder sb = new StringBuilder();
-            if (differentProfiles) {
+            if (identityMatch == IdentityMatch.DIFFERENT) {
                 sb.append("Cross-Vehicle Diagnostic Comparison (Different Profiles)\n");
                 sb.append("Vehicle A · ").append(older.profileKey).append(" · ").append(older.timestamp)
                   .append(" (").append(older.headline).append(")\n");
                 sb.append("Vehicle B · ").append(newer.profileKey).append(" · ").append(newer.timestamp)
                   .append(" (").append(newer.headline).append(")\n");
-                sb.append("Note · These scans belong to different vehicle profiles; differences do not indicate repairs or regressions.\n");
+                sb.append("Note · These scans belong to different vehicles; differences do not indicate repairs or regressions.\n");
+            } else if (identityMatch == IdentityMatch.AMBIGUOUS) {
+                sb.append("Diagnostic Comparison (Unconfirmed Vehicle Identity)\n");
+                sb.append("Scan A · ").append(older.profileKey).append(" · ").append(older.timestamp)
+                  .append(" (").append(older.headline).append(")\n");
+                sb.append("Scan B · ").append(newer.profileKey).append(" · ").append(newer.timestamp)
+                  .append(" (").append(newer.headline).append(")\n");
+                sb.append("Note · Vehicle identity could not be uniquely confirmed across both scans (part-only, missing VIN, or conflicting identifiers). Showing neutral differences rather than new/resolved faults.\n");
             } else {
                 sb.append("Diagnostic Scan Comparison\n");
                 sb.append("Vehicle · ").append(newer.profileKey).append('\n');
@@ -140,16 +163,24 @@ final class DiagnosticHistory {
             }
 
             if (newFaults.isEmpty() && recurringFaults.isEmpty() && resolvedFaults.isEmpty() && coverageNotes.isEmpty()) {
-                sb.append(differentProfiles
-                        ? "\nNo fault differences — both vehicles are clean across comparable modules."
-                        : "\nNo fault changes — both scans are clean across comparable modules.");
+                if (identityMatch == IdentityMatch.DIFFERENT) {
+                    sb.append("\nNo fault differences — both vehicles are clean across comparable modules.");
+                } else if (identityMatch == IdentityMatch.AMBIGUOUS) {
+                    sb.append("\nNo fault differences — both scans are clean across comparable modules.");
+                } else {
+                    sb.append("\nNo fault changes — both scans are clean across comparable modules.");
+                }
                 return sb.toString();
             }
 
-            if (differentProfiles) {
+            if (identityMatch == IdentityMatch.DIFFERENT) {
                 sb.append("\nSummary · ").append(newFaults.size()).append(" only in Vehicle B · ")
                   .append(recurringFaults.size()).append(" in both · ")
                   .append(resolvedFaults.size()).append(" only in Vehicle A");
+            } else if (identityMatch == IdentityMatch.AMBIGUOUS) {
+                sb.append("\nSummary · ").append(newFaults.size()).append(" only in Scan B · ")
+                  .append(recurringFaults.size()).append(" in both · ")
+                  .append(resolvedFaults.size()).append(" only in Scan A");
             } else {
                 sb.append("\nSummary · ").append(newFaults.size()).append(" new · ")
                   .append(recurringFaults.size()).append(" recurring · ")
@@ -157,15 +188,33 @@ final class DiagnosticHistory {
             }
 
             if (!newFaults.isEmpty()) {
-                sb.append(differentProfiles ? "\n\n=== ONLY IN VEHICLE B (" + newer.profileKey + ") ===" : "\n\n=== NEW FAULTS ===");
+                if (identityMatch == IdentityMatch.DIFFERENT) {
+                    sb.append("\n\n=== ONLY IN VEHICLE B (").append(newer.profileKey).append(") ===");
+                } else if (identityMatch == IdentityMatch.AMBIGUOUS) {
+                    sb.append("\n\n=== ONLY IN SCAN B (").append(newer.profileKey).append(") ===");
+                } else {
+                    sb.append("\n\n=== NEW FAULTS ===");
+                }
                 for (String s : newFaults) sb.append("\n+ ").append(s);
             }
             if (!recurringFaults.isEmpty()) {
-                sb.append(differentProfiles ? "\n\n=== IN BOTH VEHICLES ===" : "\n\n=== RECURRING FAULTS ===");
+                if (identityMatch == IdentityMatch.DIFFERENT) {
+                    sb.append("\n\n=== IN BOTH VEHICLES ===");
+                } else if (identityMatch == IdentityMatch.AMBIGUOUS) {
+                    sb.append("\n\n=== IN BOTH SCANS ===");
+                } else {
+                    sb.append("\n\n=== RECURRING FAULTS ===");
+                }
                 for (String s : recurringFaults) sb.append("\n= ").append(s);
             }
             if (!resolvedFaults.isEmpty()) {
-                sb.append(differentProfiles ? "\n\n=== ONLY IN VEHICLE A (" + older.profileKey + ") ===" : "\n\n=== RESOLVED FAULTS ===");
+                if (identityMatch == IdentityMatch.DIFFERENT) {
+                    sb.append("\n\n=== ONLY IN VEHICLE A (").append(older.profileKey).append(") ===");
+                } else if (identityMatch == IdentityMatch.AMBIGUOUS) {
+                    sb.append("\n\n=== ONLY IN SCAN A (").append(older.profileKey).append(") ===");
+                } else {
+                    sb.append("\n\n=== RESOLVED FAULTS ===");
+                }
                 for (String s : resolvedFaults) sb.append("\n- ").append(s);
             }
             if (!coverageNotes.isEmpty()) {
@@ -178,9 +227,73 @@ final class DiagnosticHistory {
 
     private DiagnosticHistory() {}
 
+    /**
+     * Derives a non-reversible truncated SHA-256 fingerprint from a full 17-char VIN so distinct
+     * vehicles sharing an ETACS part or masked VIN prefix are never merged, while raw VINs are
+     * never persisted or exported (#77).
+     */
+    static String vehicleIdFromVin(String vin) {
+        if (vin == null) return "";
+        String t = vin.trim().toUpperCase(Locale.ROOT);
+        if (t.length() != 17 || !t.matches("[A-HJ-NPR-Z0-9]{17}")) return "";
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(("dc-vehicle-id-v1:" + t).getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder("vin:");
+            for (int i = 0; i < 8; i++) {
+                hex.append(String.format(Locale.ROOT, "%02x", hash[i] & 0xFF));
+            }
+            return hex.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return "";
+        }
+    }
+
+    private static String extractEtacsPart(Record r) {
+        if (r == null) return "";
+        for (ModuleRecord m : r.modules) {
+            if (m.name.startsWith("ETACS") && !m.partNumber.isEmpty()) {
+                return m.partNumber.trim().toUpperCase(Locale.ROOT);
+            }
+        }
+        String pk = r.profileKey == null ? "" : r.profileKey.trim();
+        if (pk.startsWith("ETACS ")) return pk.substring(6).trim().toUpperCase(Locale.ROOT);
+        int dot = pk.indexOf(" · ");
+        if (dot > 0) return pk.substring(0, dot).trim().toUpperCase(Locale.ROOT);
+        return "";
+    }
+
+    private static String extractMaskedVinTag(Record r) {
+        if (r == null || r.profileKey == null) return "";
+        String pk = r.profileKey.trim();
+        int dot = pk.indexOf(" · ");
+        String cand = dot >= 0 ? pk.substring(dot + 3).trim() : pk;
+        return cand.contains("*") ? cand.toUpperCase(Locale.ROOT) : "";
+    }
+
+    static IdentityMatch matchIdentity(Record a, Record b) {
+        if (a == null || b == null) return IdentityMatch.AMBIGUOUS;
+        String partA = extractEtacsPart(a);
+        String partB = extractEtacsPart(b);
+        boolean partsConflict = !partA.isEmpty() && !partB.isEmpty() && !partA.equalsIgnoreCase(partB);
+
+        if (!a.vehicleId.isEmpty() && !b.vehicleId.isEmpty()) {
+            if (!a.vehicleId.equals(b.vehicleId)) return IdentityMatch.DIFFERENT;
+            if (partsConflict) return IdentityMatch.AMBIGUOUS;
+            return IdentityMatch.CONFIRMED_SAME;
+        }
+        if (partsConflict) return IdentityMatch.DIFFERENT;
+        String vinA = extractMaskedVinTag(a);
+        String vinB = extractMaskedVinTag(b);
+        if (!vinA.isEmpty() && !vinB.isEmpty() && !vinA.equals(vinB)) {
+            return IdentityMatch.DIFFERENT;
+        }
+        // Part-only, missing VIN, or one-sided VIN records cannot uniquely confirm the same vehicle (#77).
+        return IdentityMatch.AMBIGUOUS;
+    }
+
     static boolean sameVehicleProfile(Record a, Record b) {
-        if (a == null || b == null) return false;
-        return a.profileKey.equalsIgnoreCase(b.profileKey);
+        return matchIdentity(a, b) == IdentityMatch.CONFIRMED_SAME;
     }
 
     static String deriveProfileKey(MultiEcuScan.Report report, String maskedVin) {
@@ -200,7 +313,11 @@ final class DiagnosticHistory {
         return "OBD Vehicle";
     }
 
-    static Record fromHealthReport(MultiEcuScan.Report report, String maskedVin, long nowMs) {
+    static Record fromHealthReport(MultiEcuScan.Report report, String vinOrMasked, long nowMs) {
+        return fromHealthReport(report, vinOrMasked, vehicleIdFromVin(vinOrMasked), nowMs);
+    }
+
+    static Record fromHealthReport(MultiEcuScan.Report report, String vinOrMasked, String vehicleId, long nowMs) {
         if (report == null) return null;
         List<ModuleRecord> mods = new ArrayList<>();
         for (MultiEcuScan.ModuleResult m : report.modules) {
@@ -216,8 +333,10 @@ final class DiagnosticHistory {
             mods.add(new ModuleRecord(m.name, m.txId, m.rxId, m.status, m.partNumber, codes, m.modeCoverage));
         }
         String id = PREFIX + nowMs + "-health";
+        String resolvedVehicleId = (vehicleId != null && !vehicleId.trim().isEmpty())
+                ? vehicleId.trim() : vehicleIdFromVin(vinOrMasked);
         return new Record(id, Kind.HEALTH, report.timestamp, nowMs,
-                deriveProfileKey(report, maskedVin),
+                deriveProfileKey(report, vinOrMasked), resolvedVehicleId,
                 report.respondedCount, report.unscannedCount, report.totalDtcs,
                 report.incomplete, report.headline(), mods, "", 0, 0);
     }
@@ -311,7 +430,7 @@ final class DiagnosticHistory {
         if (older == null || newer == null) {
             throw new IllegalArgumentException("Two health scan records are required.");
         }
-        boolean differentProfiles = !sameVehicleProfile(older, newer);
+        IdentityMatch idMatch = matchIdentity(older, newer);
         Map<String, ModuleRecord> oldMap = new LinkedHashMap<>();
         for (ModuleRecord m : older.modules) oldMap.put(m.name, m);
         Map<String, ModuleRecord> newMap = new LinkedHashMap<>();
@@ -371,7 +490,7 @@ final class DiagnosticHistory {
                 }
             }
         }
-        return new DiffResult(older, newer, differentProfiles, newFaults, recurringFaults, resolvedFaults, coverageNotes);
+        return new DiffResult(older, newer, idMatch, newFaults, recurringFaults, resolvedFaults, coverageNotes);
     }
 
     private static void compareObdByMode(String modName, ModuleRecord om, ModuleRecord nm,
@@ -453,12 +572,13 @@ final class DiagnosticHistory {
 
     private static String serialize(Record r) {
         StringBuilder sb = new StringBuilder();
-        sb.append("v=2\n");
+        sb.append("v=3\n");
         sb.append("id=").append(clean(r.id)).append('\n');
         sb.append("kind=").append(r.kind.name()).append('\n');
         sb.append("ts=").append(clean(r.timestamp)).append('\n');
         sb.append("savedAt=").append(r.savedAtMs).append('\n');
         sb.append("profile=").append(clean(r.profileKey)).append('\n');
+        if (!r.vehicleId.isEmpty()) sb.append("vehicleId=").append(clean(r.vehicleId)).append('\n');
         sb.append("responded=").append(r.respondedCount).append('\n');
         sb.append("unscanned=").append(r.unscannedCount).append('\n');
         sb.append("totalDtcs=").append(r.totalDtcs).append('\n');
@@ -484,7 +604,7 @@ final class DiagnosticHistory {
 
     static Record parse(String text) {
         if (text == null || text.isEmpty()) return null;
-        String id = "", ts = "", profile = "OBD Vehicle", headline = "", freezeDtc = "";
+        String id = "", ts = "", profile = "OBD Vehicle", vehicleId = "", headline = "", freezeDtc = "";
         Kind kind = Kind.HEALTH;
         long savedAt = 0L;
         int responded = 0, unscanned = 0, totalDtcs = 0, readyCount = 0, incompleteMon = 0;
@@ -504,6 +624,7 @@ final class DiagnosticHistory {
             else if (k.equals("ts")) ts = v;
             else if (k.equals("savedAt")) savedAt = parseLong(v, 0L);
             else if (k.equals("profile")) profile = v;
+            else if (k.equals("vehicleId")) vehicleId = v;
             else if (k.equals("responded")) responded = parseInt(v, 0);
             else if (k.equals("unscanned")) unscanned = parseInt(v, 0);
             else if (k.equals("totalDtcs")) totalDtcs = parseInt(v, 0);
@@ -529,7 +650,7 @@ final class DiagnosticHistory {
             }
         }
         if (id.isEmpty() && ts.isEmpty()) return null;
-        return new Record(id, kind, ts, savedAt, profile, responded, unscanned, totalDtcs,
+        return new Record(id, kind, ts, savedAt, profile, vehicleId, responded, unscanned, totalDtcs,
                 incomplete, headline, mods, freezeDtc, readyCount, incompleteMon);
     }
 

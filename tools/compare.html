@@ -79,9 +79,11 @@ function bindFileInput(slot, inputId, dropId) {
       fileState[slot] = {bytes, name: file.name};
       if (Etacs.looksLikeCodingFile(bytes)) {
         const rec = Etacs.decodeCodingFile(bytes, file.name);
+        const integLabel = rec.integrityValid
+          ? 'CRC ' + rec.computedCrc + ' OK'
+          : rec.integrityIssues.join('; ');
         byId(slot).value = '[Loaded ' + file.name + ' · ' + rec.bank + ' · '
-          + (rec.part || 'unknown part') + ' · ' + rec.bytes.length + ' bytes · CRC '
-          + (rec.integrityValid ? rec.computedCrc + ' OK' : 'FAILED (' + rec.declaredCrc + ' vs ' + rec.computedCrc + ')') + ']';
+          + (rec.part || 'unknown part') + ' · ' + rec.bytes.length + ' bytes · ' + integLabel + ']';
       } else {
         byId(slot).value = new TextDecoder('utf-8').decode(bytes);
       }
@@ -109,8 +111,23 @@ function resolveSlot(slot) {
   return Etacs.parseInput(byId(slot).value, '');
 }
 
-function chooseBank(parsed) {
-  const wanted = bankSel ? bankSel.value : 'AUTO';
+function chooseBank(parsed, forcedBank) {
+  const wanted = forcedBank || (bankSel ? bankSel.value : 'AUTO');
+  if (parsed.sourceType === 'raw_hex') {
+    if (wanted === 'VARIANT') {
+      if (parsed.bytes.length < 40 || parsed.bytes.length > 64) {
+        throw new Error('Raw hex length (' + parsed.bytes.length + ' bytes) is outside Variant range (40–64 bytes).');
+      }
+      return {bank: 'VARIANT', bytes: parsed.bytes};
+    }
+    if (wanted === 'CUSTOM') {
+      if (parsed.bytes.length < 8 || parsed.bytes.length > 64) {
+        throw new Error('Raw hex length (' + parsed.bytes.length + ' bytes) is outside Custom range (8–64 bytes).');
+      }
+      return {bank: 'CUSTOM', bytes: parsed.bytes};
+    }
+    return {bank: parsed.bank, bytes: parsed.bytes};
+  }
   if (wanted === 'VARIANT') {
     const bytes = parsed.variantBytes || (parsed.bank === 'VARIANT' ? parsed.bytes : null);
     if (!bytes) throw new Error('No Variant coding payload found in input.');
@@ -124,6 +141,31 @@ function chooseBank(parsed) {
   return {bank: parsed.bank, bytes: parsed.bytes};
 }
 
+function resolveCompareBanks(parsedA, parsedB) {
+  const wanted = bankSel ? bankSel.value : 'AUTO';
+  if (wanted !== 'AUTO') {
+    return {a: chooseBank(parsedA, wanted), b: chooseBank(parsedB, wanted)};
+  }
+  let a = chooseBank(parsedA, 'AUTO');
+  let b = chooseBank(parsedB, 'AUTO');
+  if (a.bank !== b.bank) {
+    // If one input contains both banks (e.g. full report) or is raw hex, align to the other side's bank.
+    if (b.bank === 'VARIANT' && (parsedA.variantBytes || (parsedA.sourceType === 'raw_hex' && parsedA.bytes.length >= 40))) {
+      a = chooseBank(parsedA, 'VARIANT');
+    } else if (a.bank === 'VARIANT' && (parsedB.variantBytes || (parsedB.sourceType === 'raw_hex' && parsedB.bytes.length >= 40))) {
+      b = chooseBank(parsedB, 'VARIANT');
+    } else if (b.bank === 'CUSTOM' && (parsedA.customBytes || parsedA.sourceType === 'raw_hex')) {
+      a = chooseBank(parsedA, 'CUSTOM');
+    } else if (a.bank === 'CUSTOM' && (parsedB.customBytes || parsedB.sourceType === 'raw_hex')) {
+      b = chooseBank(parsedB, 'CUSTOM');
+    }
+  }
+  if (a.bank !== b.bank) {
+    throw new Error('Cannot compare ' + a.bank + ' against ' + b.bank + '. Choose matching banks.');
+  }
+  return {a, b};
+}
+
 function formatPos(item) {
   return item.mask === 0
     ? '[B' + item.byte + '-' + (item.byte + 1) + ' u16]'
@@ -131,15 +173,25 @@ function formatPos(item) {
       ' = 0x' + item.code.toString(16).toUpperCase() + ']';
 }
 
+function integrityLines(parsed, bank, prefix) {
+  const info = Etacs.integrityForBank(parsed, bank);
+  if (info.status === 'VERIFIED') return [];
+  const tag = info.status === 'FAILED' ? 'WARNING' : 'UNVERIFIED';
+  const label = prefix ? tag + ' (' + prefix + ')' : tag;
+  return info.issues.map(issue =>
+    label + ': ' + issue + (info.status === 'FAILED' ? ' — inspection only, do NOT restore!' : '.')
+  );
+}
+
 function headerFor(parsed, bank, bytes) {
   const lines = [];
-  lines.push('Bank: ' + bank + ' (' + bytes.length + ' bytes · CRC ' + Etacs.crc16(bytes.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('')) + ')');
+  const hex = bytes.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+  lines.push('Bank: ' + bank + ' (' + bytes.length + ' bytes · CRC ' + Etacs.crc16(hex) + ')');
   if (parsed.fileName) lines.push('File: ' + parsed.fileName);
+  if (parsed.sourceType === 'raw_hex') lines.push('Source: Raw hex (unverified)');
   if (parsed.part) lines.push('ETACS part: ' + parsed.part + (parsed.supportedPart ? ' (supported)' : ' (UNSUPPORTED — inspection only)'));
   if (parsed.maskedVin) lines.push('VIN (masked): ' + parsed.maskedVin);
-  if (!parsed.integrityValid) {
-    lines.push('WARNING: INTEGRITY CHECK FAILED (CRC or copy mismatch — inspection only, do NOT restore!)');
-  }
+  for (const line of integrityLines(parsed, bank, '')) lines.push(line);
   return lines.join('\n');
 }
 
@@ -173,52 +225,30 @@ byId('decode').onclick = () => {
 
 byId('compare').onclick = () => {
   try {
-    const beforeText = byId('before').value;
-    const afterText = byId('after').value;
-    // Preserve strict text-report Custom comparison path when no .kon/.cuf file is loaded and Auto/Custom is selected
-    if (!fileState.before && !fileState.after && (!bankSel || bankSel.value !== 'VARIANT')
-        && !Etacs.looksLikeCodingFile(beforeText) && !Etacs.looksLikeCodingFile(afterText)) {
-      const raw = Etacs.compare(beforeText, afterText);
-      if (!raw.length) {
-        const byteCount = Etacs.parse(beforeText).length;
-        result.textContent = 'All ' + byteCount + ' bytes match. No change observed.';
-        return;
-      }
-      const decoded = Etacs.compareDecoded(beforeText, afterText);
-      const parts = [];
-      if (decoded.length) {
-        parts.push('Decoded setting changes (' + decoded.length + '):\n' + decoded.map(d =>
-          d.name + ' · ' + d.beforeLabel + ' → ' + d.afterLabel +
-          ' [B' + d.byte + ' &0x' + d.mask.toString(16).toUpperCase().padStart(2, '0') + ']'
-        ).join('\n'));
-      }
-      parts.push('Raw byte changes (' + raw.length + '):\n' + raw.map(c =>
-        'Byte ' + c.offset + '   ' + c.before + ' → ' + c.after +
-        '   XOR ' + c.xor + '   Changed bits ' + c.bits.join(', ')
-      ).join('\n'));
+    const parsedA = resolveSlot('before');
+    const parsedB = resolveSlot('after');
+    const {a, b} = resolveCompareBanks(parsedA, parsedB);
+    const cmp = Etacs.compareBank(a.bank, a.bytes, b.bytes);
+
+    // Always collect integrity & identity warnings before checking byte equality (#73).
+    const parts = [];
+    const warnings = [
+      ...integrityLines(parsedA, a.bank, 'Before'),
+      ...integrityLines(parsedB, b.bank, 'After'),
+    ];
+    if (parsedA.part && parsedB.part && parsedA.part !== parsedB.part) {
+      warnings.push('WARNING: Different ETACS part numbers (' + parsedA.part + ' vs ' + parsedB.part + ').');
+    }
+    if (warnings.length) {
+      parts.push(warnings.join('\n'));
+    }
+
+    if (!cmp.rawChanges.length) {
+      parts.push('All ' + cmp.byteCount + ' ' + a.bank + ' bytes match. No change observed.');
       result.textContent = parts.join('\n\n');
       return;
     }
 
-    const parsedA = resolveSlot('before');
-    const parsedB = resolveSlot('after');
-    const a = chooseBank(parsedA);
-    const b = chooseBank(parsedB);
-    if (a.bank !== b.bank) {
-      throw new Error('Cannot compare ' + a.bank + ' against ' + b.bank + '. Choose matching banks.');
-    }
-    const cmp = Etacs.compareBank(a.bank, a.bytes, b.bytes);
-    if (!cmp.rawChanges.length) {
-      result.textContent = 'All ' + cmp.byteCount + ' ' + a.bank + ' bytes match. No change observed.';
-      return;
-    }
-    const parts = [];
-    if (!parsedA.integrityValid || !parsedB.integrityValid) {
-      parts.push('WARNING: One or both inputs failed CRC / copy integrity verification (inspection only).');
-    }
-    if (parsedA.part && parsedB.part && parsedA.part !== parsedB.part) {
-      parts.push('WARNING: Different ETACS part numbers (' + parsedA.part + ' vs ' + parsedB.part + ').');
-    }
     if (cmp.decodedChanges.length) {
       parts.push('Decoded ' + a.bank + ' setting changes (' + cmp.decodedChanges.length + '):\n' + cmp.decodedChanges.map(d =>
         d.name + ' · ' + d.beforeLabel + ' → ' + d.afterLabel +

@@ -94,7 +94,7 @@ final class VehicleCheck {
 
     private static final double MIN_WRITE_VOLTS = 11.5;
     private static final double MAX_WRITE_VOLTS = 15.5;
-    private static final String[] SETUP = {"ATD", "ATE0", "ATM0", "ATTP6", "ATCAF1", "ATH1"};
+    static final String[] SETUP = {"ATD", "ATE0", "ATM0", "ATTP6", "ATCAF1", "ATH1"};
     private static final String[] PAGES = {"0100","0120","0140","0160","0180","01A0","01C0","01E0"};
     private static final Parameter[] LIVE_CORE = {
         Parameter.MODULE, Parameter.RPM, Parameter.COOLANT, Parameter.SPEED
@@ -141,6 +141,11 @@ final class VehicleCheck {
     private InspectionReport.Report inspectionReport;
     private ReadinessAssistant.Report readinessAssistReport;
     private TelemetryFrame lastTelemetry;
+    private int lastSnapshotExpected;
+    private int lastSnapshotReceived;
+    private boolean lastSnapshotPartial;
+    private String lastSnapshotRpmRaw;
+    private String lastSnapshotSpeedRaw;
     private List<EtacsDtc.Entry> lastObdDtcs = Collections.emptyList();
 
     private static final class Failure extends IOException {
@@ -716,6 +721,13 @@ final class VehicleCheck {
         List<Parameter> selected = new ArrayList<>();
         for (Parameter p : poolList) if (supported.get(p.pid)) selected.add(p);
         if (selected.isEmpty()) {
+            if (!live) {
+                lastSnapshotExpected = 0;
+                lastSnapshotReceived = 0;
+                lastSnapshotPartial = true;
+                lastSnapshotRpmRaw = null;
+                lastSnapshotSpeedRaw = null;
+            }
             publish("No matching parameters advertised.\n" + pidList());
             return "OBD reply confirmed. No matching readings.";
         }
@@ -750,9 +762,17 @@ final class VehicleCheck {
             Integer mapKpa = null;
             Integer baroKpa = null;
             boolean boostAdded = false;
+            if (!live) {
+                lastSnapshotRpmRaw = null;
+                lastSnapshotSpeedRaw = null;
+            }
 
             for (Parameter p : selected) {
                 String raw = read(p.query, p.size).get(source);
+                if (!live) {
+                    if (p == Parameter.RPM) lastSnapshotRpmRaw = raw;
+                    else if (p == Parameter.SPEED) lastSnapshotSpeedRaw = raw;
+                }
                 boolean itemWarn = false;
                 String decoded = raw == null ? "No data" : p.decode(raw);
                 String cLabel = cardLabel(p);
@@ -794,7 +814,12 @@ final class VehicleCheck {
                 }
             }
             if (warn) report.append("Voltage outside 12–15 V. Verify with a meter.\n");
-            if (!live) report.append('\n').append(pidList());
+            if (!live) {
+                lastSnapshotExpected = selected.size();
+                lastSnapshotReceived = received;
+                lastSnapshotPartial = partial || received < selected.size() || !valid;
+                report.append('\n').append(pidList());
+            }
             publish(report.toString().trim());
             emitTelemetry(new TelemetryFrame(currentSample, ts, live, extended, warn, items));
 
@@ -1127,17 +1152,24 @@ final class VehicleCheck {
         String ts = timestamp();
         heading = "ELM327 Adapter Bench";
         try {
-            publish("Resetting adapter and profiling AT capabilities & latency…");
-            try { query("ATD"); } catch (IOException e) { if (cancel.cancelled()) return "Check cancelled."; }
-            changed = true;
-            try { query("ATE0"); } catch (IOException e) { if (cancel.cancelled()) return "Check cancelled."; }
-            try { query("ATM0"); } catch (IOException e) { if (cancel.cancelled()) return "Check cancelled."; }
-            adapterProfileReport = AdapterProfiler.run(this::query, ts);
+            publish("Resetting adapter and profiling local AT capabilities & latency…");
+            Etacs.Exchange benchLink = cmd -> {
+                changed = true;
+                return query(cmd);
+            };
+            adapterProfileReport = AdapterProfiler.run(benchLink, this::queryCleanup, ts, System::currentTimeMillis);
             publish(adapterProfileReport.text);
+            if (!adapterProfileReport.resetConfirmed) {
+                return adapterProfileReport.headline
+                        + ". Adapter reset could not be confirmed; power-cycle the adapter after use.";
+            }
             return adapterProfileReport.headline + ".";
         } catch (IOException e) {
             if (cancel.cancelled()) return "Check cancelled.";
-            return "Interrupted or invalid reply at " + current + ". Reconnect and retry.";
+            String suffix = (changed && !atPrompt)
+                    ? " Adapter reset could not be confirmed; power-cycle the adapter after use."
+                    : " Reconnect and retry.";
+            return "Interrupted or invalid reply at " + current + "." + suffix;
         }
     }
 
@@ -1180,8 +1212,18 @@ final class VehicleCheck {
                     String raw = read(Parameter.RPM.query, Parameter.RPM.size).get(source);
                     if (raw != null && raw.length() == 4) rpm = Integer.parseInt(raw, 16) / 4.0;
                 }
-            } catch (IOException e) {
+            } catch (Failure f) {
                 if (cancel.cancelled() && assistant.pollCount() > 0) break;
+                ReadinessAssistant.Report stopped = assistant.buildReport(false, f.getMessage());
+                emitReadinessAssist(stopped);
+                publish(stopped.text);
+                throw f;
+            } catch (IOException e) {
+                if (cancel.cancelled()) break;
+                String reason = "Interrupted or invalid reply at " + current + ".";
+                ReadinessAssistant.Report stopped = assistant.buildReport(false, reason);
+                emitReadinessAssist(stopped);
+                publish(stopped.text);
                 throw e;
             }
             ObdReadiness.Report rdSnap = new ObdReadiness.Report(
@@ -1196,10 +1238,40 @@ final class VehicleCheck {
             try { sleepMs(1500L); }
             catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
         }
-        ReadinessAssistant.Report finalRep = assistant.buildReport(false);
+        ReadinessAssistant.Report finalRep = assistant.buildReport(false,
+                cancel.cancelled() ? "Stopped by user." : "");
         emitReadinessAssist(finalRep);
         publish(finalRep.text);
         return "Readiness assistant stopped. " + finalRep.headline + ".";
+    }
+
+    private String checkStationaryPair(String rpmRaw, String speedRaw, String stageLabel) {
+        if (rpmRaw == null || speedRaw == null) {
+            return stageLabel + ": RPM or vehicle speed reading from ECU " + source
+                    + " was unavailable (0 rpm and 0 km/h required). Multi-ECU CAN scan skipped.";
+        }
+        if (!"0000".equals(rpmRaw) || !"00".equals(speedRaw)) {
+            String rpmDesc = rpmRaw.matches("[0-9A-Fa-f]{4}") ? Parameter.RPM.decode(rpmRaw) : rpmRaw;
+            String spdDesc = speedRaw.matches("[0-9A-Fa-f]{2}") ? Parameter.SPEED.decode(speedRaw) : speedRaw;
+            return stageLabel + ": vehicle motion or running engine detected (" + rpmDesc + ", " + spdDesc
+                    + "; 0 rpm and 0 km/h required). Multi-ECU CAN scan skipped.";
+        }
+        return null;
+    }
+
+    private String recheckStationaryBeforeModuleScan() throws IOException {
+        if (!"7E8".equals(source)) {
+            return "Pre-scan stationary recheck failed: unexpected engine ECU " + source + ". Multi-ECU CAN scan skipped.";
+        }
+        String rpmNow;
+        String spdNow;
+        try {
+            rpmNow = read("010C", 2).get(source);
+            spdNow = read("010D", 1).get(source);
+        } catch (Failure f) {
+            return "Pre-scan stationary recheck failed (" + f.getMessage() + "). Multi-ECU CAN scan skipped.";
+        }
+        return checkStationaryPair(rpmNow, spdNow, "Pre-scan stationary recheck failed");
     }
 
     private String runInspectionReport(BitSet first, String page0) throws IOException {
@@ -1217,6 +1289,16 @@ final class VehicleCheck {
         discover(page0);
         readValues(Mode.SNAPSHOT);
 
+        // Stop immediately if snapshot contradicted the initial stationary check (#71).
+        String snapReason = checkStationaryPair(lastSnapshotRpmRaw, lastSnapshotSpeedRaw, "Stopped after snapshot");
+        if (snapReason != null) {
+            inspectionReport = new InspectionReport.Report(
+                    ts, "1.3.0", null, null, null, lastTelemetry,
+                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, snapReason);
+            publish(inspectionReport.text);
+            return inspectionReport.headline + ". " + snapReason;
+        }
+
         if (cancel.cancelled()) return "Check cancelled.";
         publish("Step 2/4 · Reading Emissions Readiness & Freeze Frame…");
         readReadinessAndFreeze(first);
@@ -1226,8 +1308,21 @@ final class VehicleCheck {
         readVehicleInfo();
 
         if (cancel.cancelled()) return "Check cancelled.";
-        publish("Step 4/4 · Scanning Engine OBD-II & all Mitsubishi CAN modules…");
+        publish("Step 4/4 · Reading Engine OBD-II & verifying stationary state before CAN module scan…");
         MultiEcuScan.ModuleResult engine = queryEngineModule(first);
+
+        // Recheck RPM and speed from Engine ECU 7E8 immediately before opening CAN module sessions (#71).
+        String preScanReason = recheckStationaryBeforeModuleScan();
+        if (preScanReason != null) {
+            healthReport = new MultiEcuScan.Report(ts, Collections.singletonList(engine), true, preScanReason);
+            inspectionReport = new InspectionReport.Report(
+                    ts, "1.3.0", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
+                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, preScanReason);
+            publish(inspectionReport.text);
+            return inspectionReport.headline + ". " + preScanReason;
+        }
+
+        publish("Step 4/4 · Scanning all Mitsubishi CAN modules…");
         MultiEcuScan scanner = new MultiEcuScan(this::query, this::queryCleanup, this::publish);
         try {
             healthReport = scanner.run(engine, ts);
@@ -1238,7 +1333,8 @@ final class VehicleCheck {
         }
 
         inspectionReport = new InspectionReport.Report(
-                ts, "1.3.0", vehicleInfoReport, healthReport, readinessReport, lastTelemetry);
+                ts, "1.3.0", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
+                lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, "");
         publish(inspectionReport.text);
         return inspectionReport.headline
                 + (inspectionReport.partial ? ". Partial inspection report." : ". Inspection report complete.");

@@ -335,7 +335,13 @@ const Etacs = (() => {
       hex: primary,
       copiesMatch,
       crcValid,
+      crcState: crcValid ? 'OK' : 'MISMATCH',
+      integrityStatus: (copiesMatch && crcValid) ? 'VERIFIED' : 'FAILED',
       integrityValid: copiesMatch && crcValid,
+      integrityIssues: [
+        ...(!copiesMatch ? ['Redundant copy disagrees with primary payload'] : []),
+        ...(!crcValid ? ['CRC mismatch (declared ' + declaredCrc + ', computed ' + computedCrc + ')'] : []),
+      ],
       declaredCrc,
       computedCrc,
     };
@@ -350,8 +356,14 @@ const Etacs = (() => {
     }
   }
 
-  function parse(report) {
-    const lines = report.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim());
+  function looksLikeRawHex(input) {
+    const compact = String(input || '').replace(/\s+/g, '');
+    return /^[\da-f]{16,512}$/i.test(compact) && compact.length % 2 === 0;
+  }
+
+  function parseReportStructured(report, fileName) {
+    const text = String(report || '');
+    const lines = text.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim());
     function field(prefix, expected) {
       const matches = lines.filter(line => line.startsWith(prefix));
       if (matches.length !== 1 || !expected.test(matches[0])) {
@@ -373,41 +385,110 @@ const Etacs = (() => {
     }
     field('Diagnostic version', /^Diagnostic version\s*·\s*[0-9]{1,5}$/);
     field('Software part', /^Software part\s*·\s*(8637[A-Z][0-9]{3}(?:-[A-Z0-9]+)?|unavailable)$/);
-    const customHeader = field('Custom data', /^Custom data\s*·\s*([0-9]+) bytes(?:\s*\(CRC [0-9A-F]{4}\))?$/i);
-    const declaredBytes = parseInt(customHeader.match(/([0-9]+) bytes/i)[1], 10);
-    if (declaredBytes < 8 || declaredBytes > 64) {
-      throw new Error('Unexpected Custom byte length — ' + declaredBytes);
+
+    const bankHexLineIndices = new Set();
+
+    function extractStrictBank(label, minLen, maxLen) {
+      const indices = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (new RegExp('^' + label + ' data\\b', 'i').test(lines[i])) indices.push(i);
+      }
+      if (indices.length === 0) return null;
+      if (indices.length > 1) {
+        throw new Error('Ambiguous duplicate ' + label + ' data block in report.');
+      }
+      const idx = indices[0];
+      const hdrMatch = lines[idx].match(
+        new RegExp('^' + label + ' data\\s*·\\s*([0-9]+)\\s*bytes(?:\\s*\\(CRC\\s+([0-9A-F]{4})\\))?$', 'i')
+      );
+      if (!hdrMatch) {
+        throw new Error('Missing, duplicate or unexpected field — ' + label + ' data');
+      }
+      const declaredBytes = parseInt(hdrMatch[1], 10);
+      if (declaredBytes < minLen || declaredBytes > maxLen) {
+        throw new Error('Unexpected ' + label + ' byte length — ' + declaredBytes);
+      }
+      const declaredCrc = hdrMatch[2] ? hdrMatch[2].toUpperCase() : '';
+      const hex = (lines[idx + 1] || '').toUpperCase();
+      const hexPattern = new RegExp('^[\\da-f]{' + (declaredBytes * 2) + '}$', 'i');
+      if (!hexPattern.test(hex)) {
+        throw new Error('Expected a ' + declaredBytes + '-byte hex line immediately after ' + label + ' data.');
+      }
+      bankHexLineIndices.add(idx + 1);
+      const bytes = hex.match(/../g).map(pair => parseInt(pair, 16));
+      const computedCrc = crc16(hex);
+      const crcState = !declaredCrc ? 'MISSING' : (declaredCrc === computedCrc ? 'OK' : 'MISMATCH');
+      return {
+        bytes,
+        hex,
+        declaredBytes,
+        declaredCrc,
+        computedCrc,
+        crcState,
+        crcValid: crcState === 'OK',
+      };
     }
-    const start = lines.findIndex(line => line.startsWith('Custom data'));
-    const hex = lines[start + 1] || '';
-    const hexPattern = new RegExp('^[\\da-f]{' + (declaredBytes * 2) + '}$', 'i');
-    if (!hexPattern.test(hex)) {
-      throw new Error('Expected a ' + declaredBytes + '-byte hex line immediately after Custom data.');
+
+    const variantMeta = extractStrictBank('Variant', MIN_VARIANT_BYTES, 64);
+    const customMeta = extractStrictBank('Custom', 8, 64);
+    if (!variantMeta && !customMeta) {
+      throw new Error('Missing, duplicate or unexpected field — Custom data or Variant data');
     }
+
     const strayHex = lines.some((line, idx) =>
-      idx !== start + 1
-      && /^[\da-f]{16,}$/i.test(line)
-      && !(idx > 0 && lines[idx - 1].startsWith('Variant data'))
+      !bankHexLineIndices.has(idx) && /^[\da-f]{16,}$/i.test(line)
     );
     if (strayHex) {
       throw new Error('Unexpected extra raw hex line in report.');
     }
-    return hex.match(/../g).map(pair => parseInt(pair, 16));
+
+    const damagedMarker = /Integrity\s*·\s*FAILED|CRC unverified|damaged source/i.test(text);
+    const primary = customMeta || variantMeta;
+    const primaryBank = customMeta ? 'CUSTOM' : 'VARIANT';
+    const issues = [];
+    if (damagedMarker) issues.push('Report flagged failed integrity / damaged source');
+    if (primary.crcState === 'MISMATCH') {
+      issues.push(primaryBank + ' CRC mismatch (declared ' + primary.declaredCrc + ', computed ' + primary.computedCrc + ')');
+    } else if (primary.crcState === 'MISSING') {
+      issues.push('Missing CRC (no declared CRC for ' + primaryBank + ' data)');
+    }
+    const integrityStatus = (damagedMarker || primary.crcState === 'MISMATCH')
+      ? 'FAILED'
+      : (primary.crcState === 'MISSING' ? 'UNVERIFIED' : 'VERIFIED');
+
+    return {
+      sourceType: 'report',
+      fileName: fileName || '',
+      bank: primaryBank,
+      part,
+      supportedPart: SUPPORTED_PARTS.has(part),
+      vin: '',
+      maskedVin: '',
+      timestamp: '',
+      bytes: primary.bytes,
+      hex: primary.hex,
+      variantBytes: variantMeta ? variantMeta.bytes : null,
+      customBytes: customMeta ? customMeta.bytes : null,
+      variantMeta,
+      customMeta,
+      damagedMarker,
+      copiesMatch: true,
+      crcValid: primary.crcState === 'OK',
+      crcState: primary.crcState,
+      integrityStatus,
+      integrityValid: integrityStatus === 'VERIFIED',
+      integrityIssues: issues,
+      declaredCrc: primary.declaredCrc,
+      computedCrc: primary.computedCrc,
+    };
   }
 
-  function extractReportBank(text, label) {
-    const rx = new RegExp(label + ' data\\s*[·:]\\s*([0-9]+)\\s*bytes(?:\\s*\\(CRC\\s+([0-9A-Fa-f]{4})\\))?[^\\n]*\\n([0-9A-Fa-f]{16,})', 'i');
-    const m = text.match(rx);
-    if (!m) return null;
-    const declaredLen = parseInt(m[1], 10);
-    const declaredCrc = m[2] ? m[2].toUpperCase() : '';
-    const hex = m[3].toUpperCase();
-    if (hex.length % 2 !== 0) return null;
-    const bytes = hex.match(/../g).map(p => parseInt(p, 16));
-    const computedCrc = crc16(hex);
-    const lenValid = bytes.length === declaredLen;
-    const crcValid = !declaredCrc || declaredCrc === computedCrc;
-    return {bytes, hex, declaredLen, declaredCrc, computedCrc, valid: lenValid && crcValid};
+  function parse(report) {
+    const parsed = parseReportStructured(report, '');
+    if (!parsed.customBytes) {
+      throw new Error('Missing, duplicate or unexpected field — Custom data');
+    }
+    return parsed.customBytes;
   }
 
   function parseInput(input, fileName) {
@@ -422,8 +503,9 @@ const Etacs = (() => {
     if (looksLikeCodingFile(text)) {
       return decodeCodingFile(text, fileName);
     }
-    const compact = text.replace(/\s+/g, '');
-    if (/^[\da-f]{16,512}$/i.test(compact) && compact.length % 2 === 0) {
+    // Classify raw hex before report validation (#80), marking it explicitly unverified.
+    if (looksLikeRawHex(text)) {
+      const compact = text.replace(/\s+/g, '').toUpperCase();
       const bytes = compact.match(/../g).map(pair => parseInt(pair, 16));
       const bank = bytes.length >= MIN_VARIANT_BYTES ? 'VARIANT' : 'CUSTOM';
       return {
@@ -436,69 +518,58 @@ const Etacs = (() => {
         maskedVin: '',
         timestamp: '',
         bytes,
-        hex: compact.toUpperCase(),
+        hex: compact,
         copiesMatch: true,
-        crcValid: true,
-        integrityValid: true,
+        crcValid: false,
+        crcState: 'MISSING',
+        integrityStatus: 'UNVERIFIED',
+        integrityValid: false,
+        integrityIssues: ['Unverified raw hex input (missing CRC and ECU metadata)'],
         declaredCrc: '',
         computedCrc: crc16(compact),
       };
     }
-    const variantBank = extractReportBank(text, 'Variant');
-    const customBank = extractReportBank(text, 'Custom');
-    if (!variantBank && !customBank) {
-      const bytes = parse(text);
+    return parseReportStructured(text, fileName);
+  }
+
+  function integrityForBank(parsed, bank) {
+    if (!parsed) {
+      return {status: 'FAILED', issues: ['Missing input']};
+    }
+    if (parsed.sourceType === 'coding_file') {
       return {
-        sourceType: 'report',
-        fileName: fileName || '',
-        bank: 'CUSTOM',
-        part: '',
-        supportedPart: true,
-        vin: '',
-        maskedVin: '',
-        timestamp: '',
-        bytes,
-        hex: bytes.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join(''),
-        copiesMatch: true,
-        crcValid: true,
-        integrityValid: true,
-        declaredCrc: '',
-        computedCrc: crc16(bytes.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('')),
+        status: parsed.integrityStatus,
+        issues: parsed.integrityIssues.slice(),
       };
     }
-    const damagedMarker = /Integrity\s*·\s*FAILED|CRC unverified|damaged source/i.test(text);
-    const partMatches = [...text.matchAll(/(?:ETACS profile matched|ETACS part|ETACS candidate|Software part)\s*·\s*(8637[A-Z][0-9]{3})/gi)];
-    const uniqueParts = [...new Set(partMatches.map(m => m[1].toUpperCase()))];
-    const part = uniqueParts.length === 1 ? uniqueParts[0] : '';
-    const primary = customBank || variantBank;
-    const integrityValid = !damagedMarker
-      && (!variantBank || variantBank.valid)
-      && (!customBank || customBank.valid);
-    return {
-      sourceType: 'report',
-      fileName: fileName || '',
-      bank: customBank ? 'CUSTOM' : 'VARIANT',
-      part,
-      supportedPart: Boolean(part) && SUPPORTED_PARTS.has(part),
-      vin: '',
-      maskedVin: '',
-      timestamp: '',
-      bytes: primary.bytes,
-      hex: primary.hex,
-      variantBytes: variantBank ? variantBank.bytes : null,
-      customBytes: customBank ? customBank.bytes : null,
-      copiesMatch: true,
-      crcValid: primary.valid,
-      integrityValid,
-      declaredCrc: primary.declaredCrc,
-      computedCrc: primary.computedCrc,
-    };
+    if (parsed.sourceType === 'raw_hex') {
+      return {
+        status: 'UNVERIFIED',
+        issues: ['Unverified raw hex input (missing CRC and ECU metadata)'],
+      };
+    }
+    const meta = bank === 'VARIANT' ? parsed.variantMeta : parsed.customMeta;
+    const issues = [];
+    if (parsed.damagedMarker) issues.push('Report flagged failed integrity / damaged source');
+    if (meta) {
+      if (meta.crcState === 'MISMATCH') {
+        issues.push(bank + ' CRC mismatch (declared ' + meta.declaredCrc + ', computed ' + meta.computedCrc + ')');
+      } else if (meta.crcState === 'MISSING') {
+        issues.push('Missing CRC (no declared CRC for ' + bank + ' data)');
+      }
+    }
+    const status = (parsed.damagedMarker || (meta && meta.crcState === 'MISMATCH'))
+      ? 'FAILED'
+      : ((meta && meta.crcState === 'MISSING') ? 'UNVERIFIED' : 'VERIFIED');
+    return {status, issues};
   }
 
   function parseHexOrReport(input) {
-    const compact = String(input || '').replace(/\s+/g, '');
-    if (/^[\da-f]{16,128}$/i.test(compact) && compact.length % 2 === 0) {
-      return compact.match(/../g).map(pair => parseInt(pair, 16));
+    if (looksLikeRawHex(input)) {
+      const compact = String(input || '').replace(/\s+/g, '');
+      if (compact.length <= 128) {
+        return compact.match(/../g).map(pair => parseInt(pair, 16));
+      }
     }
     return parse(String(input || ''));
   }
@@ -632,8 +703,10 @@ const Etacs = (() => {
     crc16,
     maskVin,
     looksLikeCodingFile,
+    looksLikeRawHex,
     decodeCodingFile,
     parseInput,
+    integrityForBank,
     parse,
     parseHexOrReport,
     decodeBank,

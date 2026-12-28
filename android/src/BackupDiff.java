@@ -165,6 +165,52 @@ final class BackupDiff {
         return sb.toString();
     }
 
+    /**
+     * Formats the text report for Copy / Save. When a standalone direct backup-to-backup comparison
+     * is displayed on the Summary tab, binds the exported report strictly to that comparison without
+     * appending unrelated active editor captures or staged edits (#78).
+     */
+    static String formatReportExport(String version, String started, String reportStatus,
+                                     String summaryText, String standaloneComparison,
+                                     boolean showingSummaryTab,
+                                     Etacs.Capture activeCapture,
+                                     byte[] stagedCustom, byte[] stagedVariant) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Diamond Controller ").append(version == null ? "" : version)
+          .append("\nStarted ").append(started == null ? "" : started)
+          .append("\n").append(reportStatus == null ? "" : reportStatus);
+        if (standaloneComparison != null && !standaloneComparison.isEmpty() && showingSummaryTab) {
+            sb.append("\n").append(standaloneComparison);
+            return sb.toString();
+        }
+        sb.append("\n").append(summaryText == null ? "" : summaryText);
+        if (activeCapture != null && activeCapture.hasCustom()) {
+            byte[] effCustom = (stagedCustom != null && stagedCustom.length == activeCapture.customData.length)
+                    ? stagedCustom : activeCapture.customData;
+            boolean edited = !Arrays.equals(activeCapture.customData, effCustom);
+            sb.append(edited ? "\n\n=== Decoded Custom (STAGED EDITS — not yet written) ===\n"
+                             : "\n\n=== Decoded Custom ===\n");
+            if (edited) {
+                sb.append(EtacsCatalog.formatDiff(EtacsCatalog.Bank.CUSTOM, activeCapture.customData, effCustom))
+                  .append("\n\n");
+            }
+            sb.append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.CUSTOM, effCustom, ""));
+        }
+        if (activeCapture != null && activeCapture.hasVariant()) {
+            byte[] effVariant = (stagedVariant != null && stagedVariant.length == activeCapture.variantData.length)
+                    ? stagedVariant : activeCapture.variantData;
+            boolean edited = !Arrays.equals(activeCapture.variantData, effVariant);
+            sb.append(edited ? "\n\n=== Decoded Variant (STAGED EDITS — not yet written) ===\n"
+                             : "\n\n=== Decoded Variant ===\n");
+            if (edited) {
+                sb.append(EtacsCatalog.formatDiff(EtacsCatalog.Bank.VARIANT, activeCapture.variantData, effVariant))
+                  .append("\n\n");
+            }
+            sb.append(EtacsCatalog.formatDecoded(EtacsCatalog.Bank.VARIANT, effVariant, ""));
+        }
+        return sb.toString();
+    }
+
     private static boolean isCannotSelect(EtacsCatalog.Field f, int code) {
         String label = f.labelFor(code);
         return label != null && label.toLowerCase(Locale.ROOT).contains("cannot select");

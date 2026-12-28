@@ -82,8 +82,10 @@ final class LiveSessionLog {
     private boolean extended;
     private boolean customPreset;
     private boolean dieselPreset;
-    private long firstRecordMs = -1L;
-    private long lastRecordMs = -1L;
+    private int totalFrames;
+    private boolean hasTimestamp;
+    private long firstRecordMs;
+    private long lastRecordMs;
 
     void setCustomPreset(boolean custom) {
         this.customPreset = custom;
@@ -104,14 +106,20 @@ final class LiveSessionLog {
     }
 
     void record(VehicleCheck.TelemetryFrame frame) {
-        record(frame, System.currentTimeMillis());
+        record(frame, System.nanoTime() / 1_000_000L);
     }
 
     void record(VehicleCheck.TelemetryFrame frame, long nowMs) {
         if (frame == null || !frame.live) return;
         extended = frame.extended;
-        if (firstRecordMs < 0L) firstRecordMs = nowMs;
-        lastRecordMs = Math.max(lastRecordMs, nowMs);
+        totalFrames++;
+        if (!hasTimestamp) {
+            hasTimestamp = true;
+            firstRecordMs = nowMs;
+            lastRecordMs = nowMs;
+        } else if (nowMs > lastRecordMs) {
+            lastRecordMs = nowMs;
+        }
         Map<String, String> vals = new LinkedHashMap<>();
         for (VehicleCheck.TelemetryItem item : frame.items) {
             if (columnSet.add(item.label)) {
@@ -204,15 +212,23 @@ final class LiveSessionLog {
         return rows.size();
     }
 
+    int totalFrameCount() {
+        return totalFrames;
+    }
+
+    boolean isCapped() {
+        return totalFrames > rows.size();
+    }
+
     long durationMs() {
-        if (firstRecordMs < 0L || lastRecordMs <= firstRecordMs) return 0L;
+        if (!hasTimestamp || lastRecordMs <= firstRecordMs) return 0L;
         return lastRecordMs - firstRecordMs;
     }
 
     double sampleRateHz() {
         long dur = durationMs();
-        if (dur <= 0L || rows.size() < 2) return 0.0;
-        return ((rows.size() - 1) * 1000.0) / dur;
+        if (dur <= 0L || totalFrames < 2) return 0.0;
+        return ((totalFrames - 1) * 1000.0) / dur;
     }
 
     boolean isExtended() {
@@ -228,7 +244,12 @@ final class LiveSessionLog {
     String formatSessionSummary() {
         StringBuilder sb = new StringBuilder();
         sb.append("Live Session Summary · ").append(presetLabel()).append('\n');
-        sb.append("Samples · ").append(rows.size());
+        sb.append("Samples · ").append(totalFrames);
+        if (totalFrames > rows.size()) {
+            int firstRetained = totalFrames - rows.size() + 1;
+            sb.append(" total (CSV export retains latest ").append(rows.size())
+              .append(" rows: #").append(firstRetained).append("–#").append(totalFrames).append(')');
+        }
         long dur = durationMs();
         if (dur > 0L) {
             sb.append(String.format(Locale.ROOT, " · Duration %.1f s", dur / 1000.0));

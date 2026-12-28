@@ -2161,8 +2161,8 @@ public final class VehicleTest {
                 new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList())
         ));
         DiagnosticHistory.DiffResult sameDiff = DiagnosticHistory.compareHealth(
-                DiagnosticHistory.fromHealthReport(carAScan, "", 1000L),
-                DiagnosticHistory.fromHealthReport(carAScan2, "", 2000L));
+                DiagnosticHistory.fromHealthReport(carAScan, "JMBXNGA2WCZ000001", 1000L),
+                DiagnosticHistory.fromHealthReport(carAScan2, "JMBXNGA2WCZ000001", 2000L));
         assert !sameDiff.differentProfiles && sameDiff.text.contains("RESOLVED FAULTS") : sameDiff.text;
 
         // =========================================================================
@@ -2184,8 +2184,9 @@ public final class VehicleTest {
         inspIn.append(framesFor("7E8", calIdHex)).append(">");
         inspIn.append(singleFrameFor("7E8", cvn09Hex)).append(">");
         inspIn.append(framesFor("7E8", ipt09BHex)).append(">");
-        // Step 4/4: Multi-ECU Health Scan (Engine 0101, 03, 07, 0A + ATAL + 10 CAN modules: ETACS responds OK, rest NO DATA)
+        // Step 4/4: Engine OBD-II (0101, 03, 07, 0A) + immediate pre-scan stationary recheck (010C, 010D) + ATAL + 10 CAN modules
         inspIn.append("7E806410100080000>7E8024300>7E8024700>7E8024A00>");
+        inspIn.append("7E804410C0000>7E803410D00>"); // pre-scan stationary recheck (#71)
         inspIn.append("OK>"); // ATAL
         inspIn.append(cfgOk)
               .append(singleFrameFor("504", "5092")).append(">")
@@ -2202,17 +2203,20 @@ public final class VehicleTest {
             }
         }
         inspIn.append("OK>"); // final ATD
+        ByteArrayOutputStream inspOut = new ByteArrayOutputStream();
         VehicleCheck inspCheck = new VehicleCheck(
                 new ByteArrayInputStream(inspIn.toString().getBytes(StandardCharsets.US_ASCII)),
-                new ByteArrayOutputStream(), text -> {}, () -> false);
+                inspOut, text -> {}, () -> false);
         String inspSum = inspCheck.run(Mode.INSPECTION_REPORT);
         InspectionReport.Report inspRep = inspCheck.lastInspectionReport();
         assert inspRep != null && !inspRep.partial
                 && inspRep.profileKey.equals("8637A644 · JMBXNGA2WCZ******")
+                && !inspRep.vehicleId.isEmpty()
                 && inspRep.vehicleInfo != null && inspRep.health != null && inspRep.readiness != null && inspRep.snapshot != null
                 && !inspRep.text.contains("000001") && !inspRep.html.contains("000001") // raw VIN must NEVER leak!
                 && inspRep.html.contains("<!doctype html>") && inspRep.html.contains("8637A644")
                 && inspRep.html.contains("1860B57801") && inspSum.contains("Inspection report complete")
+                && new String(inspOut.toByteArray(), StandardCharsets.US_ASCII).contains("1092\r")
                 : inspRep == null ? inspSum : inspRep.text;
         assert InspectionReport.escapeHtml("<script>alert(\"x&y\")</script>")
                 .equals("&lt;script&gt;alert(&quot;x&amp;y&quot;)&lt;/script&gt;");
@@ -2252,6 +2256,7 @@ public final class VehicleTest {
         AdapterProfiler.Report fullProf = AdapterProfiler.run(fullElmEx, "2026-12-28 12:00:00 +0000", () -> fakeNow[0]);
         assert fullProf.diagGrade == AdapterProfiler.Grade.READY
                 && fullProf.writeGrade == AdapterProfiler.Grade.READY
+                && fullProf.resetConfirmed
                 && fullProf.adapterVersion.equals("ELM327 v1.5")
                 && fullProf.avgLatencyMs == 12L && fullProf.minLatencyMs == 12L && fullProf.maxLatencyMs == 12L
                 && fullProf.missingForWrite.isEmpty() : fullProf.text;
@@ -2267,20 +2272,27 @@ public final class VehicleTest {
             return "OK";
         };
         AdapterProfiler.Report cloneProf = AdapterProfiler.run(cloneElmEx, "2026-12-28 12:01:00 +0000", () -> 0L);
-        assert cloneProf.diagGrade == AdapterProfiler.Grade.READY
+        assert cloneProf.diagGrade == AdapterProfiler.Grade.LIMITED
                 && cloneProf.writeGrade == AdapterProfiler.Grade.NOT_READY
                 && cloneProf.missingForWrite.contains("ATCAF0")
-                && cloneProf.missingForWrite.contains("ATFCSH620") : cloneProf.text;
+                && cloneProf.missingForWrite.contains("ATFCSH620")
+                && cloneProf.missingForWrite.contains("ATFCSD30000A") : cloneProf.text;
 
         // End-to-end Mode.ADAPTER_BENCH through VehicleCheck (works without ignition / OBD!)
-        String benchStream = "OK>OK>OK>ELM327 v1.5>OBDII>12.5V>" + repeatOk(13);
+        // 22 specs: ATD, ATE0, ATM0, ATI, AT@1, ATRV, then 16 OK replies
+        String benchStream = "OK>OK>OK>ELM327 v1.5>OBDII>12.5V>" + repeatOk(16);
+        ByteArrayOutputStream benchOut = new ByteArrayOutputStream();
         VehicleCheck benchCheck = new VehicleCheck(
                 new ByteArrayInputStream(benchStream.getBytes(StandardCharsets.US_ASCII)),
-                new ByteArrayOutputStream(), text -> {}, () -> false);
+                benchOut, text -> {}, () -> false);
         String benchSum = benchCheck.run(Mode.ADAPTER_BENCH);
         assert benchCheck.lastAdapterProfile() != null
                 && benchCheck.lastAdapterProfile().writeGrade == AdapterProfiler.Grade.READY
-                && benchSum.contains("ETACS Write: READY") : benchSum;
+                && benchCheck.lastAdapterProfile().resetConfirmed
+                && benchSum.contains("Local ETACS Write: READY") : benchSum;
+        for (String sentLine : new String(benchOut.toByteArray(), StandardCharsets.US_ASCII).split("\r")) {
+            if (!sentLine.isEmpty()) assert sentLine.startsWith("AT") : "Bench must send zero vehicle frames: " + sentLine;
+        }
 
         // 25c. SensorAlerts + LiveSessionLog Min/Avg/Max/Hz + Mode.LIVE_DIESEL
         assert SensorAlerts.evaluate("Adapter voltage", "11.2V").level == SensorAlerts.Level.CRITICAL;
@@ -2401,7 +2413,394 @@ public final class VehicleTest {
         assert snap9 != null && snap9.adapterProfile == fullProf && snap9.inspection == inspRep
                 && snap9.readinessAssist == assistRep;
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69) & v1.3.0 (5 workshop/inspection features) checks passed");
+        // =========================================================================
+        // 26. v1.3.0 Audit Hardening Regression Suite (#71–#81)
+        // =========================================================================
+
+        // 26a. #71: Contradictory snapshot motion stops inspection & sends ZERO module sessions (1092)
+        StringBuilder inspMotionSnap = new StringBuilder();
+        inspMotionSnap.append(PARK.replace("00180000", "80180000"));
+        // Snapshot returns 1000 rpm (0x0FA0) and 50 km/h (0x32)
+        inspMotionSnap.append("12.6V>7E804410C0FA0>7E803410D32>7E806410100080000>OK>");
+        ByteArrayOutputStream motionSnapOut = new ByteArrayOutputStream();
+        VehicleCheck motionSnapCheck = new VehicleCheck(
+                new ByteArrayInputStream(inspMotionSnap.toString().getBytes(StandardCharsets.US_ASCII)),
+                motionSnapOut, text -> {}, () -> false);
+        String motionSnapSum = motionSnapCheck.run(Mode.INSPECTION_REPORT);
+        String motionSnapSent = new String(motionSnapOut.toByteArray(), StandardCharsets.US_ASCII);
+        InspectionReport.Report motionSnapRep = motionSnapCheck.lastInspectionReport();
+        assert motionSnapRep != null && motionSnapRep.partial
+                && motionSnapRep.snapshot != null && motionSnapRep.health == null
+                && !motionSnapSent.contains("1092\r")
+                && !motionSnapSum.contains("Inspection report complete")
+                && motionSnapRep.interruptionReason.contains("vehicle motion") : motionSnapSum;
+
+        // 26a(ii). #71: Loss of required RPM/speed reading on pre-scan stationary recheck skips CAN module sessions
+        StringBuilder inspRecheckLost = new StringBuilder();
+        inspRecheckLost.append(PARK.replace("00180000", "80180000"));
+        inspRecheckLost.append("12.6V>7E804410C0000>7E803410D00>7E806410100080000>"); // stationary snapshot
+        inspRecheckLost.append("7E806410100080000>7E8054202000000>"); // readiness + freeze none
+        inspRecheckLost.append("OK>OK>OK>");
+        inspRecheckLost.append(singleFrameFor("7E8", "49000154200000")).append(">");
+        inspRecheckLost.append(framesFor("7E8", vin09Hex)).append(">");
+        inspRecheckLost.append(framesFor("7E8", calIdHex)).append(">");
+        inspRecheckLost.append(singleFrameFor("7E8", cvn09Hex)).append(">");
+        inspRecheckLost.append(framesFor("7E8", ipt09BHex)).append(">");
+        inspRecheckLost.append("7E806410100080000>7E8024300>7E8024700>7E8024A00>"); // Engine OBD-II
+        inspRecheckLost.append("NO DATA>7E803410D00>OK>"); // Pre-scan recheck loses RPM (010C -> NO DATA) + final ATD
+        ByteArrayOutputStream recheckLostOut = new ByteArrayOutputStream();
+        VehicleCheck recheckLostCheck = new VehicleCheck(
+                new ByteArrayInputStream(inspRecheckLost.toString().getBytes(StandardCharsets.US_ASCII)),
+                recheckLostOut, text -> {}, () -> false);
+        String recheckLostSum = recheckLostCheck.run(Mode.INSPECTION_REPORT);
+        String recheckLostSent = new String(recheckLostOut.toByteArray(), StandardCharsets.US_ASCII);
+        InspectionReport.Report recheckLostRep = recheckLostCheck.lastInspectionReport();
+        assert recheckLostRep != null && recheckLostRep.partial
+                && recheckLostRep.vehicleInfo != null && recheckLostRep.readiness != null
+                && recheckLostRep.health != null && recheckLostRep.health.interrupted
+                && !recheckLostSent.contains("1092\r")
+                && recheckLostRep.interruptionReason.contains("Pre-scan stationary recheck failed")
+                && !recheckLostSum.contains("Inspection report complete") : recheckLostSum;
+
+        // 26b. #72: Adapter Bench checks EVERY mandatory local command individually (incl. ATCFC1 & ATFCSD30000A) + identity
+        // Rejecting ATCFC1 and ATFCSD30000A must NEVER produce ETACS Write READY
+        Etacs.Exchange rejectCfcAndFcsd = cmd -> {
+            if (cmd.equals("ATI")) return "ELM327 v1.5";
+            if (cmd.equals("AT@1")) return "OBDII";
+            if (cmd.equals("ATRV")) return "12.4V";
+            if (cmd.equals("ATCFC1") || cmd.equals("ATFCSD30000A")) return "?";
+            return "OK";
+        };
+        AdapterProfiler.Report cfcProf = AdapterProfiler.run(rejectCfcAndFcsd, "2026-12-28 12:00:00 +0000", () -> 0L);
+        assert cfcProf.writeGrade == AdapterProfiler.Grade.NOT_READY
+                && cfcProf.diagGrade == AdapterProfiler.Grade.LIMITED
+                && cfcProf.missingForWrite.contains("ATCFC1")
+                && cfcProf.missingForWrite.contains("ATFCSD30000A") : cfcProf.text;
+
+        // Test every required command failing individually
+        for (int specIdx = 0; specIdx < AdapterProfiler.SPECS.size(); specIdx++) {
+            final int failIdx = specIdx;
+            AdapterProfiler.Spec targetSpec = AdapterProfiler.SPECS.get(specIdx);
+            if (!targetSpec.requiredForDiag && !targetSpec.requiredForWrite) continue;
+            final int[] callCounter = {0};
+            List<String> sentCmds = new ArrayList<>();
+            Etacs.Exchange singleFailEx = cmd -> {
+                sentCmds.add(cmd);
+                int idx = callCounter[0]++;
+                if (idx == failIdx) return "ATI".equals(cmd) ? "UNKNOWN CHIP" : "?";
+                if (cmd.equals("ATI")) return "ELM327 v1.5";
+                if (cmd.equals("AT@1")) return "OBDII";
+                if (cmd.equals("ATRV")) return "12.4V";
+                return "OK";
+            };
+            AdapterProfiler.Report rSingle = AdapterProfiler.run(singleFailEx, "2026-12-28 12:00:00 +0000", () -> 0L);
+            for (String c : sentCmds) assert c.startsWith("AT") : "Bench sent non-AT frame: " + c;
+            if (targetSpec.requiredCore) {
+                assert rSingle.diagGrade == AdapterProfiler.Grade.NOT_READY
+                        && rSingle.writeGrade == AdapterProfiler.Grade.NOT_READY
+                        && rSingle.missingForDiag.contains(targetSpec.command)
+                        : "Core failure at " + targetSpec.command + " was not NOT_READY: " + rSingle.text;
+            }
+            if (targetSpec.requiredForDiag) {
+                assert rSingle.diagGrade != AdapterProfiler.Grade.READY
+                        && rSingle.missingForDiag.contains(targetSpec.command)
+                        : "Diag failure at " + targetSpec.command + " did not downgrade diag: " + rSingle.text;
+            }
+            if (targetSpec.requiredForWrite) {
+                assert rSingle.writeGrade == AdapterProfiler.Grade.NOT_READY
+                        && rSingle.missingForWrite.contains(targetSpec.command)
+                        : "Write failure at " + targetSpec.command + " did not block write: " + rSingle.text;
+            }
+        }
+
+        // 26c. #79: Adapter Bench stops immediately on incomplete serial prompt (EOF during ATR1 & during init ATE0)
+        // 22 specs: index 0=ATD, 1=ATE0, 2=ATM0, 3=ATI, 4=AT@1, 5=ATRV, 6..19 (14 cmds thru ATR0), 20=ATR1, 21=ATD
+        String benchDropAtAtr1 = "OK>OK>OK>ELM327 v1.5>OBDII>12.5V>" + repeatOk(14) + "OK"; // no '>' terminator on ATR1!
+        ByteArrayOutputStream dropAtr1Out = new ByteArrayOutputStream();
+        VehicleCheck dropAtr1Check = new VehicleCheck(
+                new ByteArrayInputStream(benchDropAtAtr1.getBytes(StandardCharsets.US_ASCII)),
+                dropAtr1Out, text -> {}, () -> false);
+        String dropAtr1Sum = dropAtr1Check.run(Mode.ADAPTER_BENCH);
+        String dropAtr1Sent = new String(dropAtr1Out.toByteArray(), StandardCharsets.US_ASCII);
+        assert dropAtr1Sum.contains("at ATR1")
+                && dropAtr1Sum.contains("reset could not be confirmed")
+                && dropAtr1Sent.endsWith("ATR1\r") : "Extra commands sent after incomplete ATR1: " + dropAtr1Sent + " / " + dropAtr1Sum;
+
+        // Incomplete prompt during initialization (ATE0) stops immediately with zero subsequent commands
+        String benchDropAtInit = "OK>O"; // ATD completes, ATE0 drops before '>'
+        ByteArrayOutputStream dropInitOut = new ByteArrayOutputStream();
+        VehicleCheck dropInitCheck = new VehicleCheck(
+                new ByteArrayInputStream(benchDropAtInit.getBytes(StandardCharsets.US_ASCII)),
+                dropInitOut, text -> {}, () -> false);
+        String dropInitSum = dropInitCheck.run(Mode.ADAPTER_BENCH);
+        String dropInitSent = new String(dropInitOut.toByteArray(), StandardCharsets.US_ASCII);
+        assert dropInitSum.contains("at ATE0")
+                && dropInitSum.contains("reset could not be confirmed")
+                && dropInitSent.equals("ATD\rATE0\r") : "Extra commands sent after init drop: " + dropInitSent;
+
+        // Completed negative reply ('?' + '>') on final ATD preserves matrix and flags unconfirmed reset
+        String benchBadFinalAtd = "OK>OK>OK>ELM327 v1.5>OBDII>12.5V>" + repeatOk(15) + "?>";
+        VehicleCheck badFinalAtdCheck = new VehicleCheck(
+                new ByteArrayInputStream(benchBadFinalAtd.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String badFinalAtdSum = badFinalAtdCheck.run(Mode.ADAPTER_BENCH);
+        assert badFinalAtdCheck.lastAdapterProfile() != null
+                && !badFinalAtdCheck.lastAdapterProfile().resetConfirmed
+                && badFinalAtdSum.contains("reset could not be confirmed") : badFinalAtdSum;
+
+        // 26d. #74: Inspection coverage tracks all 4 steps, excludes placeholders, and renders freeze frame in HTML independently
+        // Case 1: Mode 09 returns NO DATA for all queries -> partial MUST be true!
+        StringBuilder inspNoMode09 = new StringBuilder();
+        inspNoMode09.append(PARK.replace("00180000", "80180000"));
+        inspNoMode09.append("12.6V>7E804410C0000>7E803410D00>7E806410100080000>");
+        inspNoMode09.append("7E806410100080000>7E8054202000000>");
+        // Mode 09 physical setup + NO DATA for 0900, 0902, 0904, 0906, 090B, 0908
+        inspNoMode09.append("OK>OK>OK>NO DATA>NO DATA>NO DATA>NO DATA>NO DATA>NO DATA>");
+        inspNoMode09.append("7E806410100080000>7E8024300>7E8024700>7E8024A00>");
+        inspNoMode09.append("7E804410C0000>7E803410D00>OK>");
+        inspNoMode09.append(cfgOk).append(singleFrameFor("504", "5092")).append(">OK>")
+                .append(framesFor("504", "5A8738363337413634342020")).append(">")
+                .append(singleFrameFor("504", "5800")).append(">")
+                .append(singleFrameFor("504", "5081")).append(">");
+        for (int m = 1; m < MultiEcuScan.MODULES.size(); m++) {
+            MultiEcuScan.ModuleSpec spec = MultiEcuScan.MODULES.get(m);
+            inspNoMode09.append(cfgOk).append("NO DATA>");
+            if (spec.altTxId != null && !spec.altTxId.isEmpty()) inspNoMode09.append(cfgOk).append("NO DATA>");
+        }
+        inspNoMode09.append("OK>");
+        VehicleCheck noM09Check = new VehicleCheck(
+                new ByteArrayInputStream(inspNoMode09.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String noM09Sum = noM09Check.run(Mode.INSPECTION_REPORT);
+        assert noM09Check.lastInspectionReport() != null && noM09Check.lastInspectionReport().partial
+                && !noM09Sum.contains("Inspection report complete")
+                && noM09Check.lastInspectionReport().text.contains("Mode 09 ECU identification unavailable")
+                : noM09Sum;
+
+        // Case 2: Valid Mode 09 + missing advertised sensor (Coolant PID 05 -> NO DATA) -> partial == true, excludes placeholders
+        StringBuilder inspMissSnap = new StringBuilder();
+        // Advertise 01 (MONITORS), 05 (COOLANT), 0C (RPM), 0D (SPEED) -> 0x88180000
+        inspMissSnap.append(PARK.replace("00180000", "88180000"));
+        // Snapshot order: ATRV, RPM (0000), COOLANT (NO DATA!), SPEED (00), MONITORS (00080000)
+        inspMissSnap.append("12.6V>7E804410C0000>NO DATA>7E803410D00>7E806410100080000>");
+        inspMissSnap.append("7E806410100080000>7E8054202000000>");
+        inspMissSnap.append("OK>OK>OK>");
+        inspMissSnap.append(singleFrameFor("7E8", "49000154200000")).append(">");
+        inspMissSnap.append(framesFor("7E8", vin09Hex)).append(">");
+        inspMissSnap.append(framesFor("7E8", calIdHex)).append(">");
+        inspMissSnap.append(singleFrameFor("7E8", cvn09Hex)).append(">");
+        inspMissSnap.append(framesFor("7E8", ipt09BHex)).append(">");
+        inspMissSnap.append("7E806410100080000>7E8024300>7E8024700>7E8024A00>");
+        inspMissSnap.append("7E804410C0000>7E803410D00>OK>");
+        inspMissSnap.append(cfgOk).append(singleFrameFor("504", "5092")).append(">OK>")
+                .append(framesFor("504", "5A8738363337413634342020")).append(">")
+                .append(singleFrameFor("504", "5800")).append(">")
+                .append(singleFrameFor("504", "5081")).append(">");
+        for (int m = 1; m < MultiEcuScan.MODULES.size(); m++) {
+            MultiEcuScan.ModuleSpec spec = MultiEcuScan.MODULES.get(m);
+            inspMissSnap.append(cfgOk).append("NO DATA>");
+            if (spec.altTxId != null && !spec.altTxId.isEmpty()) inspMissSnap.append(cfgOk).append("NO DATA>");
+        }
+        inspMissSnap.append("OK>");
+        VehicleCheck missSnapCheck = new VehicleCheck(
+                new ByteArrayInputStream(inspMissSnap.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String missSnapSum = missSnapCheck.run(Mode.INSPECTION_REPORT);
+        InspectionReport.Report missSnapRep = missSnapCheck.lastInspectionReport();
+        assert missSnapRep != null && missSnapRep.partial
+                && missSnapRep.snapshotMeasuredCount == 4 // Adapter voltage, RPM, Speed, Monitor (excludes ECU voltage Unavailable & Coolant No data!)
+                && missSnapRep.snapshotSummary().contains("1 advertised missing")
+                && !missSnapSum.contains("Inspection report complete") : missSnapRep.text;
+
+        // Case 3: Freeze frame with frozen Coolant 83 °C renders in BOTH text and HTML even when readiness is unavailable
+        ObdReadiness.Report ffWithoutReadiness = new ObdReadiness.Report(
+                "2026-12-28 12:00:00 +0000", "7E8", null,
+                new ObdReadiness.FreezeDtcReply(ObdReadiness.FreezeFrameState.PRESENT, "P0401", ""),
+                Collections.singletonList(new VehicleCheck.TelemetryItem("Coolant", "83 °C", "Engine", false)));
+        InspectionReport.Report ffInspRep = new InspectionReport.Report(
+                "2026-12-28 12:00:00 +0000", "1.3.0", vi, hr, ffWithoutReadiness, tf);
+        assert ffInspRep.partial
+                && ffInspRep.text.contains("P0401") && ffInspRep.text.contains("83 °C")
+                && ffInspRep.html.contains("P0401") && ffInspRep.html.contains("83 °C") : ffInspRep.html;
+
+        // 26e. #75: Readiness Assistant latest-state badge & single readiness/eligibility predicate
+        ReadinessAssistant ra75 = new ReadinessAssistant("2026-12-28 12:00:00 +0000");
+        ObdReadiness.Report rdInc = new ObdReadiness.Report("ts", "7E8", ObdReadiness.decodeMonitors("00084040"),
+                new ObdReadiness.FreezeDtcReply(ObdReadiness.FreezeFrameState.NONE_STORED, "", ""), Collections.emptyList());
+        ObdReadiness.Report rdDone = new ObdReadiness.Report("ts", "7E8", ObdReadiness.decodeMonitors("00084000"),
+                new ObdReadiness.FreezeDtcReply(ObdReadiness.FreezeFrameState.NONE_STORED, "", ""), Collections.emptyList());
+        ra75.update(rdInc, 1, 10, 0, 80, 60, 2000);
+        ra75.update(rdDone, 1, 20, 0, 85, 80, 2200);
+        ReadinessAssistant.Report ra75Poll2 = ra75.buildReport(true);
+        assert ra75Poll2.allReady() && ra75Poll2.newlyCompleted.size() == 1
+                && ReadinessAssistant.monitorBadge(rdDone.monitors.stream().filter(m -> m.available).findFirst().get(), ra75Poll2)
+                    .equals("READY ✓ NEW");
+        // Regress back to Incomplete on poll 3 -> badge MUST be INCOMPLETE (not READY ✓ NEW!)
+        ra75.update(rdInc, 1, 25, 0, 86, 75, 2100);
+        ReadinessAssistant.Report ra75Poll3 = ra75.buildReport(true);
+        assert !ra75Poll3.allReady() && ra75Poll3.newlyCompleted.isEmpty()
+                && ra75Poll3.pastCompletions.size() == 1 && ra75Poll3.regressedCompletions().size() == 1
+                && ReadinessAssistant.monitorBadge(rdInc.monitors.stream().filter(m -> m.available).findFirst().get(), ra75Poll3)
+                    .equals("INCOMPLETE") : ra75Poll3.text;
+
+        // 0 supported monitors (00080000) and MIL ON (81084000) -> allReady() is false & text must NOT claim inspection ready
+        ReadinessAssistant raZeroMon = new ReadinessAssistant("ts");
+        raZeroMon.update(new ObdReadiness.Report("ts", "7E8", ObdReadiness.decodeMonitors("00080000"),
+                new ObdReadiness.FreezeDtcReply(ObdReadiness.FreezeFrameState.NONE_STORED, "", ""), Collections.emptyList()),
+                0, 0, 0, 80, 0, 800);
+        ReadinessAssistant.Report zeroMonRep = raZeroMon.buildReport(false);
+        assert !zeroMonRep.allReady() && !zeroMonRep.allSupportedMonitorsReady()
+                && zeroMonRep.text.contains("No supported readiness monitors") : zeroMonRep.text;
+
+        ReadinessAssistant raMilOn = new ReadinessAssistant("ts");
+        raMilOn.update(new ObdReadiness.Report("ts", "7E8", ObdReadiness.decodeMonitors("81084000"),
+                new ObdReadiness.FreezeDtcReply(ObdReadiness.FreezeFrameState.NONE_STORED, "", ""), Collections.emptyList()),
+                2, 50, 50, 85, 70, 2000);
+        ReadinessAssistant.Report milOnRep = raMilOn.buildReport(false);
+        assert milOnRep.allSupportedMonitorsReady() && !milOnRep.allReady()
+                && milOnRep.text.contains("NOT ready for emissions inspection") : milOnRep.text;
+
+        // 26f. #76: Readiness Assistant finalizes STOPPED on disconnect/malformed/timeout & clears stale readings
+        // Disconnection during poll 2 0101
+        VehicleCheck assistDropCheck = new VehicleCheck(
+                new ByteArrayInputStream((assistInit + assistPoll1 + "7E8064101").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false, null, NO_SLEEP);
+        String assistDropSum = assistDropCheck.run(Mode.READINESS_ASSIST);
+        ReadinessAssistant.Report assistDropRep = assistDropCheck.lastReadinessAssist();
+        assert assistDropRep != null && !assistDropRep.running
+                && assistDropRep.stopReason.contains("0101")
+                && assistDropRep.text.contains("STOPPED")
+                && assistDropSum.contains("Interrupted or invalid reply") : assistDropSum + "\n" + (assistDropRep == null ? "null" : assistDropRep.text);
+
+        // Malformed reply during poll 2
+        VehicleCheck assistBadCheck = new VehicleCheck(
+                new ByteArrayInputStream((assistInit + assistPoll1 + "7E80641FF00000000>OK>").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false, null, NO_SLEEP);
+        String assistBadSum = assistBadCheck.run(Mode.READINESS_ASSIST);
+        ReadinessAssistant.Report assistBadRep = assistBadCheck.lastReadinessAssist();
+        assert assistBadRep != null && !assistBadRep.running
+                && !assistBadRep.stopReason.isEmpty()
+                && assistBadRep.text.contains("STOPPED") : assistBadSum;
+
+        // Missing speed on poll 2 clears stale 85 km/h reading instead of retaining it
+        ReadinessAssistant raStale = new ReadinessAssistant("ts");
+        raStale.update(rdInc, 2, 40, 0, 85, 85, 2200);
+        assert raStale.buildReport(true).speedKmh == 85;
+        raStale.update(rdInc, 2, 40, 0, 86, -1, -1.0);
+        ReadinessAssistant.Report raCleared = raStale.buildReport(true);
+        assert raCleared.speedKmh == -1 && raCleared.rpm < 0
+                && !raCleared.text.contains("85 km/h") : raCleared.text;
+        // Timeout finalization preserves reason
+        ReadinessAssistant.Report timedOutRep = raCleared.stopped("Timed out.");
+        assert !timedOutRep.running && timedOutRep.stopReason.equals("Timed out.")
+                && timedOutRep.text.contains("Timed out.") : timedOutRep.text;
+
+        // 26g. #77: Inspection history identity — distinct vehicles sharing ETACS part & colliding VIN prefixes never merge
+        DiagnosticHistory.Record recCar1 = DiagnosticHistory.fromHealthReport(carAScan, "JMBXNGA2WCZ000001", 1000L);
+        DiagnosticHistory.Record recCar2DiffPrefix = DiagnosticHistory.fromHealthReport(carAScan2, "JMBXNGA2WDZ000002", 2000L);
+        DiagnosticHistory.Record recCar2SamePrefix = DiagnosticHistory.fromHealthReport(carAScan2, "JMBXNGA2WCZ000002", 3000L);
+        assert !DiagnosticHistory.sameVehicleProfile(recCar1, recCar2DiffPrefix);
+        assert !DiagnosticHistory.sameVehicleProfile(recCar1, recCar2SamePrefix)
+                : "Colliding 11-char VIN prefix with distinct serial must NOT merge!";
+        DiagnosticHistory.DiffResult collidingDiff = DiagnosticHistory.compareHealth(recCar1, recCar2SamePrefix);
+        assert collidingDiff.differentProfiles && !collidingDiff.text.contains("RESOLVED FAULTS")
+                && collidingDiff.text.contains("ONLY IN VEHICLE A") : collidingDiff.text;
+
+        // Legacy part-only records (empty VIN) & absent-identifier records use neutral AMBIGUOUS wording
+        DiagnosticHistory.Record legacyPart1 = DiagnosticHistory.fromHealthReport(carAScan, "", 1000L);
+        DiagnosticHistory.Record legacyPart2 = DiagnosticHistory.fromHealthReport(carAScan2, "", 2000L);
+        assert DiagnosticHistory.matchIdentity(legacyPart1, legacyPart2) == DiagnosticHistory.IdentityMatch.AMBIGUOUS;
+        DiagnosticHistory.DiffResult legacyDiff = DiagnosticHistory.compareHealth(legacyPart1, legacyPart2);
+        assert legacyDiff.ambiguousIdentity && legacyDiff.differentProfiles
+                && !legacyDiff.text.contains("RESOLVED FAULTS")
+                && legacyDiff.text.contains("ONLY IN SCAN A") : legacyDiff.text;
+
+        MultiEcuScan.Report noIdScan1 = new MultiEcuScan.Report("2026-12-01 09:00:00 +0000", Collections.singletonList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.FAULT, "", "1 code",
+                        Collections.singletonList(new EtacsDtc.Entry("P0401", true, -1, "stored")))));
+        MultiEcuScan.Report noIdScan2 = new MultiEcuScan.Report("2026-12-02 09:00:00 +0000", Collections.singletonList(
+                new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.OK, "", "0 codes", Collections.emptyList())));
+        DiagnosticHistory.DiffResult absentIdDiff = DiagnosticHistory.compareHealth(
+                DiagnosticHistory.fromHealthReport(noIdScan1, "", 1000L),
+                DiagnosticHistory.fromHealthReport(noIdScan2, "", 2000L));
+        assert absentIdDiff.ambiguousIdentity && !absentIdDiff.text.contains("RESOLVED FAULTS") : absentIdDiff.text;
+
+        // Persisted history round-trip preserves SHA-256 vehicleId without ever writing raw VIN to disk
+        File tmpHist77 = java.nio.file.Files.createTempDirectory("dc-hist-77").toFile();
+        try {
+            DiagnosticHistory.Record recCar1Later = DiagnosticHistory.fromHealthReport(carAScan2, "JMBXNGA2WCZ000001", 4000L);
+            assert DiagnosticHistory.save(tmpHist77, recCar1);
+            assert DiagnosticHistory.save(tmpHist77, recCar1Later);
+            for (File f : tmpHist77.listFiles()) {
+                String raw = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+                assert !raw.contains("000001") : "Full VIN leaked into persisted history file!";
+            }
+            List<DiagnosticHistory.Record> loaded77 = DiagnosticHistory.loadAll(tmpHist77);
+            assert loaded77.size() == 2 && DiagnosticHistory.sameVehicleProfile(loaded77.get(1), loaded77.get(0));
+            DiagnosticHistory.DiffResult persistedSame = DiagnosticHistory.compareHealth(loaded77.get(1), loaded77.get(0));
+            assert !persistedSame.differentProfiles && persistedSame.text.contains("RESOLVED FAULTS") : persistedSame.text;
+        } finally {
+            File[] files = tmpHist77.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            tmpHist77.delete();
+        }
+
+        // 26h. #78: Direct backup comparison export excludes unrelated editor capture C while preserving C's staged edits
+        byte[] capCBase = EtacsCatalog.parseHex(DATA_NOT_AUTO);
+        byte[] capCStaged = EtacsCatalog.parseHex(DATA); // distinctive staged edit on C: Auto fold mirror -> OPN/CLS Keyless
+        Etacs.Capture captureC = new Etacs.Capture("8637A644", "8637A644-B", 19, "",
+                new byte[0], new byte[0], capCBase, null, "Capture C", true, false);
+        String b2bDiffAB = BackupDiff.formatBackupComparison(
+                new BackupLibrary.Entry("backupA.cuf", "dir", EtacsCatalog.Bank.CUSTOM, "8637A644", "JMBXNGA2WCZ******",
+                        "2026-12-28 12:00:00", "C996", true, false, 1000L, new byte[0], EtacsCatalog.parseHex(DATA_NOT_AUTO)),
+                new BackupLibrary.Entry("backupB.cuf", "dir", EtacsCatalog.Bank.CUSTOM, "8637A644", "JMBXNGA2WCZ******",
+                        "2026-12-28 12:05:00", "C996", true, false, 2000L, new byte[0], EtacsCatalog.parseHex(DATA_NOT_AUTO)));
+        String exportedCmpWithC = BackupDiff.formatReportExport(
+                "1.3.0", "2026-12-28 12:00:00 +0000", "Direct backup-to-backup comparison.",
+                b2bDiffAB, b2bDiffAB, true, captureC, capCStaged, new byte[0]);
+        assert exportedCmpWithC.contains("backupA.cuf") && exportedCmpWithC.contains("backupB.cuf")
+                && !exportedCmpWithC.contains("Decoded Custom") && !exportedCmpWithC.contains("STAGED EDITS")
+                && !exportedCmpWithC.contains("OPN/CLS Keyless") : exportedCmpWithC;
+        // Capture C's staged changes remain intact and normal editor export still works when leaving comparison
+        assert Arrays.equals(capCStaged, EtacsCatalog.parseHex(DATA));
+        String normalEditorExportC = BackupDiff.formatReportExport(
+                "1.3.0", "2026-12-28 12:00:00 +0000", "Loaded Capture C.",
+                "Summary C", "", true, captureC, capCStaged, new byte[0]);
+        assert normalEditorExportC.contains("STAGED EDITS") && normalEditorExportC.contains("OPN/CLS Keyless") : normalEditorExportC;
+        // Standalone comparison with empty editor
+        String exportedCmpEmptyEd = BackupDiff.formatReportExport(
+                "1.3.0", "2026-12-28 12:00:00 +0000", "Direct backup-to-backup comparison.",
+                b2bDiffAB, b2bDiffAB, true, null, null, null);
+        assert exportedCmpEmptyEd.contains("backupA.cuf") && exportedCmpEmptyEd.contains("backupB.cuf");
+
+        // 26i. #81: LiveSessionLog sample rate stays accurate beyond 5,000-row CSV buffer cap
+        int[] testCounts = {1, 4999, 5000, 5001, 10001};
+        for (int nFrames : testCounts) {
+            LiveSessionLog rateLog = new LiveSessionLog();
+            for (int i = 0; i < nFrames; i++) {
+                rateLog.record(new VehicleCheck.TelemetryFrame(i + 1, "ts", true, false, false,
+                        Collections.singletonList(new VehicleCheck.TelemetryItem("Coolant", "90 °C", "Engine", false))),
+                        i * 1000L);
+            }
+            assert rateLog.totalFrameCount() == nFrames : "Expected totalFrameCount=" + nFrames + ", got " + rateLog.totalFrameCount();
+            assert rateLog.rowCount() == Math.min(nFrames, 5000);
+            assert rateLog.peakFor("Coolant").count == nFrames;
+            if (nFrames == 1) {
+                assert rateLog.sampleRateHz() == 0.0;
+            } else {
+                assert Math.abs(rateLog.sampleRateHz() - 1.0) < 0.0001
+                        : "Rate drifted at " + nFrames + " frames: " + rateLog.sampleRateHz();
+            }
+            if (nFrames > 5000) {
+                String sum81 = rateLog.formatSessionSummary();
+                assert rateLog.isCapped()
+                        && sum81.contains(nFrames + " total")
+                        && sum81.contains("latest 5000 rows")
+                        && sum81.contains("1.00 Hz") : sum81;
+            }
+        }
+
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features & v1.3 audit (#71-#81) checks passed");
     }
 
     private static String singleFrameFor(String rxId, String payload) {
