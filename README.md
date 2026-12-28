@@ -46,6 +46,7 @@ Unsupported ETACS part numbers can still be identified (`Identify ETACS`) and ch
   - **Offline Mitsubishi & OBD-II DTC Descriptions**: Built-in `DtcCatalog` translates ETACS (`B1xxx`/`B2xxx`), CAN (`U0xxx`/`U1xxx`), chassis/ABS/4WD/EPS (`C1xxx`/`C2xxx`), and OBD-II / 1.8L DI-DC diesel (`P0xxx`/`P1xxx`/`P2xxx`) codes into plain English, highlights `[coding]`-related faults (`B222C`, `U1415`–`U1419`), and falls back to SAE J2012 subsystem decoding for unlisted codes.
   - **OBD-II Mode `03` / `07` / `0A` + Monitor Status**: Reads Stored, Pending, and Permanent emissions trouble codes alongside `01 01` MIL/monitor status without clearing anything.
   - **Card-Based Live & Snapshot Sensor Dashboard**: Displays live readings and 26-PID snapshots in a 2-column sensor card grid with **Core (4 PIDs · fast)** and **Extended Engine / Diesel (11 PIDs + computed Boost gauge `MAP - Baro`)** presets, voltage/coolant warning highlights, and a one-tap **Show raw log** toggle.
+- **Dashboard Layout & Dark Mode**: Organizes actions into compact, collapsible sections (*Diagnostics*, *ETACS Coding*, *Backups & Offline Tools*) with a built-in **Auto / Dark / Light** theme switcher (protected against mid-session ambient night-mode restarts) and remembers your last-used Bluetooth adapter automatically.
 
 ---
 
