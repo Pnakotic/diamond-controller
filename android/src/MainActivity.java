@@ -88,6 +88,7 @@ public final class MainActivity extends Activity {
     private TripRecorder.LiveState activeTripLive;
     private String activeTripMetric = "Vehicle speed";
     private boolean pendingTripStartAfterPerm;
+    private boolean activeTripUnsaved;
     private VehicleCheck.TelemetryFrame activeTelemetry;
     private LiveSessionLog activeLiveLog;
     private List<Parameter> selectedCustomPids = new ArrayList<>();
@@ -717,6 +718,8 @@ public final class MainActivity extends Activity {
                 activeTripSummary = diagSnap.tripSummary;
             }
             activeTripMetric = saved.getString("tripMetric", "Vehicle speed");
+            pendingTripStartAfterPerm = saved.getBoolean("pendTripStart", false);
+            activeTripUnsaved = saved.getBoolean("tripUnsaved", false) && activeTripSummary != null;
             activeStandaloneComparison = saved.getString("standaloneCmp", "");
             lastScanAdapterInfo = saved.getString("lastAdapterInfo", "");
             setStatusText(saved.getString("status", ""));
@@ -736,6 +739,7 @@ public final class MainActivity extends Activity {
         activeReadinessAssist = null;
         activeTripSummary = null;
         activeTripLive = null;
+        activeTripUnsaved = false;
         activeTelemetry = null;
         activeLiveLog = null;
         activeStandaloneComparison = "";
@@ -1025,26 +1029,31 @@ public final class MainActivity extends Activity {
         LinearLayout banner = new LinearLayout(this);
         banner.setOrientation(LinearLayout.VERTICAL);
         banner.setPadding(dp(14), dp(12), dp(14), dp(12));
-        boolean hasAlerts = !trip.alertEvents.isEmpty();
+        boolean unsaved = activeTripUnsaved && trip.savedFileName.isEmpty();
+        boolean hasAlerts = !trip.alertEvents.isEmpty() || trip.truncated;
         banner.setBackground(theme.borderedPanel(
-                hasAlerts ? theme.amberBg : theme.accentSoft,
-                hasAlerts ? theme.amberText : theme.accent, dp(14), dp(1)));
+                unsaved ? theme.rustBg : (hasAlerts ? theme.amberBg : theme.accentSoft),
+                unsaved ? theme.rust : (hasAlerts ? theme.amberText : theme.accent), dp(14), dp(1)));
 
         TextView head = new TextView(this);
-        head.setText("Trip Report · " + trip.headline());
+        head.setText((unsaved ? "UNSAVED Trip Report · " : "Trip Report · ") + trip.headline());
         head.setTextSize(15);
         head.setTypeface(Typeface.DEFAULT_BOLD);
-        head.setTextColor(hasAlerts ? theme.amberText : theme.accentSoftText);
+        head.setTextColor(unsaved ? theme.rust : (hasAlerts ? theme.amberText : theme.accentSoftText));
         banner.addView(head);
 
         StringBuilder subSb = new StringBuilder();
-        subSb.append(trip.profileKey);
-        if (!trip.maskedVin.isEmpty()) subSb.append(" · ").append(trip.maskedVin);
+        subSb.append(trip.vehicleHeaderLabel());
         subSb.append('\n').append(trip.startedIso).append(" → ").append(trip.endedIso);
         subSb.append('\n').append("Stopped: ").append(trip.stopReason);
-        subSb.append(String.format(Locale.ROOT, "\n%d samples (%.2f Hz) · %d GPS fixes · %d alerts",
+        subSb.append(String.format(Locale.ROOT, "\n%d samples (%.2f Hz) · %d unique GPS fixes · %d alerts",
                 trip.totalSamples, trip.sampleRateHz, trip.gpsFixCount, trip.alertEvents.size()));
-        if (!trip.savedFileName.isEmpty()) {
+        if (!trip.distanceSource.isEmpty()) {
+            subSb.append("\nDistance source: ").append(trip.distanceSource);
+        }
+        if (unsaved) {
+            subSb.append("\nNOT SAVED to Trip Vault (disk write failed) — tap Retry save or Export now.");
+        } else if (!trip.savedFileName.isEmpty()) {
             subSb.append("\nSaved in Trip Vault: ").append(trip.savedFileName);
         }
         TextView sub = new TextView(this);
@@ -1054,11 +1063,20 @@ public final class MainActivity extends Activity {
         sub.setPadding(0, dp(4), 0, 0);
         banner.addView(sub);
 
+        if (unsaved) {
+            Button retrySaveBtn = makeButton(
+                    "Retry save to Trip Vault",
+                    theme.rust, Color.WHITE, v -> retrySaveTripToVault(trip));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.topMargin = dp(10);
+            banner.addView(retrySaveBtn, rlp);
+        }
+
         Button exportTripBtn = makeButton(
                 "Export Trip Report (Interactive HTML / PDF / MD / CSV / GPX)…",
                 theme.accent, theme.accentText, v -> showTripExportPicker(trip));
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
-        elp.topMargin = dp(10);
+        elp.topMargin = dp(unsaved ? 6 : 10);
         banner.addView(exportTripBtn, elp);
 
         Button vaultBtn = makeOutlinedButton(
@@ -2044,7 +2062,7 @@ public final class MainActivity extends Activity {
         if (activeLiveLog == null || activeLiveLog.rowCount() == 0) return;
         byte[] csvBytes = activeLiveLog.toCsvBytes();
         pendingBytes = csvBytes;
-        RetainedDiagnostics.writePendingCsv(getCacheDir(), csvBytes);
+        RetainedDiagnostics.writePendingCsv(getCacheDir(), csvBytes, REQ_SAVE_CSV);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_CSV;
         String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
@@ -3214,6 +3232,8 @@ public final class MainActivity extends Activity {
         b.putString("standaloneCmp", activeStandaloneComparison);
         b.putString("lastAdapterInfo", lastScanAdapterInfo);
         b.putString("tripMetric", activeTripMetric);
+        b.putBoolean("pendTripStart", pendingTripStartAfterPerm);
+        b.putBoolean("tripUnsaved", activeTripUnsaved);
         b.putInt("activeTab", activeTab);
         b.putBoolean("liveCap", editor.liveSessionCapture);
         b.putBoolean("expKon", editor.exportedKon);
@@ -3387,6 +3407,19 @@ public final class MainActivity extends Activity {
         } else if (code == REQ_TRIP_PERMS) {
             if (pendingTripStartAfterPerm) {
                 pendingTripStartAfterPerm = false;
+                boolean fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+                boolean coarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+                if (!fine && coarse) {
+                    Toast.makeText(this,
+                            "Approximate location only — recording OBD trip with coarse GPS (grant Precise location for street-level route heatmaps).",
+                            Toast.LENGTH_LONG).show();
+                } else if (!fine && !coarse) {
+                    Toast.makeText(this,
+                            "Location denied — recording OBD-only trip without GPS route.",
+                            Toast.LENGTH_LONG).show();
+                }
                 launchTripRecorder();
             }
         }
@@ -3465,7 +3498,7 @@ public final class MainActivity extends Activity {
         if (insp == null) return;
         byte[] pdfBytes = insp.pdfBytes();
         pendingBytes = pdfBytes;
-        RetainedDiagnostics.writePendingPdf(getCacheDir(), pdfBytes);
+        RetainedDiagnostics.writePendingPdf(getCacheDir(), pdfBytes, REQ_SAVE_PDF);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_PDF;
         String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
@@ -3477,7 +3510,7 @@ public final class MainActivity extends Activity {
         if (insp == null) return;
         byte[] htmlBytes = insp.htmlBytes();
         pendingBytes = htmlBytes;
-        RetainedDiagnostics.writePendingHtml(getCacheDir(), htmlBytes);
+        RetainedDiagnostics.writePendingHtml(getCacheDir(), htmlBytes, REQ_SAVE_HTML);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_HTML;
         String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
@@ -3489,7 +3522,7 @@ public final class MainActivity extends Activity {
         if (insp == null) return;
         byte[] mdBytes = insp.markdownBytes();
         pendingBytes = mdBytes;
-        RetainedDiagnostics.writePendingMarkdown(getCacheDir(), mdBytes);
+        RetainedDiagnostics.writePendingMarkdown(getCacheDir(), mdBytes, REQ_SAVE_MD);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_MD;
         String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
@@ -3524,7 +3557,7 @@ public final class MainActivity extends Activity {
         if (trip == null) return;
         byte[] bytes = TripReport.htmlBytes(trip);
         pendingBytes = bytes;
-        RetainedDiagnostics.writePendingHtml(getCacheDir(), bytes);
+        RetainedDiagnostics.writePendingHtml(getCacheDir(), bytes, REQ_SAVE_HTML);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_HTML;
         pendingExportFileName = trip.suggestedFileName(".html");
@@ -3535,7 +3568,7 @@ public final class MainActivity extends Activity {
         if (trip == null) return;
         byte[] bytes = TripReport.pdfBytes(trip);
         pendingBytes = bytes;
-        RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes);
+        RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes, REQ_SAVE_PDF);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_PDF;
         pendingExportFileName = trip.suggestedFileName(".pdf");
@@ -3546,7 +3579,7 @@ public final class MainActivity extends Activity {
         if (trip == null) return;
         byte[] bytes = TripReport.markdownBytes(trip);
         pendingBytes = bytes;
-        RetainedDiagnostics.writePendingMarkdown(getCacheDir(), bytes);
+        RetainedDiagnostics.writePendingMarkdown(getCacheDir(), bytes, REQ_SAVE_MD);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_MD;
         pendingExportFileName = trip.suggestedFileName(".md");
@@ -3557,7 +3590,7 @@ public final class MainActivity extends Activity {
         if (trip == null) return;
         byte[] bytes = TripReport.csvBytes(trip);
         pendingBytes = bytes;
-        RetainedDiagnostics.writePendingCsv(getCacheDir(), bytes);
+        RetainedDiagnostics.writePendingCsv(getCacheDir(), bytes, REQ_SAVE_CSV);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_CSV;
         pendingExportFileName = trip.suggestedFileName(".csv");
@@ -3568,7 +3601,7 @@ public final class MainActivity extends Activity {
         if (trip == null) return;
         byte[] bytes = TripReport.gpxBytes(trip);
         pendingBytes = bytes;
-        RetainedDiagnostics.writePendingGpx(getCacheDir(), bytes);
+        RetainedDiagnostics.writePendingGpx(getCacheDir(), bytes, REQ_SAVE_GPX);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_GPX;
         pendingExportFileName = trip.suggestedFileName(".gpx");
@@ -3579,7 +3612,7 @@ public final class MainActivity extends Activity {
         if (customBytes == null || customBytes.length == 0) return;
         String partTag = (part == null || part.isEmpty()) ? "ETACS" : part;
         pendingBytes = CodingFile.encode(vin == null ? "" : vin, partTag, customBytes);
-        RetainedDiagnostics.writePendingUnappliedCuf(getCacheDir(), pendingBytes);
+        RetainedDiagnostics.writePendingUnappliedCuf(getCacheDir(), pendingBytes, REQ_SAVE_STAGED_CUF);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_STAGED_CUF;
         String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
@@ -3592,7 +3625,7 @@ public final class MainActivity extends Activity {
             return summaryText.isEmpty() ? null : fullReportText().getBytes(StandardCharsets.UTF_8);
         }
         if (request == REQ_SAVE_CSV) {
-            byte[] cached = RetainedDiagnostics.readPendingCsv(getCacheDir());
+            byte[] cached = RetainedDiagnostics.readPendingCsv(getCacheDir(), request);
             if (cached != null) return cached;
             if (activeTripSummary != null) return TripReport.csvBytes(activeTripSummary);
             if (activeLiveLog != null && activeLiveLog.rowCount() > 0) {
@@ -3601,7 +3634,7 @@ public final class MainActivity extends Activity {
             return null;
         }
         if (request == REQ_SAVE_HTML) {
-            byte[] cached = RetainedDiagnostics.readPendingHtml(getCacheDir());
+            byte[] cached = RetainedDiagnostics.readPendingHtml(getCacheDir(), request);
             if (cached != null) return cached;
             if (activeTripSummary != null) return TripReport.htmlBytes(activeTripSummary);
             if (activeInspection != null) return activeInspection.htmlBytes();
@@ -3612,7 +3645,7 @@ public final class MainActivity extends Activity {
             return null;
         }
         if (request == REQ_SAVE_PDF) {
-            byte[] cached = RetainedDiagnostics.readPendingPdf(getCacheDir());
+            byte[] cached = RetainedDiagnostics.readPendingPdf(getCacheDir(), request);
             if (cached != null) return cached;
             if (activeTripSummary != null) return TripReport.pdfBytes(activeTripSummary);
             if (activeInspection != null) return activeInspection.pdfBytes();
@@ -3623,7 +3656,7 @@ public final class MainActivity extends Activity {
             return null;
         }
         if (request == REQ_SAVE_MD) {
-            byte[] cached = RetainedDiagnostics.readPendingMarkdown(getCacheDir());
+            byte[] cached = RetainedDiagnostics.readPendingMarkdown(getCacheDir(), request);
             if (cached != null) return cached;
             if (activeTripSummary != null) return TripReport.markdownBytes(activeTripSummary);
             if (activeInspection != null) return activeInspection.markdownBytes();
@@ -3634,13 +3667,13 @@ public final class MainActivity extends Activity {
             return null;
         }
         if (request == REQ_SAVE_GPX) {
-            byte[] cached = RetainedDiagnostics.readPendingGpx(getCacheDir());
+            byte[] cached = RetainedDiagnostics.readPendingGpx(getCacheDir(), request);
             if (cached != null) return cached;
             if (activeTripSummary != null) return TripReport.gpxBytes(activeTripSummary);
             return null;
         }
         if (request == REQ_SAVE_STAGED_CUF) {
-            return RetainedDiagnostics.readPendingUnappliedCuf(getCacheDir());
+            return RetainedDiagnostics.readPendingUnappliedCuf(getCacheDir(), request);
         }
         Etacs.Capture cap = editor.activeCapture;
         if (cap == null || !editor.canExportCoding()) return null;
@@ -4214,8 +4247,16 @@ public final class MainActivity extends Activity {
     private void requestTripPermissionsAndLaunch() {
         if (isSessionActive()) return;
         List<String> needed = new ArrayList<>();
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        boolean hasFine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean hasCoarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        // Android 12+ requires requesting ACCESS_COARSE_LOCATION alongside ACCESS_FINE_LOCATION (#109).
+        if (!hasFine) {
             needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            if (!hasCoarse) {
+                needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+            }
         }
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -4280,6 +4321,7 @@ public final class MainActivity extends Activity {
         exitBusyUi();
         clearDiagnosticResults();
         activeTripSummary = c.summary;
+        activeTripUnsaved = c.saveFailed;
         reportStatus = c.message;
         if (c.summary != null) {
             summaryText = formatTripPlainText(c.summary);
@@ -4289,6 +4331,37 @@ public final class MainActivity extends Activity {
         }
         renderReportView();
         setStatusText(c.message);
+        if (c.saveFailed) {
+            Toast.makeText(this,
+                    "Trip finished, but saving to Trip Vault failed. Export now or tap Retry save.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void retrySaveTripToVault(TripRecorder.TripSummary trip) {
+        if (trip == null || isSessionActive()) return;
+        final File dir = tripsDir();
+        setStatusText("Saving trip to Trip Vault…");
+        new Thread(() -> {
+            File saved = TripRecorder.saveToDirectory(dir, trip);
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed() || activeTripSummary != trip) return;
+                if (saved != null) {
+                    activeTripSummary = trip.withSavedFileName(saved.getName());
+                    activeTripUnsaved = false;
+                    reportStatus = "Trip saved to Trip Vault: " + saved.getName();
+                    summaryText = formatTripPlainText(activeTripSummary);
+                    setStatusText("Trip saved to Trip Vault (" + saved.getName() + ").");
+                    renderReportView();
+                } else {
+                    activeTripUnsaved = true;
+                    setStatusText("Trip Vault save failed again. Export the trip report to keep your data.");
+                    Toast.makeText(this,
+                            "Still unable to write to Trip Vault. Use Export Trip Report to save.",
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "trip-vault-retry-save").start();
     }
 
     private void openSavedTrips() {
@@ -4315,7 +4388,8 @@ public final class MainActivity extends Activity {
                     TripRecorder.SavedTripEntry e = entries.get(i);
                     String nick = vehicleNickname(e.profileKey);
                     String vehicle = nick.isEmpty() ? e.profileKey : (nick + " (" + e.profileKey + ")");
-                    labels[i] = e.startedIso + " · " + vehicle + "\n"
+                    labels[i] = e.startedIso + " · " + vehicle
+                            + (e.truncated ? " [PARTIAL / TRUNCATED]" : "") + "\n"
                             + e.headline + " · " + e.totalSamples + " samples"
                             + (e.gpsFixCount > 0 ? (" · " + e.gpsFixCount + " GPS") : " · OBD only")
                             + (e.alertCount > 0 ? (" · " + e.alertCount + " alerts") : "");
@@ -4337,7 +4411,7 @@ public final class MainActivity extends Activity {
                 "Delete saved trip"
         };
         dialog()
-                .setTitle(entry.startedIso)
+                .setTitle(entry.startedIso + (entry.truncated ? " [PARTIAL]" : ""))
                 .setItems(opts, (d, which) -> {
                     if (scanToken != libraryScanToken || isSessionActive()) return;
                     if (which == 0 || which == 1) {
@@ -4348,19 +4422,22 @@ public final class MainActivity extends Activity {
                             ui.post(() -> {
                                 if (scanToken != libraryScanToken || isFinishing() || isDestroyed() || isSessionActive()) return;
                                 if (loaded == null) {
-                                    setStatusText("Could not load trip file.");
+                                    setStatusText("Could not load trip file (corrupted or truncated).");
                                     Toast.makeText(this, "Could not load saved trip file.", Toast.LENGTH_LONG).show();
                                     return;
                                 }
                                 clearDiagnosticResults();
                                 loadCaptureIntoEditor(null, false, true);
                                 activeTripSummary = loaded;
+                                activeTripUnsaved = false;
                                 activeTripMetric = "Vehicle speed";
                                 started = loaded.startedIso;
-                                reportStatus = "Loaded saved trip from Trip Vault.";
+                                reportStatus = loaded.truncated
+                                        ? "Loaded PARTIAL/TRUNCATED trip from Trip Vault (file incomplete)."
+                                        : "Loaded saved trip from Trip Vault.";
                                 summaryText = formatTripPlainText(loaded);
                                 activeTab = TAB_SUMMARY;
-                                setStatusText("Loaded trip · " + loaded.headline());
+                                setStatusText((loaded.truncated ? "Loaded partial trip · " : "Loaded trip · ") + loaded.headline());
                                 renderReportView();
                                 if (exportAfter) showTripExportPicker(loaded);
                             });
@@ -4375,6 +4452,7 @@ public final class MainActivity extends Activity {
                                     if (deleted && activeTripSummary != null
                                             && entry.fileName.equals(activeTripSummary.savedFileName)) {
                                         activeTripSummary = null;
+                                        activeTripUnsaved = false;
                                         summaryText = "";
                                         renderReportView();
                                     }
@@ -4390,17 +4468,18 @@ public final class MainActivity extends Activity {
     private static String formatTripPlainText(TripRecorder.TripSummary t) {
         StringBuilder sb = new StringBuilder();
         sb.append("Continuous Trip Report · Diamond Controller ").append(t.appVersion).append('\n');
-        sb.append("Vehicle · ").append(t.profileKey);
-        if (!t.maskedVin.isEmpty()) sb.append(" (").append(t.maskedVin).append(')');
-        sb.append('\n');
+        sb.append("Vehicle · ").append(t.vehicleHeaderLabel()).append('\n');
+        if (t.truncated) {
+            sb.append("Integrity · PARTIAL / TRUNCATED file (reloaded with incomplete samples)\n");
+        }
         sb.append("Started · ").append(t.startedIso).append('\n');
         sb.append("Ended · ").append(t.endedIso).append('\n');
         sb.append("Stopped · ").append(t.stopReason).append('\n');
         sb.append("Duration · ").append(TripRecorder.formatDuration(t.durationMs))
           .append(" (").append(TripRecorder.formatDuration(t.movingTimeMs)).append(" moving · ")
           .append(TripRecorder.formatDuration(t.idleTimeMs)).append(" idle)\n");
-        sb.append(String.format(Locale.ROOT, "Distance · %.2f km (GPS %.2f km · OBD %.2f km)\n",
-                t.distanceKm, t.gpsDistanceKm, t.obdDistanceKm));
+        sb.append(String.format(Locale.ROOT, "Distance · %.2f km (%s · GPS %.2f km · OBD %.2f km)\n",
+                t.distanceKm, t.distanceSource, t.gpsDistanceKm, t.obdDistanceKm));
         sb.append(String.format(Locale.ROOT, "Speed · Avg %.1f · Moving %.1f · Max %.0f km/h\n",
                 t.avgSpeedKmh, t.avgMovingSpeedKmh, t.maxSpeedKmh));
         if (t.hasSpeedoOffset) {

@@ -434,18 +434,33 @@ final class PdfReportWriter {
         drawText(legX + legW - 34f, legY + 9f, "F1", 7.5f, 0.25f, 0.35f, 0.40f,
                 String.format(Locale.ROOT, "%.1f%s", maxVal, u));
 
-        // Approximate width scale bar on bottom-right
+        // Proportionally accurate metric scale bar on bottom-right (#116)
         double widthMeters = (plotW / scale) * 111320.0;
-        double barMeters = Math.max(50.0, widthMeters * 0.22);
+        double targetMeters = widthMeters * 0.14;
+        double[] niceSteps = {5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 50000, 100000};
+        double barMeters = niceSteps[0];
+        for (double cand : niceSteps) {
+            if (cand <= targetMeters * 1.45) barMeters = cand;
+            else break;
+        }
+        float barW = (float) (plotW * (barMeters / Math.max(1.0, widthMeters)));
+        if (barW < 24f) {
+            barW = 24f;
+            barMeters = widthMeters * (barW / plotW);
+        } else if (barW > 90f) {
+            barW = 90f;
+            barMeters = widthMeters * (barW / plotW);
+        }
         String scaleTxt = barMeters >= 1000.0
                 ? String.format(Locale.ROOT, "~%.1f km", barMeters / 1000.0)
                 : String.format(Locale.ROOT, "~%.0f m", barMeters);
-        float sbX = MARGIN_X + CONTENT_W - 115f;
-        drawLine(sbX, legY + 3f, sbX + 52f, legY + 3f, 0.20f, 0.30f, 0.35f, 1.2f);
+        float txtW = measureTextPt(scaleTxt, 7.5f, "F1");
+        float sbX = MARGIN_X + CONTENT_W - 12f - txtW - 6f - barW;
+        drawLine(sbX, legY + 3f, sbX + barW, legY + 3f, 0.20f, 0.30f, 0.35f, 1.2f);
         drawLine(sbX, legY, sbX, legY + 6f, 0.20f, 0.30f, 0.35f, 1.0f);
-        drawLine(sbX + 52f, legY, sbX + 52f, legY + 6f, 0.20f, 0.30f, 0.35f, 1.0f);
-        drawText(sbX + 58f, legY + 1f, "F1", 7.5f, 0.25f, 0.35f, 0.40f, scaleTxt);
-        drawText(MARGIN_X + 172f, legY + 2f, "F1", 7.5f, 0.35f, 0.43f, 0.48f, "A=Start   B=Finish");
+        drawLine(sbX + barW, legY, sbX + barW, legY + 6f, 0.20f, 0.30f, 0.35f, 1.0f);
+        drawText(sbX + barW + 6f, legY + 1f, "F1", 7.5f, 0.25f, 0.35f, 0.40f, scaleTxt);
+        drawText(MARGIN_X + 168f, legY + 2f, "F1", 7.5f, 0.35f, 0.43f, 0.48f, "A=Start   B=Finish");
 
         y = bottomY - 10f;
     }

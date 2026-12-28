@@ -61,19 +61,21 @@ final class TripReport {
         String kicker = "Diamond Controller " + t.appVersion + " · Continuous Trip Telemetry Report";
         String subtitle = t.startedIso + " · " + t.headline()
                 + (t.adapterInfo.isEmpty() ? "" : " · " + t.adapterInfo);
-        pdf.drawHeaderBanner(kicker, t.profileKey + (t.maskedVin.isEmpty() ? "" : " · " + t.maskedVin), subtitle);
+        pdf.drawHeaderBanner(kicker, t.vehicleHeaderLabel(), subtitle);
 
+        int sec = 1;
         // Section 1: Trip KPIs
-        pdf.drawSectionHeader("1. Trip Summary & Analytics");
+        pdf.drawSectionHeader((sec++) + ". Trip Summary & Analytics");
         pdf.drawKeyValue("Started / Ended", t.startedIso + "  ->  " + t.endedIso);
         pdf.drawKeyValue("Stop reason", t.stopReason);
         pdf.drawKeyValue("Duration (Moving / Idle)", TripRecorder.formatDuration(t.durationMs)
                 + "  (" + TripRecorder.formatDuration(t.movingTimeMs) + " moving · "
                 + TripRecorder.formatDuration(t.idleTimeMs) + " idle)");
-        pdf.drawKeyValue("Distance", String.format(Locale.ROOT, "%.2f km", t.distanceKm)
-                + (t.gpsDistanceKm > 0.01 && t.obdDistanceKm > 0.01
-                ? String.format(Locale.ROOT, "  (GPS %.2f km · OBD %.2f km)", t.gpsDistanceKm, t.obdDistanceKm)
-                : (t.gpsDistanceKm > 0.01 ? "  (GPS)" : "  (OBD integrated)")));
+        String distDetail = !t.distanceSource.isEmpty() ? ("  [" + t.distanceSource + "]") : "";
+        if (t.gpsDistanceKm > 0.01 && t.obdDistanceKm > 0.01) {
+            distDetail += String.format(Locale.ROOT, "  (GPS %.2f km · OBD %.2f km)", t.gpsDistanceKm, t.obdDistanceKm);
+        }
+        pdf.drawKeyValue("Distance", String.format(Locale.ROOT, "%.2f km", t.distanceKm) + distDetail);
         pdf.drawKeyValue("Speed (Avg / Moving / Max)",
                 String.format(Locale.ROOT, "%.1f km/h avg · %.1f km/h moving · %.0f km/h max",
                         t.avgSpeedKmh, t.avgMovingSpeedKmh, t.maxSpeedKmh));
@@ -92,8 +94,14 @@ final class TripReport {
             if (!t.fuelSource.isEmpty()) fuelTxt += " · " + t.fuelSource;
             pdf.drawKeyValue("Fuel consumption", fuelTxt);
         }
-        pdf.drawKeyValue("Telemetry capture", String.format(Locale.ROOT, "%d samples (%.2f Hz) · %d GPS fixes · %d alerts",
-                t.totalSamples, t.sampleRateHz, t.gpsFixCount, t.alertEvents.size()));
+        String capLine = String.format(Locale.ROOT, "%d samples (%.2f Hz) · %d unique GPS fixes · %d alerts",
+                t.totalSamples, t.sampleRateHz, t.gpsFixCount, t.alertEvents.size());
+        if (t.compacted) {
+            capLine += " · thinned (" + t.samples.size() + " of " + t.totalSamples + " stored)";
+        } else if (t.truncated) {
+            capLine += " · TRUNCATED (" + t.samples.size() + " rows recovered)";
+        }
+        pdf.drawKeyValue("Telemetry capture", capLine);
         if (!t.startMilSummary.isEmpty()) {
             String milTxt = t.startMilSummary;
             if (!t.endMilSummary.isEmpty() && !t.endMilSummary.equals(t.startMilSummary)) {
@@ -102,52 +110,54 @@ final class TripReport {
             pdf.drawKeyValue("Engine monitor / MIL", milTxt);
         }
 
-        // Section 2: Route Heatmaps (Vector GPS Track)
+        // Route Heatmaps (Vector GPS Track)
         if (t.hasGpsTrack()) {
-            pdf.drawSectionHeader("2. GPS Route Heatmaps");
+            pdf.drawSectionHeader((sec++) + ". GPS Route Heatmaps");
             List<double[]> alertPins = new ArrayList<>();
             for (TripRecorder.AlertEvent ae : t.alertEvents) {
                 if (ae.hasGps) alertPins.add(new double[]{ae.lat, ae.lon});
             }
 
-            String primaryMetric = t.channels.containsKey("Vehicle speed") ? "Vehicle speed" : "GPS speed";
-            drawPdfHeatmapForMetric(pdf, t, primaryMetric, "Route Heatmap — Speed", alertPins);
+            TripRecorder.ChannelKey primaryKey = t.channelFor(TripRecorder.ChannelKey.SPEED) != null
+                    ? TripRecorder.ChannelKey.SPEED : TripRecorder.ChannelKey.GPS_SPEED;
+            drawPdfHeatmapForKey(pdf, t, primaryKey, "Route Heatmap — Speed", alertPins);
 
-            // Second heatmap for Boost or DPF/Coolant if recorded
-            String secondMetric = null;
-            if (t.channels.containsKey("Boost (gauge)") && t.channels.get("Boost (gauge)").count >= 2) {
-                secondMetric = "Boost (gauge)";
-            } else if (t.channels.containsKey("Catalyst temp, bank 1 sensor 1") && t.channels.get("Catalyst temp, bank 1 sensor 1").count >= 2) {
-                secondMetric = "Catalyst temp, bank 1 sensor 1";
-            } else if (t.channels.containsKey("Engine speed") && t.channels.get("Engine speed").count >= 2) {
-                secondMetric = "Engine speed";
+            // Second heatmap for Boost, Catalyst/DPF B1S1, or RPM if recorded
+            TripRecorder.ChannelKey secondKey = null;
+            if (hasAtLeast(t, TripRecorder.ChannelKey.BOOST, 2)) {
+                secondKey = TripRecorder.ChannelKey.BOOST;
+            } else if (hasAtLeast(t, TripRecorder.ChannelKey.CATALYST_B1S1, 2)) {
+                secondKey = TripRecorder.ChannelKey.CATALYST_B1S1;
+            } else if (hasAtLeast(t, TripRecorder.ChannelKey.RPM, 2)) {
+                secondKey = TripRecorder.ChannelKey.RPM;
             }
-            if (secondMetric != null && !secondMetric.equals(primaryMetric)) {
-                drawPdfHeatmapForMetric(pdf, t, secondMetric, "Route Heatmap — " + secondMetric, alertPins);
+            if (secondKey != null && secondKey != primaryKey) {
+                String chName = t.channelNameFor(secondKey);
+                drawPdfHeatmapForKey(pdf, t, secondKey, "Route Heatmap — " + chName, alertPins);
             }
         }
 
-        // Section 3: Driving Breakdown
-        pdf.drawSectionHeader(t.hasGpsTrack() ? "3. Driving Breakdown & Telemetry Charts" : "2. Driving Breakdown & Telemetry Charts");
+        // Driving Breakdown & Vector Time-Series Charts
+        pdf.drawSectionHeader((sec++) + ". Driving Breakdown & Telemetry Charts");
         pdf.drawHorizontalBars("Speed Zones", SPEED_ZONE_LABELS, t.speedZoneMs, ZONE_COLORS);
         pdf.drawHorizontalBars("Engine RPM Bands", RPM_BAND_LABELS, t.rpmBandMs, ZONE_COLORS);
 
-        // Vector Time-Series Charts
         double durSec = Math.max(1.0, t.durationMs / 1000.0);
-        drawPdfChartIfPresent(pdf, t, "Vehicle speed", "Vehicle Speed (OBD)", durSec, 0.05f, 0.45f, 0.42f);
-        drawPdfChartIfPresent(pdf, t, "Engine speed", "Engine Speed (RPM)", durSec, 0.16f, 0.40f, 0.72f);
-        drawPdfChartIfPresent(pdf, t, "Boost (gauge)", "Turbo Boost (Gauge)", durSec, 0.78f, 0.36f, 0.08f);
-        drawPdfChartIfPresent(pdf, t, "Fuel rail gauge pressure", "Fuel Rail Pressure", durSec, 0.48f, 0.24f, 0.62f);
-        drawPdfChartIfPresent(pdf, t, "Coolant", "Coolant Temperature", durSec, 0.10f, 0.54f, 0.34f);
-        drawPdfChartIfPresent(pdf, t, "Catalyst temp, bank 1 sensor 1", "Catalyst / DPF Temperature", durSec, 0.72f, 0.16f, 0.16f);
-        drawPdfChartIfPresent(pdf, t, "Adapter voltage", "Battery / Alternator Voltage", durSec, 0.25f, 0.46f, 0.52f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.SPEED, "Vehicle Speed (OBD)", durSec, 0.05f, 0.45f, 0.42f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.RPM, "Engine Speed (RPM)", durSec, 0.16f, 0.40f, 0.72f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.BOOST, "Turbo Boost (Gauge)", durSec, 0.78f, 0.36f, 0.08f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.FUEL_RAIL, "Fuel Rail Pressure", durSec, 0.48f, 0.24f, 0.62f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.COOLANT, "Coolant Temperature", durSec, 0.10f, 0.54f, 0.34f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.CATALYST_B1S1, "Catalyst / DPF Temperature (B1S1)", durSec, 0.72f, 0.16f, 0.16f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.CATALYST_B1S2, "Catalyst / DPF Temperature (B1S2)", durSec, 0.56f, 0.20f, 0.42f);
+        drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.VOLTAGE, "Battery / Alternator Voltage", durSec, 0.25f, 0.46f, 0.52f);
         if (t.hasAltitude) {
-            drawPdfChartIfPresent(pdf, t, "Altitude", "GPS Elevation Profile", durSec, 0.32f, 0.42f, 0.48f);
+            drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.ALTITUDE, "GPS Elevation Profile", durSec, 0.32f, 0.42f, 0.48f);
         }
 
-        // Section 4: Threshold Alerts
+        // Threshold Alerts
         if (!t.alertEvents.isEmpty()) {
-            pdf.drawSectionHeader("Threshold Alert Events (" + t.alertEvents.size() + ")");
+            pdf.drawSectionHeader((sec++) + ". Threshold Alert Events (" + t.alertEvents.size() + ")");
             float[] wa = {62f, 115f, 88f, 250f};
             pdf.drawTableRow(new String[]{"Elapsed", "Sensor", "Reading", "Alert"}, wa, true, false, -1, PdfReportWriter.TONE_NONE);
             int limit = Math.min(t.alertEvents.size(), 60);
@@ -164,8 +174,8 @@ final class TripReport {
             }
         }
 
-        // Section 5: Complete All-Sensor Summary Table
-        pdf.drawSectionHeader("Complete All-Sensor Readings (Min / Avg / Max)");
+        // Complete All-Sensor Summary Table
+        pdf.drawSectionHeader((sec++) + ". Complete All-Sensor Readings (Min / Avg / Max)");
         if (!t.channels.isEmpty()) {
             float[] wc = {185f, 90f, 90f, 90f, 60f};
             pdf.drawTableRow(new String[]{"Channel", "Min", "Avg", "Max", "Samples"}, wc, true, false, -1, PdfReportWriter.TONE_NONE);
@@ -191,14 +201,19 @@ final class TripReport {
         return pdf.build("Diamond Controller " + t.appVersion + " · Offline Trip Report (VIN masked)");
     }
 
-    private static void drawPdfHeatmapForMetric(PdfReportWriter pdf, TripRecorder.TripSummary t,
-                                                String metric, String title, List<double[]> alertPins) {
-        TripRecorder.ChannelStats cs = t.channels.get(metric);
+    private static boolean hasAtLeast(TripRecorder.TripSummary t, TripRecorder.ChannelKey key, int minCount) {
+        TripRecorder.ChannelStats cs = t.channelFor(key);
+        return cs != null && cs.count >= minCount;
+    }
+
+    private static void drawPdfHeatmapForKey(PdfReportWriter pdf, TripRecorder.TripSummary t,
+                                             TripRecorder.ChannelKey key, String title, List<double[]> alertPins) {
+        TripRecorder.ChannelStats cs = t.channelFor(key);
         List<double[]> pts = new ArrayList<>();
         double minV = Double.POSITIVE_INFINITY, maxV = Double.NEGATIVE_INFINITY;
         for (TripRecorder.Sample s : t.samples) {
             if (s.gps == null || !s.gps.validCoords()) continue;
-            Double val = s.numeric(metric);
+            Double val = s.numericFor(key);
             if (val == null) continue;
             double v = val.doubleValue();
             pts.add(new double[]{s.gps.lat, s.gps.lon, v});
@@ -210,14 +225,14 @@ final class TripReport {
         pdf.drawRouteHeatmap(title, pts, minV, maxV, unit, alertPins);
     }
 
-    private static void drawPdfChartIfPresent(PdfReportWriter pdf, TripRecorder.TripSummary t,
-                                              String channel, String title, double durSec,
-                                              float r, float g, float b) {
-        TripRecorder.ChannelStats cs = t.channels.get(channel);
+    private static void drawPdfChartForKey(PdfReportWriter pdf, TripRecorder.TripSummary t,
+                                           TripRecorder.ChannelKey key, String title, double durSec,
+                                           float r, float g, float b) {
+        TripRecorder.ChannelStats cs = t.channelFor(key);
         if (cs == null || cs.count < 2) return;
         List<double[]> pts = new ArrayList<>();
         for (TripRecorder.Sample s : t.samples) {
-            Double v = s.numeric(channel);
+            Double v = s.numericFor(key);
             if (v != null) pts.add(new double[]{s.elapsedMs / 1000.0, v.doubleValue()});
         }
         if (pts.size() < 2) return;
@@ -277,9 +292,8 @@ final class TripReport {
          .append("</style>\n</head>\n<body>\n");
 
         h.append("<header>\n<small>Diamond Controller ").append(InspectionReport.escapeHtml(t.appVersion))
-         .append(" · Continuous Trip Report</small>\n<h1>").append(InspectionReport.escapeHtml(t.profileKey));
-        if (!t.maskedVin.isEmpty()) h.append(" · ").append(InspectionReport.escapeHtml(t.maskedVin));
-        h.append("</h1>\n<p>").append(InspectionReport.escapeHtml(t.startedIso))
+         .append(" · Continuous Trip Report</small>\n<h1>").append(InspectionReport.escapeHtml(t.vehicleHeaderLabel()))
+         .append("</h1>\n<p>").append(InspectionReport.escapeHtml(t.startedIso))
          .append(" → ").append(InspectionReport.escapeHtml(t.endedIso))
          .append(" · ").append(InspectionReport.escapeHtml(t.stopReason));
         if (!t.adapterInfo.isEmpty()) h.append(" · ").append(InspectionReport.escapeHtml(t.adapterInfo));
@@ -288,7 +302,7 @@ final class TripReport {
         // KPI Grid
         h.append("<div class=\"kpis\">\n");
         appendKpi(h, "Distance", String.format(Locale.ROOT, "%.2f km", t.distanceKm),
-                t.gpsDistanceKm > 0.01 ? "GPS track" : "OBD integrated");
+                !t.distanceSource.isEmpty() ? t.distanceSource : (t.gpsDistanceKm > 0.01 ? "GPS track" : "OBD integrated"));
         appendKpi(h, "Duration", TripRecorder.formatDuration(t.durationMs),
                 TripRecorder.formatDuration(t.movingTimeMs) + " moving · " + TripRecorder.formatDuration(t.idleTimeMs) + " idle");
         appendKpi(h, "Max / Avg Speed", String.format(Locale.ROOT, "%.0f / %.0f km/h", t.maxSpeedKmh, t.avgSpeedKmh),
@@ -299,13 +313,18 @@ final class TripReport {
         }
         if (t.estimatedFuelLiters > 0.01) {
             appendKpi(h, "Est. Fuel", String.format(Locale.ROOT, "%.2f L", t.estimatedFuelLiters),
-                    t.avgFuelL100Km > 0.1 ? String.format(Locale.ROOT, "%.1f L/100 km", t.avgFuelL100Km) : t.fuelSource);
+                    t.avgFuelL100Km > 0.1
+                            ? String.format(Locale.ROOT, "%.1f L/100 km · %s", t.avgFuelL100Km, t.fuelSource)
+                            : t.fuelSource);
         }
         if (t.hasSpeedoOffset) {
             appendKpi(h, "Speedo vs GPS", String.format(Locale.ROOT, "%+.1f%%", t.speedoOffsetPct), "OBD vs GPS >=25 km/h");
         }
-        appendKpi(h, "Data Captured", t.totalSamples + " samples",
-                String.format(Locale.ROOT, "%.2f Hz · %d GPS · %d alerts", t.sampleRateHz, t.gpsFixCount, t.alertEvents.size()));
+        String capSub = String.format(Locale.ROOT, "%.2f Hz · %d unique GPS · %d alerts",
+                t.sampleRateHz, t.gpsFixCount, t.alertEvents.size());
+        if (t.compacted) capSub += " · thinned (" + t.samples.size() + " stored)";
+        if (t.truncated) capSub += " · TRUNCATED";
+        appendKpi(h, "Data Captured", t.totalSamples + " samples", capSub);
         h.append("</div>\n");
 
         // Interactive Route Heatmap + Scrubber HUD
@@ -315,9 +334,10 @@ final class TripReport {
              .append("<div class=\"map-wrap\"><canvas id=\"routeMap\" class=\"map\"></canvas>\n")
              .append("<div class=\"legend\"><span id=\"legMin\">0</span><div class=\"grad\"></div><span id=\"legMax\">100</span>")
              .append("<span style=\"margin-left:auto\">A = Start · B = Finish · ◆ = Peak · ▲ = Alert</span>")
-             .append("<button class=\"pill\" id=\"tileToggle\" type=\"button\">OSM Road Map: Auto</button></div></div>\n");
+             .append("<button class=\"pill\" id=\"tileToggle\" type=\"button\">OSM Road Map: Off (Offline Vector)</button></div>")
+             .append("<div style=\"font-size:11px;color:#546a76;margin-top:6px\">Offline vector map by default (zero external requests). Enabling OSM Road Map sends route-area tile requests to tile.openstreetmap.org.</div></div>\n");
         } else {
-            h.append("<p>No GPS coordinates recorded for this trip (OBD-only recording). Interactive charts and full sensor telemetry are shown below.</p>\n");
+            h.append("<p>No GPS track recorded for this trip (OBD-only or fewer than 2 unique GPS fixes). Interactive charts and full sensor telemetry are shown below.</p>\n");
         }
         h.append("<div class=\"scrubber\"><strong id=\"scrubTime\">0s</strong>")
          .append("<input id=\"scrubRange\" type=\"range\" min=\"0\" max=\"0\" value=\"0\">")
@@ -463,12 +483,17 @@ final class TripReport {
         md.append("| Field | Value |\n| --- | --- |\n");
         md.append("| App version | ").append(InspectionReport.escapeMd(t.appVersion)).append(" |\n");
         md.append("| Vehicle profile | **").append(InspectionReport.escapeMd(t.profileKey)).append("** |\n");
-        if (!t.maskedVin.isEmpty()) md.append("| VIN (masked) | ").append(InspectionReport.formatMdCode(t.maskedVin)).append(" |\n");
+        if (!t.maskedVin.isEmpty() && !t.profileKey.contains(t.maskedVin)) {
+            md.append("| VIN (masked) | ").append(InspectionReport.formatMdCode(t.maskedVin)).append(" |\n");
+        }
         if (!t.adapterInfo.isEmpty()) md.append("| Adapter | ").append(InspectionReport.escapeMd(t.adapterInfo)).append(" |\n");
         md.append("| Started | ").append(InspectionReport.escapeMd(t.startedIso)).append(" |\n");
         md.append("| Ended | ").append(InspectionReport.escapeMd(t.endedIso)).append(" |\n");
         md.append("| Stop reason | ").append(InspectionReport.escapeMd(t.stopReason)).append(" |\n");
         md.append("| Distance | ").append(String.format(Locale.ROOT, "%.2f km", t.distanceKm));
+        if (!t.distanceSource.isEmpty()) {
+            md.append(" · ").append(InspectionReport.escapeMd(t.distanceSource));
+        }
         if (t.gpsDistanceKm > 0.01 && t.obdDistanceKm > 0.01) {
             md.append(String.format(Locale.ROOT, " (GPS %.2f km · OBD %.2f km)", t.gpsDistanceKm, t.obdDistanceKm));
         }
@@ -493,7 +518,13 @@ final class TripReport {
         }
         md.append("| Capture | ").append(t.totalSamples).append(" samples (")
           .append(String.format(Locale.ROOT, "%.2f Hz", t.sampleRateHz)).append(") · ")
-          .append(t.gpsFixCount).append(" GPS fixes · ").append(t.alertEvents.size()).append(" alerts |\n\n");
+          .append(t.gpsFixCount).append(" unique GPS fixes · ").append(t.alertEvents.size()).append(" alerts");
+        if (t.compacted) {
+            md.append(" · thinned (").append(t.samples.size()).append(" of ").append(t.totalSamples).append(" stored)");
+        } else if (t.truncated) {
+            md.append(" · **TRUNCATED** (").append(t.samples.size()).append(" rows recovered)");
+        }
+        md.append(" |\n\n");
 
         // Driving breakdown
         md.append("## Driving Breakdown\n\n");
@@ -555,7 +586,13 @@ final class TripReport {
         for (String c : cols) {
             sb.append(',').append(csvCell(c));
         }
+        if (t.compacted || t.truncated) {
+            sb.append(",sampling");
+        }
         sb.append(",alerts\n");
+        String samplingTag = t.truncated
+                ? ("truncated (" + t.samples.size() + " of " + t.totalSamples + ")")
+                : (t.compacted ? ("thinned (" + t.samples.size() + " of " + t.totalSamples + ")") : "");
         for (TripRecorder.Sample s : t.samples) {
             sb.append(s.index).append(',')
               .append(String.format(Locale.ROOT, "%.2f", s.elapsedMs / 1000.0)).append(',')
@@ -572,6 +609,9 @@ final class TripReport {
             for (String c : cols) {
                 String v = s.values.get(c);
                 sb.append(',').append(csvCell(v == null ? "" : v));
+            }
+            if (t.compacted || t.truncated) {
+                sb.append(',').append(csvCell(samplingTag));
             }
             sb.append(',').append(csvCell(joinAlertList(s.alerts))).append('\n');
         }
@@ -614,18 +654,20 @@ final class TripReport {
             if (s.timestampMs > 0L) {
                 g.append("        <time>").append(utcFmt.format(new Date(s.timestampMs))).append("</time>\n");
             }
-            Double spd = s.numeric("Vehicle speed");
-            Double rpm = s.numeric("Engine speed");
-            Double boost = s.numeric("Boost (gauge)");
-            Double cool = s.numeric("Coolant");
-            Double dpf = s.numeric("Catalyst temp, bank 1 sensor 1");
-            if (spd != null || rpm != null || boost != null || cool != null || dpf != null) {
+            Double spd = s.numericFor(TripRecorder.ChannelKey.SPEED);
+            Double rpm = s.numericFor(TripRecorder.ChannelKey.RPM);
+            Double boost = s.numericFor(TripRecorder.ChannelKey.BOOST);
+            Double cool = s.numericFor(TripRecorder.ChannelKey.COOLANT);
+            Double dpf1 = s.numericFor(TripRecorder.ChannelKey.CATALYST_B1S1);
+            Double dpf2 = s.numericFor(TripRecorder.ChannelKey.CATALYST_B1S2);
+            if (spd != null || rpm != null || boost != null || cool != null || dpf1 != null || dpf2 != null) {
                 g.append("        <extensions>\n");
                 if (spd != null) g.append("          <dc:obd_speed_kmh>").append(numJson(spd)).append("</dc:obd_speed_kmh>\n");
                 if (rpm != null) g.append("          <dc:rpm>").append(numJson(rpm)).append("</dc:rpm>\n");
                 if (boost != null) g.append("          <dc:boost_kpa>").append(numJson(boost)).append("</dc:boost_kpa>\n");
                 if (cool != null) g.append("          <dc:coolant_c>").append(numJson(cool)).append("</dc:coolant_c>\n");
-                if (dpf != null) g.append("          <dc:dpf_temp_c>").append(numJson(dpf)).append("</dc:dpf_temp_c>\n");
+                if (dpf1 != null) g.append("          <dc:dpf_temp_c>").append(numJson(dpf1)).append("</dc:dpf_temp_c>\n");
+                if (dpf2 != null) g.append("          <dc:dpf_temp_s2_c>").append(numJson(dpf2)).append("</dc:dpf_temp_s2_c>\n");
                 g.append("        </extensions>\n");
             }
             g.append("      </trkpt>\n");
@@ -682,22 +724,29 @@ final class TripReport {
         return sb.toString();
     }
 
-    // Zero-dependency interactive Canvas Route Heatmap + optional OSM tile overlay + Synchronized Charts + Scrubber HUD
+    // Zero-dependency interactive Canvas Route Heatmap (offline vector by default, #108) + opt-in OSM tile overlay + Synchronized Time-Based Charts (#112) + Scrubber HUD
     private static final String INTERACTIVE_TRIP_JS =
             "(function(){\n"
             + "const pts = TRIP.pts || [], metrics = TRIP.metrics || [], alerts = TRIP.alerts || [];\n"
-            + "let activeMetric = 0, selectedIdx = pts.length ? pts.length - 1 : 0, osmMode = true;\n"
+            + "const CHART_PL = 38, CHART_PR = 8, CHART_PT = 8, CHART_PB = 20;\n"
+            + "let activeMetric = 0, selectedIdx = pts.length ? pts.length - 1 : 0, osmMode = false;\n"
             + "const tileCache = new Map();\n"
             + "function fmtDur(s){s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),r=s%60;return h?`${h}h ${String(m).padStart(2,'0')}m ${String(r).padStart(2,'0')}s`:m?`${m}m ${String(r).padStart(2,'0')}s`:`${r}s`;}\n"
             + "function heatRgb(t){t=Math.max(0,Math.min(1,t));let r,g,b;if(t<0.33){const u=t/0.33;r=31*(1-u)+15*u;g=112*(1-u)+158*u;b=217*(1-u)+107*u;}else if(t<0.67){const u=(t-0.33)/0.34;r=15*(1-u)+235*u;g=158*(1-u)+153*u;b=107*(1-u)+20*u;}else{const u=(t-0.67)/0.33;r=235*(1-u)+209*u;g=153*(1-u)+36*u;b=20*(1-u)+36*u;}return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;}\n"
             + "function lon2x(lon,z){return (lon+180)/360*Math.pow(2,z);}\n"
             + "function lat2y(lat,z){const rad=lat*Math.PI/180;return (1-Math.log(Math.tan(rad)+1/Math.cos(rad))/Math.PI)/2*Math.pow(2,z);}\n"
+            + "function nearestIdxByTime(targetT){\n"
+            + "  if(!pts.length) return 0;\n"
+            + "  let best=0, bestDiff=Math.abs((pts[0].t||0)-targetT);\n"
+            + "  for(let i=1;i<pts.length;i++){const d=Math.abs((pts[i].t||0)-targetT);if(d<bestDiff){bestDiff=d;best=i;}}\n"
+            + "  return best;\n"
+            + "}\n"
             + "const scrub=document.getElementById('scrubRange'), scrubTime=document.getElementById('scrubTime'), scrubMeta=document.getElementById('scrubMeta'), hud=document.getElementById('hudGrid');\n"
             + "if(scrub && pts.length){scrub.max=String(pts.length-1);scrub.value=String(selectedIdx);scrub.addEventListener('input',()=>{selectedIdx=Number(scrub.value);renderAll();});}\n"
             + "const pills=document.getElementById('metricPills');\n"
             + "if(pills){metrics.forEach((m,idx)=>{const b=document.createElement('button');b.type='button';b.className='pill'+(idx===0?' active':'');b.textContent=m.name;b.onclick=()=>{activeMetric=idx;[...pills.children].forEach((c,j)=>c.classList.toggle('active',j===idx));renderAll();};pills.appendChild(b);});}\n"
             + "const tileBtn=document.getElementById('tileToggle');\n"
-            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;tileBtn.textContent='OSM Road Map: '+(osmMode?'Auto':'Offline Vector');renderMap();};}\n"
+            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;tileBtn.textContent=osmMode?'OSM Road Map: On (External Tiles)':'OSM Road Map: Off (Offline Vector)';renderMap();};}\n"
             + "const mapCanvas=document.getElementById('routeMap');\n"
             + "let mapProject=null;\n"
             + "function renderMap(){\n"
@@ -735,13 +784,14 @@ final class TripReport {
             + "  if(legMax) legMax.textContent=`${m.max.toFixed(1)} ${m.unit}`;\n"
             + "  ctx.lineCap='round'; ctx.lineJoin='round';\n"
             + "  let peak=null;\n"
+            + "  const v0=gpsPts[0].p.v[activeMetric];\n"
+            + "  if(v0!=null) peak={val:v0,pt:proj(gpsPts[0].p.lat,gpsPts[0].p.lon)};\n"
             + "  for(let k=1;k<gpsPts.length;k++){\n"
             + "    const a=proj(gpsPts[k-1].p.lat,gpsPts[k-1].p.lon), b=proj(gpsPts[k].p.lat,gpsPts[k].p.lon);\n"
             + "    const val=gpsPts[k].p.v[activeMetric];\n"
-            + "    const norm=(val==null)?0:(val-m.min)/span;\n"
             + "    if(val!=null && (!peak || val>peak.val)) peak={val,pt:b};\n"
             + "    ctx.strokeStyle='rgba(255,255,255,0.65)'; ctx.lineWidth=7; ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();\n"
-            + "    ctx.strokeStyle=heatRgb(norm); ctx.lineWidth=4.5; ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();\n"
+            + "    ctx.strokeStyle=(val==null)?'#8fa3ae':heatRgb((val-m.min)/span); ctx.lineWidth=4.5; ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();\n"
             + "  }\n"
             + "  alerts.forEach(al=>{if(!al.g)return;const q=proj(al.lat,al.lon);ctx.fillStyle='#c92a2a';ctx.beginPath();ctx.moveTo(q.x,q.y-7);ctx.lineTo(q.x+6,q.y+5);ctx.lineTo(q.x-6,q.y+5);ctx.closePath();ctx.fill();});\n"
             + "  if(peak){ctx.fillStyle='#92400e';ctx.beginPath();ctx.moveTo(peak.pt.x,peak.pt.y-7);ctx.lineTo(peak.pt.x+6,peak.pt.y);ctx.lineTo(peak.pt.x,peak.pt.y+7);ctx.lineTo(peak.pt.x-6,peak.pt.y);ctx.closePath();ctx.fill();}\n"
@@ -761,7 +811,7 @@ final class TripReport {
             + "  const sp=document.createElement('span'); sp.textContent=`Min ${m.min.toFixed(1)} · Avg ${m.avg.toFixed(1)} · Max ${m.max.toFixed(1)} ${m.unit}`;\n"
             + "  hd.appendChild(st); hd.appendChild(sp); card.appendChild(hd);\n"
             + "  const cv=document.createElement('canvas'); cv.className='chart'; card.appendChild(cv);\n"
-            + "  cv.addEventListener('mousemove',ev=>{if(!pts.length)return;const r=cv.getBoundingClientRect(),frac=Math.max(0,Math.min(1,(ev.clientX-r.left-36)/(r.width-44)));selectedIdx=Math.min(pts.length-1,Math.round(frac*(pts.length-1)));if(scrub)scrub.value=String(selectedIdx);renderAll();});\n"
+            + "  cv.addEventListener('mousemove',ev=>{if(!pts.length)return;const r=cv.getBoundingClientRect(),pw=Math.max(1,r.width-CHART_PL-CHART_PR),frac=Math.max(0,Math.min(1,(ev.clientX-r.left-CHART_PL)/pw)),maxT=Math.max(1,pts[pts.length-1].t||1);selectedIdx=nearestIdxByTime(frac*maxT);if(scrub)scrub.value=String(selectedIdx);renderAll();});\n"
             + "  chartsGrid.appendChild(card); chartCanvases.push({cv,mi,m,col:chartColors[mi%chartColors.length]});\n"
             + "});}\n"
             + "function renderCharts(){\n"
@@ -772,7 +822,7 @@ final class TripReport {
             + "    cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr);\n"
             + "    const ctx=cv.getContext('2d'); ctx.scale(dpr,dpr);\n"
             + "    ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,W,H);\n"
-            + "    const pl=38, pr=8, pt=8, pb=20, pw=W-pl-pr, ph=H-pt-pb;\n"
+            + "    const pl=CHART_PL, pr=CHART_PR, pt=CHART_PT, pb=CHART_PB, pw=W-pl-pr, ph=H-pt-pb;\n"
             + "    let mn=m.min, mx=m.max; if(Math.abs(mx-mn)<1e-4){mn-=1;mx+=1;}\n"
             + "    ctx.strokeStyle='#e8f0f3'; ctx.fillStyle='#5b727e'; ctx.font='10px system-ui';\n"
             + "    [0,0.5,1].forEach(f=>{const y=pt+ph*(1-f);ctx.beginPath();ctx.moveTo(pl,y);ctx.lineTo(pl+pw,y);ctx.stroke();ctx.fillText((mn+(mx-mn)*f).toFixed(Math.abs(mx)>=100?0:1),2,y+3);});\n"

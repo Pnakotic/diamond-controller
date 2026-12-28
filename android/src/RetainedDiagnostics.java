@@ -5,12 +5,17 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Pure-JVM process-scoped holder for stopped diagnostic view models (live CSV log + peaks,
  * last telemetry frame, health scan report, readiness report, Mode 09, battery test,
- * adapter profile, inspection report, readiness assistant) so theme switching / Activity
- * recreation preserves unsaved logs and reports without leaking any Android Context (#37).
+ * adapter profile, inspection report, readiness assistant, trip summary) so theme switching /
+ * Activity recreation preserves unsaved logs and reports without leaking any Android Context (#37).
+ *
+ * Pending export cache files are published atomically (.tmp -> rename) with an explicit
+ * length + request-binding header so truncated or mismatched cache files are never accepted (#114).
  */
 final class RetainedDiagnostics {
     static final String PENDING_CSV_FILE = "pending_live_export.csv";
@@ -19,6 +24,7 @@ final class RetainedDiagnostics {
     static final String PENDING_PDF_FILE = "pending_inspection_report.pdf";
     static final String PENDING_MD_FILE = "pending_inspection_report.md";
     static final String PENDING_GPX_FILE = "pending_trip_track.gpx";
+    private static final String CACHE_MAGIC = "DC_CACHE_V1:";
 
     static final class Snapshot {
         final long token;
@@ -106,105 +112,179 @@ final class RetainedDiagnostics {
     }
 
     static boolean writePendingCsv(File cacheDir, byte[] csvBytes) {
-        return writeCacheFile(cacheDir, PENDING_CSV_FILE, csvBytes);
+        return writePendingCsv(cacheDir, csvBytes, 0);
     }
-
+    static boolean writePendingCsv(File cacheDir, byte[] csvBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_CSV_FILE, csvBytes, reqCode);
+    }
     static byte[] readPendingCsv(File cacheDir) {
-        return readCacheFile(cacheDir, PENDING_CSV_FILE, 8 * 1024 * 1024);
+        return readPendingCsv(cacheDir, 0);
     }
-
+    static byte[] readPendingCsv(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_CSV_FILE, 8 * 1024 * 1024, expectedReqCode);
+    }
     static void clearPendingCsv(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_CSV_FILE);
     }
 
     static boolean writePendingUnappliedCuf(File cacheDir, byte[] cufBytes) {
-        return writeCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE, cufBytes);
+        return writePendingUnappliedCuf(cacheDir, cufBytes, 0);
     }
-
+    static boolean writePendingUnappliedCuf(File cacheDir, byte[] cufBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE, cufBytes, reqCode);
+    }
     static byte[] readPendingUnappliedCuf(File cacheDir) {
-        return readCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE, 1024 * 1024);
+        return readPendingUnappliedCuf(cacheDir, 0);
     }
-
+    static byte[] readPendingUnappliedCuf(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE, 1024 * 1024, expectedReqCode);
+    }
     static void clearPendingUnappliedCuf(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
     }
 
     static boolean writePendingHtml(File cacheDir, byte[] htmlBytes) {
-        return writeCacheFile(cacheDir, PENDING_HTML_FILE, htmlBytes);
+        return writePendingHtml(cacheDir, htmlBytes, 0);
     }
-
+    static boolean writePendingHtml(File cacheDir, byte[] htmlBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_HTML_FILE, htmlBytes, reqCode);
+    }
     static byte[] readPendingHtml(File cacheDir) {
-        return readCacheFile(cacheDir, PENDING_HTML_FILE, 8 * 1024 * 1024);
+        return readPendingHtml(cacheDir, 0);
     }
-
+    static byte[] readPendingHtml(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_HTML_FILE, 8 * 1024 * 1024, expectedReqCode);
+    }
     static void clearPendingHtml(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_HTML_FILE);
     }
 
     static boolean writePendingPdf(File cacheDir, byte[] pdfBytes) {
-        return writeCacheFile(cacheDir, PENDING_PDF_FILE, pdfBytes);
+        return writePendingPdf(cacheDir, pdfBytes, 0);
     }
-
+    static boolean writePendingPdf(File cacheDir, byte[] pdfBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_PDF_FILE, pdfBytes, reqCode);
+    }
     static byte[] readPendingPdf(File cacheDir) {
-        return readCacheFile(cacheDir, PENDING_PDF_FILE, 8 * 1024 * 1024);
+        return readPendingPdf(cacheDir, 0);
     }
-
+    static byte[] readPendingPdf(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_PDF_FILE, 8 * 1024 * 1024, expectedReqCode);
+    }
     static void clearPendingPdf(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_PDF_FILE);
     }
 
     static boolean writePendingMarkdown(File cacheDir, byte[] mdBytes) {
-        return writeCacheFile(cacheDir, PENDING_MD_FILE, mdBytes);
+        return writePendingMarkdown(cacheDir, mdBytes, 0);
     }
-
+    static boolean writePendingMarkdown(File cacheDir, byte[] mdBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_MD_FILE, mdBytes, reqCode);
+    }
     static byte[] readPendingMarkdown(File cacheDir) {
-        return readCacheFile(cacheDir, PENDING_MD_FILE, 4 * 1024 * 1024);
+        return readPendingMarkdown(cacheDir, 0);
     }
-
+    static byte[] readPendingMarkdown(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_MD_FILE, 4 * 1024 * 1024, expectedReqCode);
+    }
     static void clearPendingMarkdown(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_MD_FILE);
     }
 
     static boolean writePendingGpx(File cacheDir, byte[] gpxBytes) {
-        return writeCacheFile(cacheDir, PENDING_GPX_FILE, gpxBytes);
+        return writePendingGpx(cacheDir, gpxBytes, 0);
     }
-
+    static boolean writePendingGpx(File cacheDir, byte[] gpxBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_GPX_FILE, gpxBytes, reqCode);
+    }
     static byte[] readPendingGpx(File cacheDir) {
-        return readCacheFile(cacheDir, PENDING_GPX_FILE, 8 * 1024 * 1024);
+        return readPendingGpx(cacheDir, 0);
     }
-
+    static byte[] readPendingGpx(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_GPX_FILE, 8 * 1024 * 1024, expectedReqCode);
+    }
     static void clearPendingGpx(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_GPX_FILE);
     }
 
-    private static boolean writeCacheFile(File cacheDir, String name, byte[] bytes) {
+    /**
+     * Atomically writes a length-framed, request-bound cache entry (.tmp -> rename) so truncated
+     * or interrupted writes are never returned as valid exports (#114).
+     */
+    private static boolean writeCacheFile(File cacheDir, String name, byte[] bytes, int reqCode) {
         if (cacheDir == null) return false;
         File out = new File(cacheDir, name);
         if (out.exists()) out.delete();
         if (bytes == null || bytes.length == 0) return false;
+        File tmp = new File(cacheDir, "." + name + "." + System.nanoTime() + ".tmp");
         try {
             if (!cacheDir.exists() && !cacheDir.mkdirs()) return false;
-            try (FileOutputStream fos = new FileOutputStream(out)) {
+            byte[] header = (CACHE_MAGIC + bytes.length + ":" + reqCode + "\n").getBytes(StandardCharsets.US_ASCII);
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(header);
                 fos.write(bytes);
+                fos.flush();
+            }
+            if (!tmp.renameTo(out)) {
+                tmp.delete();
+                return false;
             }
             return true;
         } catch (IOException | RuntimeException e) {
+            if (tmp.exists()) tmp.delete();
             if (out.exists()) out.delete();
             return false;
         }
     }
 
-    private static byte[] readCacheFile(File cacheDir, String name, int maxBytes) {
+    private static byte[] readCacheFile(File cacheDir, String name, int maxBytes, int expectedReqCode) {
         if (cacheDir == null) return null;
         File f = new File(cacheDir, name);
-        if (!f.isFile() || f.length() == 0 || f.length() > maxBytes) return null;
+        if (!f.isFile() || f.length() == 0 || f.length() > maxBytes + 64L) return null;
         try (FileInputStream in = new FileInputStream(f)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int n;
-            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-            return out.toByteArray();
+            while ((n = in.read(buf)) != -1) {
+                if (out.size() + n > maxBytes + 64) return null;
+                out.write(buf, 0, n);
+            }
+            byte[] raw = out.toByteArray();
+            int nl = -1;
+            int scanLim = Math.min(raw.length, 64);
+            for (int i = 0; i < scanLim; i++) {
+                if (raw[i] == '\n') { nl = i; break; }
+            }
+            if (nl <= 0) {
+                f.delete();
+                return null;
+            }
+            String hdr = new String(raw, 0, nl, StandardCharsets.US_ASCII);
+            if (!hdr.startsWith(CACHE_MAGIC)) {
+                f.delete();
+                return null;
+            }
+            String rest = hdr.substring(CACHE_MAGIC.length());
+            int colon = rest.indexOf(':');
+            if (colon <= 0) {
+                f.delete();
+                return null;
+            }
+            int expectedLen = Integer.parseInt(rest.substring(0, colon));
+            int storedReq = Integer.parseInt(rest.substring(colon + 1));
+            int payloadOffset = nl + 1;
+            int payloadLen = raw.length - payloadOffset;
+            if (expectedLen <= 0 || payloadLen != expectedLen) {
+                // Truncated or corrupted cache entry: reject and delete so caller falls back cleanly (#114).
+                f.delete();
+                return null;
+            }
+            if (expectedReqCode > 0 && storedReq > 0 && storedReq != expectedReqCode) {
+                return null;
+            }
+            return Arrays.copyOfRange(raw, payloadOffset, raw.length);
         } catch (IOException | RuntimeException e) {
+            f.delete();
             return null;
         }
     }

@@ -65,19 +65,20 @@ final class TripMapView extends View {
         for (TripRecorder.Sample s : trip.samples) {
             if (s.gps == null || !s.gps.validCoords()) continue;
             Double mv = s.numeric(metric);
-            double v = mv != null ? mv.doubleValue() : 0.0;
+            double v = mv != null ? mv.doubleValue() : Double.NaN;
             pts.add(new double[]{s.gps.lat, s.gps.lon, v});
             if (s.gps.lat < minLat) minLat = s.gps.lat;
             if (s.gps.lat > maxLat) maxLat = s.gps.lat;
             if (s.gps.lon < minLon) minLon = s.gps.lon;
             if (s.gps.lon > maxLon) maxLon = s.gps.lon;
-            if (mv != null) {
+            if (mv != null && !Double.isNaN(v)) {
                 if (v < minV) minV = v;
                 if (v > maxV) maxV = v;
             }
         }
         if (pts.size() < 2) return;
-        if (Double.isInfinite(minV)) { minV = 0.0; maxV = 1.0; }
+        boolean hasMeasured = !Double.isInfinite(minV);
+        if (!hasMeasured) { minV = 0.0; maxV = 1.0; }
 
         // Subtle grid
         gridPaint.setColor(darkTheme ? 0xFF1B333E : 0xFFD6E4EA);
@@ -103,24 +104,31 @@ final class TripMapView extends View {
         outlinePaint.setColor(darkTheme ? 0x99000000 : 0xBBFFFFFF);
         outlinePaint.setStrokeWidth(6.5f * dp);
         segPaint.setStrokeWidth(4.0f * dp);
+        int missingColor = darkTheme ? 0xFF6B828E : 0xFF8FA3AE;
 
         int step = Math.max(1, pts.size() / 450);
         float prevX = 0f, prevY = 0f;
         boolean hasPrev = false;
+        int lastDrawnIdx = -1;
         for (int i = 0; i < pts.size(); i += step) {
             double[] p = pts.get(i);
             float px = offX + (float) (((p[1] - minLon) * cosLat) * scale);
             float py = offY + (float) ((maxLat - p[0]) * scale);
             if (hasPrev) {
-                float t = (float) Math.max(0.0, Math.min(1.0, (p[2] - minV) / vSpan));
-                float[] rgb = PdfReportWriter.heatColor(t);
-                segPaint.setColor(Color.rgb((int) (rgb[0] * 255), (int) (rgb[1] * 255), (int) (rgb[2] * 255)));
-                canvas.drawLine(prevX, prevY, px, py, outlinePaint);
-                canvas.drawLine(prevX, prevY, px, py, segPaint);
+                drawRouteSegment(canvas, prevX, prevY, px, py, p[2], hasMeasured, minV, vSpan, missingColor);
             }
             prevX = px;
             prevY = py;
             hasPrev = true;
+            lastDrawnIdx = i;
+        }
+        // Always connect the closing segment to Finish pin B on >450-point trips (#117).
+        int endIdx = pts.size() - 1;
+        if (hasPrev && lastDrawnIdx < endIdx) {
+            double[] pEnd = pts.get(endIdx);
+            float exFinal = offX + (float) (((pEnd[1] - minLon) * cosLat) * scale);
+            float eyFinal = offY + (float) ((maxLat - pEnd[0]) * scale);
+            drawRouteSegment(canvas, prevX, prevY, exFinal, eyFinal, pEnd[2], hasMeasured, minV, vSpan, missingColor);
         }
 
         // Alert pins
@@ -163,6 +171,19 @@ final class TripMapView extends View {
                 legX + legW + 8f * dp, legY + 3f * dp, textPaint);
         textPaint.setTextAlign(Paint.Align.RIGHT);
         canvas.drawText("A=Start · B=End", w - padX, legY + 3f * dp, textPaint);
+    }
+
+    private void drawRouteSegment(Canvas canvas, float x1, float y1, float x2, float y2,
+                                  double val, boolean hasMeasured, double minV, double vSpan, int missingColor) {
+        if (!hasMeasured || Double.isNaN(val)) {
+            segPaint.setColor(missingColor);
+        } else {
+            float t = (float) Math.max(0.0, Math.min(1.0, (val - minV) / vSpan));
+            float[] rgb = PdfReportWriter.heatColor(t);
+            segPaint.setColor(Color.rgb((int) (rgb[0] * 255), (int) (rgb[1] * 255), (int) (rgb[2] * 255)));
+        }
+        canvas.drawLine(x1, y1, x2, y2, outlinePaint);
+        canvas.drawLine(x1, y1, x2, y2, segPaint);
     }
 
     private void drawBadgePin(Canvas c, float x, float y, int color, String label, float dp) {
