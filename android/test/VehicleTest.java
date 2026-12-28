@@ -385,7 +385,7 @@ public final class VehicleTest {
         assert StoredCodes.decode("7E8024301", "7E8").contains("unknown");
         assert StoredCodes.decode("7E8037F0311", "7E8").contains("unknown");
         assert StoredCodes.decode("NO DATA", "7E8").contains("unknown");
-        assert Parameter.values().length == 26;
+        assert Parameter.values().length == 32;
         assert Parameter.MODULE.decode("3744").equals("14.148 V");
         assert Parameter.RPM.decode("0D4B").equals("850.75 rpm");
         assert Parameter.MONITORS.decode("00080000").contains("compression ignition");
@@ -3103,7 +3103,7 @@ public final class VehicleTest {
         }
 
         // 28h. #93: Shared APP_VERSION constant matches InspectionReport output
-        assert InspectionReport.APP_VERSION.equals("1.3.1")
+        assert InspectionReport.APP_VERSION.equals("1.4.0")
                 && inspRep.appVersion.equals(InspectionReport.APP_VERSION);
 
         // 28i. #94: PDF and Markdown never label missing sensors or active warnings (11.9V, MIL ON) as OK
@@ -3259,7 +3259,1047 @@ public final class VehicleTest {
         assert hs0a.lastHealthReport() != null && hs0a.lastHealthReport().incomplete
                 && hs0a.lastHealthReport().headline().contains("OBD 0A unavailable");
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & v1.3.1 audit (#85-#96) checks passed");
+        // =========================================================================
+        // 29. v1.4.0 Continuous Trip Recorder, GPS Telemetry Fusion & Trip Reports
+        // =========================================================================
+
+        // 29a. Extended Mode 01 PIDs (TIMING_ADV, FUEL_LEVEL, CATALYST_S2, AMBIENT_TEMP, OIL_TEMP, FUEL_RATE)
+        assert Parameter.TIMING_ADV.decode("90").equals("8.0°") : Parameter.TIMING_ADV.decode("90");
+        assert Parameter.FUEL_LEVEL.decode("80").equals("50.2%") : Parameter.FUEL_LEVEL.decode("80");
+        assert Parameter.CATALYST_S2.decode("1900").equals("600.0 °C") : Parameter.CATALYST_S2.decode("1900");
+        assert Parameter.AMBIENT_TEMP.decode("3C").equals("20 °C") : Parameter.AMBIENT_TEMP.decode("3C");
+        assert Parameter.OIL_TEMP.decode("82").equals("90 °C") : Parameter.OIL_TEMP.decode("82");
+        assert Parameter.FUEL_RATE.decode("0078").equals("6.00 L/h") : Parameter.FUEL_RATE.decode("0078");
+
+        // 29b. TripRecorder analytics: GPS distance + jump/jitter rejection, elevation hysteresis,
+        //      speedo vs GPS offset, fuel consumption (01 5E & MAF diesel), zones/bands, alert cooldown & compaction
+        long t0 = 1766920000000L;
+        TripRecorder rec = new TripRecorder(t0, "2026-12-28 11:00:00 +0000", InspectionReport.APP_VERSION);
+        rec.setMetadata("ELM327 v1.5 · 14.2V", "ETACS 8637A644", "JMBXNGA2WCZ999888", "01 05 0B 0C 0D 10 33 5E", true);
+        rec.setStartMilSummary("MIL off, stored codes 0, compression ignition");
+        rec.setEndMilSummary("MIL off, stored codes 0, compression ignition");
+
+        // Build 12 samples over 66 seconds: idle -> city -> rural -> highway + elevation climb/descent + overboost alert + GPS jump filter
+        double[] lats = {59.32930, 59.32931, 59.33020, 59.33150, 59.33320, 59.33550, 59.33820, 59.34120, 59.34420, 59.34720, 59.35020, 59.35320};
+        double[] lons = {18.06860, 18.06861, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860};
+        double[] alts = {20.0, 21.0, 26.0, 35.0, 48.0, 62.0, 58.0, 52.0, 45.0, 40.0, 36.0, 35.0};
+        double[] obdSpds = {0, 0, 32, 48, 66, 84, 105, 108, 104, 82, 54, 0};
+        double[] gpsSpds = {0, 0, 30, 45, 62, 80, 100, 103, 99, 78, 52, 0};
+        int[] rpms = {820, 820, 1650, 1950, 2250, 2500, 3150, 3200, 3050, 2350, 1800, 810};
+        int[] boosts = {4, 5, 45, 78, 110, 145, 190, 188, 120, 85, 40, 3};
+
+        for (int i = 0; i < lats.length; i++) {
+            long tsMs = t0 + i * 6000L;
+            List<VehicleCheck.TelemetryItem> items = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Adapter voltage", "14.2V", "Power", false),
+                    new VehicleCheck.TelemetryItem("Vehicle speed", ((int) obdSpds[i]) + " km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", rpms[i] + " rpm", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Coolant", (75 + i * 2) + " °C", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Boost (gauge)", "+" + boosts[i] + " kPa (+0.00 bar)", "Air & Turbo", boosts[i] >= 180),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel & Emissions", false)
+            );
+            TripRecorder.GpsFix gps = new TripRecorder.GpsFix(
+                    tsMs, lats[i], lons[i], alts[i], true, gpsSpds[i], true, 0f, true, 5f, true, "gps");
+            rec.record(tsMs, "2026-12-28 11:00:" + String.format(Locale.ROOT, "%02d", (i * 6) % 60) + " +0000", items, gps);
+        }
+        // Inject an unrealistic 50 km GPS teleport jump -> must be rejected by Haversine jump filter!
+        rec.record(t0 + 70_000L, "2026-12-28 11:01:10 +0000",
+                Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "0 km/h", "Engine", false)),
+                new TripRecorder.GpsFix(t0 + 70_000L, 59.95000, 18.06860, 35.0, true, 0.0, true, 0f, false, 5f, true, "gps"));
+
+        TripRecorder.TripSummary tripSum = rec.buildSummary("Stopped by user", t0 + 70_000L, "2026-12-28 11:01:10 +0000");
+        assert tripSum.totalSamples == 13 && tripSum.gpsFixCount == 12 : "samples=" + tripSum.totalSamples + " gps=" + tripSum.gpsFixCount;
+        assert tripSum.maskedVin.contains("***") && !tripSum.maskedVin.contains("JMBXNGA2WCZ999888") : tripSum.maskedVin;
+        assert tripSum.gpsDistanceKm > 2.0 && tripSum.gpsDistanceKm < 4.0 : "Jump filter failed: gpsKm=" + tripSum.gpsDistanceKm;
+        assert tripSum.obdDistanceKm > 0.5 && tripSum.maxSpeedKmh >= 108.0 : "obdKm=" + tripSum.obdDistanceKm;
+        assert tripSum.hasSpeedoOffset && tripSum.speedoOffsetPct > 3.0 && tripSum.speedoOffsetPct < 8.0 : "speedoOffset=" + tripSum.speedoOffsetPct;
+        assert tripSum.hasAltitude && tripSum.elevationGainM > 35.0 && tripSum.elevationLossM > 20.0
+                && tripSum.minAltitudeM == 20.0 && tripSum.maxAltitudeM == 62.0 : "elev=" + tripSum.elevationGainM + "/" + tripSum.elevationLossM;
+        assert tripSum.estimatedFuelLiters > 0.08 && tripSum.fuelSource.equals("ECU Fuel Rate (01 5E)") : tripSum.fuelSource;
+        assert tripSum.speedZoneMs[0] > 0 && tripSum.speedZoneMs[1] > 0 && tripSum.speedZoneMs[2] > 0 && tripSum.speedZoneMs[3] > 0;
+        assert tripSum.rpmBandMs[0] > 0 && tripSum.rpmBandMs[1] > 0 && tripSum.rpmBandMs[2] > 0 && tripSum.rpmBandMs[3] > 0;
+        // Overboost at i=6 (+190 kPa) and i=7 (+188 kPa, 6 s later) must deduplicate to 1 episode via 30 s cooldown!
+        int boostAlertCount = 0;
+        for (TripRecorder.AlertEvent ae : tripSum.alertEvents) {
+            if ("Boost (gauge)".equals(ae.sensor)) boostAlertCount++;
+        }
+        assert boostAlertCount == 1 : "Expected 1 deduplicated boost alert, got " + boostAlertCount;
+
+        // MAF diesel fuel estimation fallback (when 01 5E is absent)
+        TripRecorder mafRec = new TripRecorder(t0, "2026-12-28 11:05:00 +0000", InspectionReport.APP_VERSION);
+        mafRec.setMetadata("ELM327", "ASX", "", "0C 0D 10", true);
+        List<VehicleCheck.TelemetryItem> mafItems = Arrays.asList(
+                new VehicleCheck.TelemetryItem("Vehicle speed", "80 km/h", "Engine", false),
+                new VehicleCheck.TelemetryItem("Air mass flow", "30.00 g/s", "Air & Turbo", false));
+        for (int i = 0; i <= 60; i++) {
+            mafRec.record(t0 + i * 10_000L, "2026-12-28 11:05:00 +0000", mafItems, null);
+        }
+        TripRecorder.TripSummary mafSum = mafRec.buildSummary("Stopped", t0 + 600_000L, "2026-12-28 11:15:00 +0000");
+        assert mafSum.fuelSource.contains("MAF (diesel") && mafSum.estimatedFuelLiters > 0.90 && mafSum.estimatedFuelLiters < 1.10 : mafSum.fuelSource + " / " + mafSum.estimatedFuelLiters;
+
+        // Memory-safe compaction beyond MAX_RETAINED_SAMPLES preserves totalSamples and exact peaks
+        TripRecorder bigRec = new TripRecorder(t0, "2026-12-28 11:10:00 +0000", InspectionReport.APP_VERSION);
+        List<VehicleCheck.TelemetryItem> steady = Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false));
+        for (int i = 0; i < TripRecorder.MAX_RETAINED_SAMPLES + 50; i++) {
+            bigRec.record(t0 + i * 100L, "ts", steady, null);
+        }
+        TripRecorder.TripSummary bigSum = bigRec.buildSummary("Done", t0 + 2_000_000L, "end");
+        assert bigSum.totalSamples == TripRecorder.MAX_RETAINED_SAMPLES + 50
+                && bigSum.samples.size() <= TripRecorder.MAX_RETAINED_SAMPLES : "compaction size=" + bigSum.samples.size();
+
+        // Local Trip Vault (.dctrip) save / list / load / delete round-trip + zero raw VIN persisted
+        File tmpTrips = java.nio.file.Files.createTempDirectory("dc-trip-vault").toFile();
+        try {
+            File savedTripFile = TripRecorder.saveToDirectory(tmpTrips, tripSum);
+            assert savedTripFile != null && savedTripFile.isFile() && savedTripFile.getName().endsWith(".dctrip");
+            String rawDctrip = new String(java.nio.file.Files.readAllBytes(savedTripFile.toPath()), StandardCharsets.UTF_8);
+            assert rawDctrip.startsWith("#DCTRIP-2\n") && !rawDctrip.contains("JMBXNGA2WCZ999888") : "Raw VIN leaked into .dctrip";
+
+            List<TripRecorder.SavedTripEntry> vaultList = TripRecorder.listSaved(tmpTrips);
+            assert vaultList.size() == 1 && vaultList.get(0).totalSamples == 13 && vaultList.get(0).gpsFixCount == 12;
+
+            TripRecorder.TripSummary reloaded = TripRecorder.loadFromFile(savedTripFile);
+            assert reloaded != null
+                    && reloaded.totalSamples == tripSum.totalSamples
+                    && reloaded.gpsFixCount == tripSum.gpsFixCount
+                    && Math.abs(reloaded.distanceKm - tripSum.distanceKm) < 0.01
+                    && reloaded.alertEvents.size() == tripSum.alertEvents.size()
+                    && reloaded.channels.size() == tripSum.channels.size()
+                    && reloaded.samples.size() == tripSum.samples.size()
+                    && reloaded.hasGpsTrack();
+
+            assert TripRecorder.deleteTrip(savedTripFile) && TripRecorder.listSaved(tmpTrips).isEmpty();
+        } finally {
+            File[] rem = tmpTrips.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            tmpTrips.delete();
+        }
+
+        // 29c. End-to-end VehicleCheck(Mode.TRIP_RECORD):
+        //      (i) Fast/slow two-tier polling + Boost derivation + AS&G 0 RPM immunity + 10s Ignition-OFF auto-stop
+        //      boostInit advertises: 05 (Coolant, slow), 0B (MAP, fast), 0C (RPM, fast), 0D (Speed, fast), 33 (Baro, slow)
+        //      Cycle 1 (t=0, pollSlow=true): ATRV, fast(0C,0D,0B), slow(05,33) -> Boost derived!
+        //      Cycle 2 (t=2s, AS&G stop at traffic light: 0 RPM, 0 km/h, MAP=100kPa -> NOT silent, must keep recording!)
+        //      Cycle 3 (t=4s, driving again: 2000 rpm, 50 km/h, MAP=150kPa)
+        //      Cycles 4..6 (t=6s, 11.5s, 17s -> ALL fast PIDs return NO DATA / CAN ERROR, spanning 11s >= 10s & 3 silent cycles -> AUTO-STOP!)
+        final long[] tripClockMs = {t0};
+        final int[] tripCycleStep = {0};
+        String tripStream = boostInit
+                // Cycle 1 (pollSlow=true): ATRV, fast(0C=1500rpm, 0D=40km/h, 0B=150kPa), slow(05=85C, 33=100kPa)
+                + "14.1V>7E804410C1770>7E803410D28>7E803410B96>7E80341057D>7E803413364>"
+                // Cycle 2 (AS&G 0 RPM, 0 km/h, pollSlow=false): fast(0C=0rpm, 0D=0km/h, 0B=100kPa)
+                + "7E804410C0000>7E803410D00>7E803410B64>"
+                // Cycle 3 (driving again, pollSlow=false): fast(0C=2000rpm, 0D=50km/h, 0B=160kPa)
+                + "7E804410C1F40>7E803410D32>7E803410BA0>"
+                // Cycle 4 (ignition turned OFF -> t=6s polls ATRV first, then silent cycle 1, firstSilentMs=t0+6s): NO DATA x3
+                + "12.4V>NO DATA>NO DATA>NO DATA>"
+                // Cycle 5 (silent cycle 2 at t0+11.5s, 5.5s silent): CAN ERROR / NO DATA x3
+                + "CAN ERROR>NO DATA>NO DATA>"
+                // Cycle 6 (silent cycle 3 at t0+17s, 11s silent >= 10s -> AUTO-STOP!): NO DATA x3
+                + "NO DATA>NO DATA>NO DATA>"
+                + "OK>"; // final ATD
+        List<TripRecorder.LiveState> tripLiveStates = new ArrayList<>();
+        VehicleCheck tripCheck = new VehicleCheck(
+                new ByteArrayInputStream(tripStream.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false, null, ms -> {
+            // Advance fake clock deterministically on each inter-cycle sleep
+            int s = tripCycleStep[0]++;
+            if (s < 3) tripClockMs[0] += 2000L; // cycles 1->2->3->4 (t=0, 2s, 4s, 6s)
+            else tripClockMs[0] += 5500L;       // silence cycles (t=6s -> 11.5s -> 17s => 11s elapsed >= 10s)
+        });
+        tripCheck.setClock(() -> tripClockMs[0]);
+        tripCheck.setTripProfile("ASX 1.8 DI-D", "JMBXNGA2WCZ112233");
+        tripCheck.setGpsProvider(() -> new TripRecorder.GpsFix(
+                tripClockMs[0], 59.330 + tripCycleStep[0] * 0.001, 18.068, 30.0, true, 45.0, true, 0f, false, 6f, true, "gps"));
+        tripCheck.setTripListener(tripLiveStates::add);
+        String tripMsg = tripCheck.run(Mode.TRIP_RECORD);
+        TripRecorder.TripSummary autoStopSum = tripCheck.lastTripSummary();
+        assert autoStopSum != null
+                && autoStopSum.totalSamples == 3
+                && autoStopSum.stopReason.contains("Ignition OFF detected")
+                && autoStopSum.channels.containsKey("Boost (gauge)")
+                && Math.abs(autoStopSum.channels.get("Boost (gauge)").max - 60.0) < 0.1
+                && Math.abs(autoStopSum.channels.get("Engine speed").min - 0.0) < 0.1 // AS&G 0 RPM captured!
+                && tripLiveStates.size() == 3
+                && tripMsg.contains("Ignition OFF detected") : tripMsg;
+
+        // 29c(ii). Mid-trip Bluetooth disconnect (EOF / IOException) preserves all prior samples cleanly!
+        String dropStream = boostInit
+                + "14.0V>7E804410C1388>7E803410D1E>7E803410B8C>7E803410578>7E803413364>"; // 1 sample then EOF!
+        VehicleCheck dropCheck = new VehicleCheck(
+                new ByteArrayInputStream(dropStream.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false, null, NO_SLEEP);
+        dropCheck.run(Mode.TRIP_RECORD);
+        assert dropCheck.lastTripSummary() != null
+                && dropCheck.lastTripSummary().totalSamples == 1
+                && dropCheck.lastTripSummary().stopReason.contains("Bluetooth connection lost");
+
+        // 29d. TripSessionHost background execution + GPS fusion + auto-save + RetainedDiagnostics 10-arg + GPX cache
+        File hostTripsDir = java.nio.file.Files.createTempDirectory("dc-trip-host").toFile();
+        try {
+            final TripSessionHost.Completion[] hostDone = {null};
+            final java.util.concurrent.CountDownLatch hostLatch = new java.util.concurrent.CountDownLatch(1);
+            TripSessionHost tripHost = new TripSessionHost();
+            WriteSessionHost.Transport fakeTripTr = new WriteSessionHost.Transport() {
+                @Override public void connect() {
+                    tripHost.updateGpsFix(new TripRecorder.GpsFix(System.currentTimeMillis(), 59.331, 18.069, 25.0, true, 30.0, true, 0f, false, 5f, true, "gps"));
+                }
+                @Override public InputStream input() {
+                    return new ByteArrayInputStream(dropStream.getBytes(StandardCharsets.US_ASCII));
+                }
+                @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                @Override public void settle(InputStream in) {}
+                @Override public void close() {}
+            };
+            boolean startedHost = tripHost.start(fakeTripTr, hostTripsDir, "Host Car", "JMBXNGA2WCZ555666", new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String text) {}
+                @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion completion) {
+                    hostDone[0] = completion;
+                    hostLatch.countDown();
+                }
+            });
+            assert startedHost && hostLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            assert hostDone[0] != null && hostDone[0].summary != null && hostDone[0].savedFile != null
+                    && hostDone[0].savedFile.isFile()
+                    && hostDone[0].persisted && !hostDone[0].saveFailed
+                    && hostDone[0].summary.gpsFixCount >= 1
+                    && !tripHost.isRunning();
+
+            // RetainedDiagnostics 10-arg + PENDING_GPX_FILE
+            long tok10 = retained.save(hr, rd, tf, dieselLog, vi, batRep, fullProf, inspRep, assistRep, tripSum);
+            RetainedDiagnostics.Snapshot snap10 = retained.restore(tok10);
+            assert snap10 != null && snap10.tripSummary == tripSum;
+            byte[] gpxSample = "<gpx/>".getBytes(StandardCharsets.UTF_8);
+            assert RetainedDiagnostics.writePendingGpx(hostTripsDir, gpxSample);
+            assert Arrays.equals(RetainedDiagnostics.readPendingGpx(hostTripsDir), gpxSample);
+            RetainedDiagnostics.clearPendingGpx(hostTripsDir);
+            assert RetainedDiagnostics.readPendingGpx(hostTripsDir) == null;
+        } finally {
+            File[] rem = hostTripsDir.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            hostTripsDir.delete();
+        }
+
+        // 29e. All 5 TripReport export formats (HTML5, Vector PDF 1.4, Markdown, CSV, GPX 1.1) + XSS & VIN masking
+        // Create an adversarial trip with XSS payloads in profileKey / adapterInfo to verify escaping across all formats
+        TripRecorder xssTripRec = new TripRecorder(t0, "2026-12-28 11:20:00 +0000", InspectionReport.APP_VERSION);
+        xssTripRec.setMetadata("</script><img src=x onerror=alert(1)>", "ASX | <script>evil()</script>", "JMBXNGA2WCZ777888", "0B 0C 0D", true);
+        xssTripRec.record(t0, "2026-12-28 11:20:00 +0000",
+                Arrays.asList(new VehicleCheck.TelemetryItem("Vehicle speed", "40 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine speed", "1800 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+80 kPa (+0.80 bar)", "Air & Turbo", false)),
+                new TripRecorder.GpsFix(t0, 59.330, 18.068, 22.0, true, 39.0, true, 0f, true, 4f, true, "gps"));
+        xssTripRec.record(t0 + 5000L, "2026-12-28 11:20:05 +0000",
+                Arrays.asList(new VehicleCheck.TelemetryItem("Vehicle speed", "80 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine speed", "2400 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+140 kPa (+1.40 bar)", "Air & Turbo", false)),
+                new TripRecorder.GpsFix(t0 + 5000L, 59.332, 18.070, 30.0, true, 78.0, true, 0f, true, 4f, true, "gps"));
+        TripRecorder.TripSummary xssTrip = xssTripRec.buildSummary("Stopped", t0 + 5000L, "2026-12-28 11:20:05 +0000");
+
+        // (1) Vector PDF 1.4 Trip Report (with route heatmaps, vector charts, speed zones, alert log, all-sensor table)
+        byte[] tripPdfBytes = TripReport.pdfBytes(tripSum);
+        String tripPdfRaw = assertValidPdf(tripPdfBytes, 2);
+        assertPdfBodyWithinBounds(tripPdfBytes);
+        String tripPdfText = extractPdfText(tripPdfBytes);
+        assert tripPdfText.contains("CONTINUOUS TRIP TELEMETRY REPORT")
+                && tripPdfText.contains("2. GPS Route Heatmaps")
+                && tripPdfText.contains("Route Heatmap")
+                && tripPdfText.contains("3. Driving Breakdown & Telemetry Charts")
+                && tripPdfText.contains("Threshold Alert Events (1)")
+                && tripPdfText.contains("Complete All-Sensor Readings")
+                && !tripPdfText.contains("~43.") // Teleport jump excluded from map bounding box!
+                && !tripPdfRaw.contains("JMBXNGA2WCZ999888") : tripPdfText;
+
+        // (2) Interactive HTML5 Trip Report (map, heatmaps, OSM toggle, charts, scrubber, XSS-hardened)
+        String tripHtml = new String(TripReport.htmlBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripHtml.startsWith("<!doctype html>")
+                && tripHtml.contains("const TRIP =")
+                && tripHtml.contains("tile.openstreetmap.org")
+                && tripHtml.contains("mapCanvas")
+                && tripHtml.contains("scrub")
+                && tripHtml.contains("Boost (gauge)")
+                && !tripHtml.contains("JMBXNGA2WCZ999888");
+        String xssTripHtml = new String(TripReport.htmlBytes(xssTrip), StandardCharsets.UTF_8);
+        assert !xssTripHtml.contains("<script>evil()</script>")
+                && !xssTripHtml.contains("<img src=x onerror=alert(1)>")
+                && !xssTripHtml.contains("JMBXNGA2WCZ777888") : "HTML XSS or VIN leak detected";
+
+        // (3) Markdown Trip Report
+        String tripMd = new String(TripReport.markdownBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripMd.contains("# Diamond Controller — Trip Telemetry Report")
+                && tripMd.contains("## Driving Breakdown")
+                && tripMd.contains("## Threshold Alert Events")
+                && tripMd.contains("## All Discovered Sensor Readings")
+                && !tripMd.contains("JMBXNGA2WCZ999888") : tripMd;
+        String xssTripMd = new String(TripReport.markdownBytes(xssTrip), StandardCharsets.UTF_8);
+        assert !xssTripMd.contains("JMBXNGA2WCZ777888") && xssTripMd.contains("\\|");
+
+        // (4) Merged OBD + GPS CSV
+        String tripCsv = new String(TripReport.csvBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripCsv.startsWith("sample,elapsed_s,timestamp,lat,lon,altitude_m,gps_speed_kmh,gps_accuracy_m,")
+                && tripCsv.contains(",alerts\n")
+                && tripCsv.contains("59.329300,18.068600")
+                && tripCsv.contains("Boost (gauge)")
+                && !tripCsv.contains("JMBXNGA2WCZ999888") : tripCsv;
+
+        // (5) Standard GPX 1.1 Track with OBD telemetry extensions
+        String tripGpx = new String(TripReport.gpxBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripGpx.contains("<gpx version=\"1.1\"")
+                && tripGpx.contains("<trkpt lat=\"59.329300\" lon=\"18.068600\">")
+                && tripGpx.contains("<ele>20.00</ele>")
+                && tripGpx.contains("<dc:obd_speed_kmh>")
+                && tripGpx.contains("<dc:boost_kpa>")
+                && !tripGpx.contains("59.950000") // Teleport spike excluded from GPX!
+                && !tripGpx.contains("JMBXNGA2WCZ999888") : tripGpx;
+
+        runV140AuditTests(t0, boostInit, dropStream, tripSum, tripPdfText, tripHtml);
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), and v1.4.0 Continuous Trip Recorder + audit (#97-#122) checks passed");
+    }
+
+    // ========================================================================================================
+    // 30. v1.4.0 Audit Regression Suite (#97-#122)
+    // ========================================================================================================
+    private static void runV140AuditTests(long t0, String boostInit, String dropStream,
+                                          TripRecorder.TripSummary tripSum,
+                                          String tripPdfText, String tripHtml) throws Exception {
+
+        // 30a (#97). TripSessionHost must NOT report "Trip saved" when vault directory write fails,
+        //           and must preserve in-memory summary + set persisted=false, saveFailed=true.
+        File blockerFile = java.nio.file.Files.createTempFile("dc-not-a-dir", ".tmp").toFile();
+        try {
+            final TripSessionHost.Completion[] failDone = {null};
+            final java.util.concurrent.CountDownLatch failLatch = new java.util.concurrent.CountDownLatch(1);
+            TripSessionHost failHost = new TripSessionHost();
+            WriteSessionHost.Transport tr97 = new WriteSessionHost.Transport() {
+                @Override public void connect() {}
+                @Override public InputStream input() {
+                    return new ByteArrayInputStream(dropStream.getBytes(StandardCharsets.US_ASCII));
+                }
+                @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                @Override public void settle(InputStream in) {}
+                @Override public void close() {}
+            };
+            assert failHost.start(tr97, blockerFile, "ASX", "", new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String text) {}
+                @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion c) {
+                    failDone[0] = c;
+                    failLatch.countDown();
+                }
+            });
+            assert failLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            assert failDone[0] != null
+                    && failDone[0].summary != null && failDone[0].summary.totalSamples == 1
+                    && failDone[0].savedFile == null
+                    && !failDone[0].persisted
+                    && failDone[0].saveFailed
+                    && !failDone[0].message.contains("Trip saved")
+                    && failDone[0].message.contains("UNSAVED") : failDone[0].message;
+
+            // Zero-sample run: persisted=false, saveFailed=false (nothing to save)
+            final TripSessionHost.Completion[] zeroDone = {null};
+            final java.util.concurrent.CountDownLatch zeroLatch = new java.util.concurrent.CountDownLatch(1);
+            TripSessionHost zeroHost = new TripSessionHost();
+            WriteSessionHost.Transport trZero = new WriteSessionHost.Transport() {
+                @Override public void connect() {}
+                @Override public InputStream input() {
+                    return new ByteArrayInputStream(boostInit.getBytes(StandardCharsets.US_ASCII));
+                }
+                @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                @Override public void settle(InputStream in) {}
+                @Override public void close() {}
+            };
+            assert zeroHost.start(trZero, blockerFile, "ASX", "", new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String text) {}
+                @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion c) {
+                    zeroDone[0] = c;
+                    zeroLatch.countDown();
+                }
+            });
+            assert zeroLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            assert zeroDone[0] != null && !zeroDone[0].persisted && !zeroDone[0].saveFailed;
+        } finally {
+            blockerFile.delete();
+        }
+
+        // 30b (#98). Missing adapter prompt ('>') stalls mid-trip or startup -> watchdog closes transport once,
+        //           preserves completed samples, never sends ATD while prompt missing, and auto-saves!
+        File dir98 = java.nio.file.Files.createTempDirectory("dc-stall-98").toFile();
+        try {
+            final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger(0);
+            final ByteArrayOutputStream tx98 = new ByteArrayOutputStream();
+            final byte[] prefix98 = (boostInit
+                    + "14.1V>7E804410C1388>7E803410D1E>7E803410B8C>7E803410578>7E803413364>"
+                    + "7E804410C1388").getBytes(StandardCharsets.US_ASCII); // missing '>' on cycle 2!
+            final java.util.concurrent.CountDownLatch unblock98 = new java.util.concurrent.CountDownLatch(1);
+            final InputStream blockingIn = new InputStream() {
+                int pos = 0;
+                @Override public int read() throws IOException {
+                    if (pos < prefix98.length) return prefix98[pos++] & 0xFF;
+                    try { unblock98.await(); } catch (InterruptedException e) { throw new IOException("interrupted"); }
+                    throw new IOException("socket closed by watchdog");
+                }
+            };
+            WriteSessionHost.Transport stallTr = new WriteSessionHost.Transport() {
+                @Override public void connect() {}
+                @Override public InputStream input() { return blockingIn; }
+                @Override public OutputStream output() { return tx98; }
+                @Override public void settle(InputStream in) {}
+                @Override public void close() {
+                    closeCount.incrementAndGet();
+                    unblock98.countDown();
+                }
+            };
+            final TripSessionHost.Completion[] done98 = {null};
+            final java.util.concurrent.CountDownLatch latch98 = new java.util.concurrent.CountDownLatch(1);
+            TripSessionHost host98 = new TripSessionHost();
+            host98.setExchangeTimeoutMs(200L);
+            assert host98.start(stallTr, dir98, "Stall Car", "", new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String text) {}
+                @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion c) {
+                    done98[0] = c;
+                    latch98.countDown();
+                }
+            });
+            assert latch98.await(5, java.util.concurrent.TimeUnit.SECONDS) : "Watchdog did not unblock stalled trip";
+            String sent98 = new String(tx98.toByteArray(), StandardCharsets.US_ASCII);
+            assert done98[0] != null
+                    && done98[0].summary != null
+                    && done98[0].summary.totalSamples == 1
+                    && done98[0].persisted && done98[0].savedFile != null && done98[0].savedFile.isFile()
+                    && done98[0].summary.stopReason.toLowerCase(Locale.ROOT).contains("timeout")
+                    && !sent98.endsWith("ATD\r")
+                    && !host98.isRunning() : "stopReason=" + (done98[0] == null ? "null" : done98[0].summary.stopReason) + " sent=" + sent98;
+            assert closeCount.get() >= 1 && closeCount.get() <= 2;
+
+            // Delayed valid reply (80ms < 600ms watchdog) completes normally without false timeout
+            final byte[] slowValid = (boostInit
+                    + "14.1V>7E804410C1388>7E803410D1E>7E803410B8C>7E803410578>7E803413364>").getBytes(StandardCharsets.US_ASCII);
+            final InputStream delayedIn = new InputStream() {
+                int pos = 0;
+                boolean slept = false;
+                @Override public int read() throws IOException {
+                    if (!slept && pos == boostInit.length()) {
+                        slept = true;
+                        try { Thread.sleep(80L); } catch (InterruptedException ignored) {}
+                    }
+                    return pos < slowValid.length ? (slowValid[pos++] & 0xFF) : -1;
+                }
+            };
+            final TripSessionHost.Completion[] doneDelayed = {null};
+            final java.util.concurrent.CountDownLatch latchDelayed = new java.util.concurrent.CountDownLatch(1);
+            host98.setExchangeTimeoutMs(600L);
+            assert host98.start(new WriteSessionHost.Transport() {
+                @Override public void connect() {}
+                @Override public InputStream input() { return delayedIn; }
+                @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                @Override public void settle(InputStream in) {}
+                @Override public void close() {}
+            }, dir98, "Delayed Car", "", new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String text) {}
+                @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion c) {
+                    doneDelayed[0] = c;
+                    latchDelayed.countDown();
+                }
+            });
+            assert latchDelayed.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            assert doneDelayed[0] != null && doneDelayed[0].summary != null
+                    && doneDelayed[0].summary.totalSamples == 1
+                    && !doneDelayed[0].summary.stopReason.toLowerCase(Locale.ROOT).contains("timeout");
+        } finally {
+            File[] rem = dir98.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            dir98.delete();
+        }
+
+        // 30c (#99). Sustained continuous alerts & alternating alerts must NEVER bypass MAX_RETAINED_SAMPLES (12,000)
+        {
+            TripRecorder alertRec = new TripRecorder(t0, "2026-12-28 12:00:00 +0000", InspectionReport.APP_VERSION);
+            List<VehicleCheck.TelemetryItem> hotDpf = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "90 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Catalyst temp, bank 1 sensor 1", "560.0 °C", "Emissions", false));
+            List<VehicleCheck.TelemetryItem> highCoolant = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "90 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Coolant", "110 °C", "Engine", true));
+            for (int i = 0; i < 25_000; i++) {
+                // First 15k continuous INFO (DPF regen), next 10k alternating INFO/WARN
+                List<VehicleCheck.TelemetryItem> cur = (i < 15_000 || (i % 2 == 0)) ? hotDpf : highCoolant;
+                alertRec.record(t0 + i * 250L, "ts", cur, null);
+                if ((i % 2000) == 1999) {
+                    TripRecorder.TripSummary mid = alertRec.buildSummary("mid", t0 + i * 250L, "mid");
+                    assert mid.samples.size() <= TripRecorder.MAX_RETAINED_SAMPLES
+                            : "Bypassed sample cap at i=" + i + ": " + mid.samples.size();
+                }
+            }
+            TripRecorder.TripSummary s99 = alertRec.buildSummary("Done", t0 + 25_000L * 250L, "end");
+            assert s99.totalSamples == 25_000
+                    && s99.compacted
+                    && s99.samples.size() <= TripRecorder.MAX_RETAINED_SAMPLES
+                    && s99.alertEvents.size() <= 200 : "99 failed: samples=" + s99.samples.size() + " alerts=" + s99.alertEvents.size();
+        }
+
+        // 30d (#100). Failed sensor refreshes must NOT keep stale coolant/baro/boost/speed/RPM readings active!
+        {
+            // Serial repro: Cycle 1 returns Coolant 110°C & Baro 100kPa; cycles 2..13 spaced 5s apart return NO DATA for 0105 & 0133;
+            // cycle 14 recovers Coolant 85°C & Baro 101kPa -> Coolant count=2 (110 + 85), alerts=1 (NOT repeated!), Boost absent during Baro drop, recovered on cycle 14!
+            final long[] clk100 = {t0};
+            StringBuilder sb100 = new StringBuilder(boostInit);
+            // Cycle 1 (pollSlow=true): ATRV, 0C=2000, 0D=60, 0B=150, 05=110°C(0x96), 33=100kPa(0x64)
+            sb100.append("14.1V>7E804410C1F40>7E803410D3C>7E803410B96>7E803410596>7E803413364>");
+            // Cycles 2..13 (each +5s so pollSlow=true every cycle): ATRV ok, 0C/0D/0B ok, 05=NO DATA, 33=NO DATA
+            for (int c = 0; c < 12; c++) {
+                sb100.append("14.1V>7E804410C1F40>7E803410D3C>7E803410B96>NO DATA>NO DATA>");
+            }
+            // Cycle 14 (+5s, recovery): 05=85°C(0x7D), 33=101kPa(0x65)
+            sb100.append("14.1V>7E804410C1F40>7E803410D3C>7E803410B96>7E80341057D>7E803413365>");
+            VehicleCheck vc100 = new VehicleCheck(
+                    new ByteArrayInputStream(sb100.toString().getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), s -> {}, () -> false, null, ms -> clk100[0] += 5000L);
+            vc100.setClock(() -> clk100[0]);
+            vc100.run(Mode.TRIP_RECORD);
+            TripRecorder.TripSummary sum100 = vc100.lastTripSummary();
+            assert sum100 != null && sum100.totalSamples == 14 : "total=" + (sum100 == null ? -1 : sum100.totalSamples);
+            assert sum100.channels.get("Coolant").count == 2 : "Stale coolant carried over! count=" + sum100.channels.get("Coolant").count;
+            assert sum100.channels.get("Barometer").count == 2 : "Stale baro carried over! count=" + sum100.channels.get("Barometer").count;
+            assert sum100.channels.get("Boost (gauge)").count == 2 : "Stale boost derived from stale baro! count=" + sum100.channels.get("Boost (gauge)").count;
+            assert sum100.alertEvents.size() == 1 : "Stale coolant re-triggered alerts! alerts=" + sum100.alertEvents.size();
+
+            // Recorder side: load-only frames after 60 km/h / 2400 rpm must add 0s to moving/speed-zone/RPM bands
+            TripRecorder r100 = new TripRecorder(t0, "2026-12-28 12:10:00 +0000", InspectionReport.APP_VERSION);
+            r100.record(t0, "t0", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", "2400 rpm", "Engine", false)), null);
+            List<VehicleCheck.TelemetryItem> loadOnly = Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Engine load", "40.0%", "Engine", false));
+            for (int i = 1; i <= 10; i++) {
+                r100.record(t0 + i * 2000L, "t" + i, loadOnly, null);
+            }
+            TripRecorder.TripSummary sLoadOnly = r100.buildSummary("Done", t0 + 20_000L, "end");
+            assert sLoadOnly.movingTimeMs == 0L && sLoadOnly.obdDistanceKm == 0.0
+                    && sLoadOnly.speedZoneMs[1] == 0L && sLoadOnly.rpmBandMs[1] == 0L
+                    : "Stale speed/RPM leaked into zones: moving=" + sLoadOnly.movingTimeMs + " dist=" + sLoadOnly.obdDistanceKm;
+        }
+
+        // 30e (#101). GPS dropout must fuse OBD fallback distance per interval without understating distance or double-counting tunnel chords!
+        {
+            // Scenario A: 61 samples at 60 km/h & 6 L/h (1s apart = 60s = 1.00 km, 0.10 L -> 10.0 L/100 km).
+            // GPS present for first 12s (0.20 km), then drops out for 48s (0.80 km via OBD).
+            TripRecorder r101 = new TripRecorder(t0, "2026-12-28 12:20:00 +0000", InspectionReport.APP_VERSION);
+            List<VehicleCheck.TelemetryItem> drive60 = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel", false));
+            // 1 degree lat ~= 111.32 km -> 60 km/h = 16.6667 m/s ~= 0.00014972 deg/s
+            for (int i = 0; i <= 60; i++) {
+                long ts = t0 + i * 1000L;
+                TripRecorder.GpsFix g = (i <= 12)
+                        ? new TripRecorder.GpsFix(ts, 59.3000 + i * 0.00014972, 18.0686, 20.0, true, 60.0, true, 0f, false, 5f, true, "gps")
+                        : null;
+                r101.record(ts, "t" + i, drive60, g);
+            }
+            TripRecorder.TripSummary s101 = r101.buildSummary("Done", t0 + 60_000L, "end");
+            assert s101.distanceKm > 0.95 && s101.distanceKm < 1.05 : "GPS dropout understated distance: " + s101.distanceKm;
+            assert s101.avgSpeedKmh > 57.0 && s101.avgSpeedKmh < 63.0 : "avgSpeed=" + s101.avgSpeedKmh;
+            assert s101.avgFuelL100Km > 9.5 && s101.avgFuelL100Km < 10.5 : "Inflated L/100km: " + s101.avgFuelL100Km;
+            assert s101.distanceSource.contains("Hybrid") : s101.distanceSource;
+
+            // Scenario B: Tunnel recovery — GPS active 0..10s, dropped 11..50s (OBD integrates 40s), GPS resumes 51..60s at exact exit position.
+            // Must NOT double-count the 40s tunnel chord on top of OBD distance!
+            TripRecorder tunnelRec = new TripRecorder(t0, "2026-12-28 12:25:00 +0000", InspectionReport.APP_VERSION);
+            for (int i = 0; i <= 60; i++) {
+                long ts = t0 + i * 1000L;
+                TripRecorder.GpsFix g = (i <= 10 || i >= 51)
+                        ? new TripRecorder.GpsFix(ts, 59.3000 + i * 0.00014972, 18.0686, 20.0, true, 60.0, true, 0f, false, 5f, true, "gps")
+                        : null;
+                tunnelRec.record(ts, "t" + i, drive60, g);
+            }
+            TripRecorder.TripSummary sTunnel = tunnelRec.buildSummary("Done", t0 + 60_000L, "end");
+            assert sTunnel.distanceKm > 0.95 && sTunnel.distanceKm < 1.06 : "Tunnel chord double-counted! dist=" + sTunnel.distanceKm;
+        }
+
+        // 30f (#102, #121). Truncated .dctrip files, same-second filename collision, and #CHANNELS meta pollution
+        File dir102 = java.nio.file.Files.createTempDirectory("dc-vault-102").toFile();
+        try {
+            // Same-second collision -> second save must create -2.dctrip (no overwrite!)
+            File f1 = TripRecorder.saveToDirectory(dir102, tripSum);
+            File f2 = TripRecorder.saveToDirectory(dir102, tripSum);
+            assert f1 != null && f2 != null && !f1.getName().equals(f2.getName())
+                    && f2.getName().endsWith("-2.dctrip") && f1.isFile() && f2.isFile()
+                    : "Collision overwrite: f1=" + f1 + " f2=" + f2;
+
+            // Truncated before #SAMPLES -> unlisted and loadFromFile returns null
+            String fullRaw = new String(java.nio.file.Files.readAllBytes(f1.toPath()), StandardCharsets.UTF_8);
+            int chIdx = fullRaw.indexOf("#CHANNELS\n");
+            int sampIdx = fullRaw.indexOf("#SAMPLES");
+            assert chIdx > 0 && sampIdx > chIdx;
+            File headerTrunc = new File(dir102, "trip-header-trunc.dctrip");
+            java.nio.file.Files.write(headerTrunc.toPath(), fullRaw.substring(0, chIdx + 20).getBytes(StandardCharsets.UTF_8));
+            assert TripRecorder.loadFromFile(headerTrunc) == null : "Header-truncated file must return null";
+
+            // Truncated mid-#SAMPLES (missing #END footer and trailing samples) -> flagged truncated=true, complete=false!
+            int sampHeaderEnd = fullRaw.indexOf('\n', sampIdx);
+            int midSampleEnd = fullRaw.indexOf('\n', sampHeaderEnd + 1);
+            File midTrunc = new File(dir102, "trip-mid-trunc.dctrip");
+            java.nio.file.Files.write(midTrunc.toPath(), fullRaw.substring(0, midSampleEnd + 1).getBytes(StandardCharsets.UTF_8));
+            TripRecorder.TripSummary loadedTrunc = TripRecorder.loadFromFile(midTrunc);
+            assert loadedTrunc != null && loadedTrunc.truncated : "Mid-sample truncated trip must be flagged truncated";
+
+            List<TripRecorder.SavedTripEntry> entries102 = TripRecorder.listSaved(dir102);
+            boolean sawHeaderTrunc = false, sawMidTrunc = false;
+            for (TripRecorder.SavedTripEntry e : entries102) {
+                if (e.fileName.equals("trip-header-trunc.dctrip")) sawHeaderTrunc = true;
+                if (e.fileName.equals("trip-mid-trunc.dctrip")) {
+                    sawMidTrunc = true;
+                    assert e.truncated && !e.complete : "SavedTripEntry must mark mid-truncated trip";
+                }
+            }
+            assert !sawHeaderTrunc && sawMidTrunc : "Header-truncated must be hidden; mid-truncated must be marked";
+
+            // #121: Verify #CHANNELS row with a key colliding with a metadata key (e.g., "profileKey") never corrupts meta
+            String polluted = fullRaw.replace("#CHANNELS\n", "#CHANNELS\nprofileKey\tunit\t1\t0\t0\t0\t0\n");
+            File pollFile = new File(dir102, "trip-polluted-hdr.dctrip");
+            java.nio.file.Files.write(pollFile.toPath(), polluted.getBytes(StandardCharsets.UTF_8));
+            List<TripRecorder.SavedTripEntry> listPoll = TripRecorder.listSaved(dir102);
+            for (TripRecorder.SavedTripEntry e : listPoll) {
+                if (e.fileName.equals("trip-polluted-hdr.dctrip")) {
+                    assert !e.profileKey.equals("unit") : "#CHANNELS polluted meta.profileKey!";
+                }
+            }
+        } finally {
+            File[] rem = dir102.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            dir102.delete();
+        }
+
+        // 30g (#103). Explicit ECU negative responses (7F 01 xx) & malformed replies must NEVER report "Ignition OFF detected"
+        {
+            // 3 cycles of 7E8037F0112 (subfunction/PID not supported) across 3 fast PIDs
+            final long[] clk103 = {t0};
+            String refusedStream = boostInit
+                    + "14.1V>7E8037F0112>7E8037F0112>7E8037F0112>7E8037F0112>7E8037F0112>"
+                    + "14.1V>7E8037F0112>7E8037F0112>7E8037F0112>7E8037F0112>7E8037F0112>"
+                    + "14.1V>7E8037F0112>7E8037F0112>7E8037F0112>7E8037F0112>7E8037F0112>"
+                    + "OK>";
+            VehicleCheck vc103 = new VehicleCheck(
+                    new ByteArrayInputStream(refusedStream.getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), s -> {}, () -> false, null, ms -> clk103[0] += 5000L);
+            vc103.setClock(() -> clk103[0]);
+            String msg103 = vc103.run(Mode.TRIP_RECORD);
+            assert msg103.contains("ECU declined") && !msg103.contains("Ignition OFF")
+                    : "7F 01 12 misclassified as ignition off: " + msg103;
+            assert vc103.lastTripSummary() != null
+                    && vc103.lastTripSummary().stopReason.contains("ECU declined")
+                    && !vc103.lastTripSummary().stopReason.contains("Ignition OFF");
+
+            // Malformed non-OBD frames
+            String garbageStream = boostInit
+                    + "14.1V>GARBAGE>GARBAGE>GARBAGE>GARBAGE>GARBAGE>"
+                    + "14.1V>GARBAGE>GARBAGE>GARBAGE>GARBAGE>GARBAGE>"
+                    + "14.1V>GARBAGE>GARBAGE>GARBAGE>GARBAGE>GARBAGE>"
+                    + "OK>";
+            VehicleCheck vcGarbage = new VehicleCheck(
+                    new ByteArrayInputStream(garbageStream.getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), s -> {}, () -> false, null, NO_SLEEP);
+            String msgGarbage = vcGarbage.run(Mode.TRIP_RECORD);
+            assert msgGarbage.contains("Unexpected OBD reply") && !msgGarbage.contains("Ignition OFF") : msgGarbage;
+        }
+
+        // 30h (#104). Reusing a single GPS fix across samples must NOT create a GPS track or speedo offset,
+        //           and back-to-back TripSessionHost trips must clear previous trip's GPS fix.
+        {
+            TripRecorder r104 = new TripRecorder(t0, "2026-12-28 12:30:00 +0000", InspectionReport.APP_VERSION);
+            TripRecorder.GpsFix singleFix = new TripRecorder.GpsFix(t0, 59.330, 18.068, 25.0, true, 50.0, true, 0f, false, 5f, true, "gps");
+            List<VehicleCheck.TelemetryItem> spd55 = Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "55 km/h", "Engine", false));
+            for (int i = 0; i < 6; i++) {
+                r104.record(t0 + i * 1000L, "t" + i, spd55, singleFix);
+            }
+            // Stale GPS fix (>15s old) must be rejected completely
+            TripRecorder.GpsFix staleFix = new TripRecorder.GpsFix(t0 - 20_000L, 59.331, 18.069, 25.0, true, 50.0, true, 0f, false, 5f, true, "gps");
+            r104.record(t0 + 6000L, "t6", spd55, staleFix);
+
+            TripRecorder.TripSummary s104 = r104.buildSummary("Done", t0 + 6000L, "end");
+            assert s104.gpsFixCount == 1 : "Reused GPS fix overcounted: " + s104.gpsFixCount;
+            assert !s104.hasGpsTrack() : "Single GPS fix must not form a GPS track";
+            assert !s104.hasSpeedoOffset : "Reused GPS fix must not compute speedo offset";
+            String gpx104 = new String(TripReport.gpxBytes(s104), StandardCharsets.UTF_8);
+            int trkptCount = gpx104.split("<trkpt ").length - 1;
+            assert trkptCount == 1 : "Expected 1 <trkpt> for 1 unique GPS fix, got " + trkptCount;
+
+            // Back-to-back TripSessionHost runs: Trip 1 gets GPS, Trip 2 gets NO GPS -> Trip 2 must have gpsFixCount == 0
+            File dir104 = java.nio.file.Files.createTempDirectory("dc-gps-104").toFile();
+            try {
+                TripSessionHost host104 = new TripSessionHost();
+                for (int run = 1; run <= 2; run++) {
+                    final int runNo = run;
+                    final TripSessionHost.Completion[] res = {null};
+                    final java.util.concurrent.CountDownLatch l = new java.util.concurrent.CountDownLatch(1);
+                    assert host104.start(new WriteSessionHost.Transport() {
+                        @Override public void connect() {
+                            if (runNo == 1) {
+                                host104.updateGpsFix(new TripRecorder.GpsFix(System.currentTimeMillis(), 59.331, 18.069, 25.0, true, 30.0, true, 0f, false, 5f, true, "gps"));
+                            }
+                        }
+                        @Override public InputStream input() { return new ByteArrayInputStream(dropStream.getBytes(StandardCharsets.US_ASCII)); }
+                        @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                        @Override public void settle(InputStream in) {}
+                        @Override public void close() {}
+                    }, dir104, "Car", "", new TripSessionHost.Listener() {
+                        @Override public void onTripStatus(String text) {}
+                        @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                        @Override public void onTripCompleted(TripSessionHost.Completion c) { res[0] = c; l.countDown(); }
+                    });
+                    assert l.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    if (runNo == 1) assert res[0].summary.gpsFixCount == 1;
+                    else assert res[0].summary.gpsFixCount == 0 : "Stale GPS leaked from trip 1 into trip 2!";
+                }
+            } finally {
+                File[] rem = dir104.listFiles();
+                if (rem != null) for (File rf : rem) rf.delete();
+                dir104.delete();
+            }
+        }
+
+        // 30i (#105). Spark-ignition vehicle with PID 23 (direct-injection petrol) must NOT use diesel MAF formula!
+        {
+            // Bitmap 0100=80090001 (01 monitor, 0D speed, 10 MAF, 20 next), 0120=20000000 (23 rail pressure)
+            // Fast tier: SPEED (0D), FLOW (10). Slow tier: MONITORS (01), RAIL (23).
+            String gdiInit = "ELM327 v1.5>OBDII>AUTO>14.0V>OK>OK>OK>OK>OK>OK>6>"
+                    + "7E806410080090001>"
+                    + "7E806412020000000>";
+            // Spark ignition: 41 01 00 00 40 00 (byte B bit 3 == 0 -> spark)
+            // Compression ignition: 41 01 00 08 40 00 (byte B bit 3 == 1 -> compression)
+            // 10 intervals of 10s (100s total) at 80 km/h (0x50) and MAF = 30.00 g/s (0x0BB8)
+            StringBuilder sparkSb = new StringBuilder(gdiInit);
+            StringBuilder dieselSb = new StringBuilder(gdiInit);
+            StringBuilder unknownSb = new StringBuilder(gdiInit);
+            for (int c = 0; c <= 10; c++) {
+                // Every 10s pollSlow=true -> ATRV, fast(0D, 10, 23), slow(01)
+                sparkSb.append("14.0V>7E803410D50>7E80441100BB8>7E80441230FA0>7E806410100004000>");
+                dieselSb.append("14.0V>7E803410D50>7E80441100BB8>7E80441230FA0>7E806410100084000>");
+                unknownSb.append("14.0V>7E803410D50>7E80441100BB8>7E80441230FA0>NO DATA>");
+            }
+            final long[] cSpark = {t0}, cDiesel = {t0}, cUnk = {t0};
+            VehicleCheck vcSpark = new VehicleCheck(new ByteArrayInputStream(sparkSb.toString().getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), s -> {}, () -> false, null, ms -> cSpark[0] += 10_000L);
+            vcSpark.setClock(() -> cSpark[0]);
+            vcSpark.run(Mode.TRIP_RECORD);
+
+            VehicleCheck vcDiesel = new VehicleCheck(new ByteArrayInputStream(dieselSb.toString().getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), s -> {}, () -> false, null, ms -> cDiesel[0] += 10_000L);
+            vcDiesel.setClock(() -> cDiesel[0]);
+            vcDiesel.run(Mode.TRIP_RECORD);
+
+            VehicleCheck vcUnk = new VehicleCheck(new ByteArrayInputStream(unknownSb.toString().getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), s -> {}, () -> false, null, ms -> cUnk[0] += 10_000L);
+            vcUnk.setClock(() -> cUnk[0]);
+            vcUnk.run(Mode.TRIP_RECORD);
+
+            TripRecorder.TripSummary sSpark = vcSpark.lastTripSummary();
+            TripRecorder.TripSummary sDiesel = vcDiesel.lastTripSummary();
+            TripRecorder.TripSummary sUnk = vcUnk.lastTripSummary();
+            // 30 g/s for 100s = 3000 g air:
+            // Petrol (AFR 14.7, 745 g/L) -> 3000 / 14.7 / 745 = 0.2739 L
+            // Diesel (AFR 22.0, 835 g/L) -> 3000 / 22.0 / 835 = 0.1633 L
+            assert sSpark.fuelSource.contains("MAF (petrol") && !sSpark.fuelSource.contains("unknown") && !sSpark.fuelSource.contains("diesel")
+                    && sSpark.estimatedFuelLiters > 0.25 && sSpark.estimatedFuelLiters < 0.30
+                    : "Spark GDI used wrong fuel math: " + sSpark.fuelSource + " L=" + sSpark.estimatedFuelLiters;
+            assert sDiesel.fuelSource.contains("MAF (diesel")
+                    && sDiesel.estimatedFuelLiters > 0.14 && sDiesel.estimatedFuelLiters < 0.18
+                    : "Diesel compression failed: " + sDiesel.fuelSource + " L=" + sDiesel.estimatedFuelLiters;
+            assert sUnk.fuelSource.contains("unknown") && sUnk.fuelSource.contains("assumed")
+                    : "Unknown fuel type must disclose assumption: " + sUnk.fuelSource;
+        }
+
+        // 30j (#106). Per-interval fuel integration: ECU 01 5E -> MAF fallback -> ECU 01 5E -> 0.0 L/h decel cut (NOT replaced by MAF!) -> complete dropout
+        {
+            TripRecorder r106 = new TripRecorder(t0, "2026-12-28 12:40:00 +0000", InspectionReport.APP_VERSION);
+            r106.setMetadata("ELM327", "Test", "", "0D 10 5E", TripRecorder.FuelType.DIESEL, false);
+            List<VehicleCheck.TelemetryItem> ecuRate6 = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel", false));
+            List<VehicleCheck.TelemetryItem> mafOnly = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Air mass flow", "18.25 g/s", "Air & Turbo", false));
+            List<VehicleCheck.TelemetryItem> decelCut = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "0.00 L/h", "Fuel", false),
+                    new VehicleCheck.TelemetryItem("Air mass flow", "18.25 g/s", "Air & Turbo", false));
+            // Anchor at t=0
+            r106.record(t0, "t0", ecuRate6, null);
+            // Phase 1 (6 x 10s = 60s): ECU fuel rate 6.00 L/h => 0.100 L
+            for (int i = 1; i <= 6; i++) r106.record(t0 + i * 10_000L, "p1_" + i, ecuRate6, null);
+            // Phase 2 (6 x 10s = 60s): ECU fuel rate drops out, MAF = 18.25 g/s (diesel: 18.25*60 / (22*835) = 0.0596 L)
+            for (int i = 7; i <= 12; i++) r106.record(t0 + i * 10_000L, "p2_" + i, mafOnly, null);
+            // Phase 3 (6 x 10s = 60s): Decel fuel cut — ECU fuel rate explicitly 0.00 L/h with MAF still 18.25 g/s -> MUST use 0.00 L/h (NOT MAF!)
+            for (int i = 13; i <= 18; i++) r106.record(t0 + i * 10_000L, "p3_" + i, decelCut, null);
+            TripRecorder.TripSummary s106 = r106.buildSummary("Done", t0 + 180_000L, "end");
+            // Total expected: 0.100 + 0.0596 + 0.000 = 0.1596 L
+            assert s106.estimatedFuelLiters > 0.15 && s106.estimatedFuelLiters < 0.17
+                    : "Per-interval mixed fuel wrong: " + s106.estimatedFuelLiters;
+            assert s106.fuelSource.contains("Mixed") : "Expected Mixed fuel source, got: " + s106.fuelSource;
+
+            // Partial coverage (<50% of moving time has fuel data) must withhold misleading avgFuelL100Km
+            TripRecorder rPartial = new TripRecorder(t0, "2026-12-28 12:45:00 +0000", InspectionReport.APP_VERSION);
+            rPartial.record(t0, "t0", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel", false)), null);
+            rPartial.record(t0 + 10_000L, "t1", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel", false)), null);
+            for (int i = 2; i <= 10; i++) {
+                rPartial.record(t0 + i * 10_000L, "t" + i, Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false)), null);
+            }
+            TripRecorder.TripSummary sPartial = rPartial.buildSummary("Done", t0 + 100_000L, "end");
+            assert sPartial.fuelCoveragePct < 50 && sPartial.avgFuelL100Km == 0.0
+                    : "Partial fuel coverage should withhold avgFuelL100Km: cov=" + sPartial.fuelCoveragePct + " avg=" + sPartial.avgFuelL100Km;
+        }
+
+        // 30k (#107, #119, #122). Fuel rail (01 23) + Catalyst B1S1 (01 3C) + Catalyst B1S2 (01 3E) via serial path ->
+        //                        vault round-trip -> PDF has all 3 charts distinctly + sequential sections + NO duplicate VIN + GPX has both DPF tags!
+        File dir107 = java.nio.file.Files.createTempDirectory("dc-107").toFile();
+        try {
+            // 0100=00080001 (0D speed, 20 next), 0120=20000014 (23 rail = bit3=0x20000000, 3C cat1 = bit28=0x00000010, 3E cat2 = bit30=0x00000004)
+            String dpfInit = "ELM327 v1.5>OBDII>AUTO>14.0V>OK>OK>OK>OK>OK>OK>6>"
+                    + "7E806410000080001>"
+                    + "7E806412020000014>";
+            final long[] clk107 = {t0};
+            final int[] step107 = {0};
+            StringBuilder sb107 = new StringBuilder(dpfInit);
+            // 4 cycles spaced 5s apart so slow PIDs (23, 3C, 3E) poll every cycle!
+            // 23: rail 45000 kPa -> 4500 (0x1194); 3C: 320.0°C -> (320+40)*10=3600 (0x0E10); 3E: 305.0°C -> 3450 (0x0D7A)
+            String[] railHex = {"1194", "1770", "1F40", "1388"};
+            String[] c1Hex = {"0E10", "1388", "1770", "1194"};
+            String[] c2Hex = {"0D7A", "12C0", "16A8", "10CC"};
+            for (int i = 0; i < 4; i++) {
+                sb107.append("14.0V>7E803410D50>7E8044123").append(railHex[i])
+                     .append(">7E804413C").append(c1Hex[i])
+                     .append(">7E804413E").append(c2Hex[i]).append(">");
+            }
+            VehicleCheck vc107 = new VehicleCheck(new ByteArrayInputStream(sb107.toString().getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), s -> {}, () -> false, null, ms -> {
+                step107[0]++;
+                clk107[0] += 5000L;
+            });
+            vc107.setClock(() -> clk107[0]);
+            // #119: profileKey already contains the masked VIN!
+            vc107.setTripProfile("8637A644 · JMBXNGA6W12******", "JMBXNGA6W12******");
+            vc107.setGpsProvider(() -> new TripRecorder.GpsFix(
+                    clk107[0], 59.330 + step107[0] * 0.002, 18.068 + step107[0] * 0.002, 25.0, true, 80.0, true, 0f, false, 4f, true, "gps"));
+            vc107.run(Mode.TRIP_RECORD);
+            TripRecorder.TripSummary orig107 = vc107.lastTripSummary();
+            assert orig107 != null && orig107.totalSamples == 4;
+            File saved107 = TripRecorder.saveToDirectory(dir107, orig107);
+            TripRecorder.TripSummary sum107 = TripRecorder.loadFromFile(saved107);
+            assert sum107 != null && sum107.samples.size() == 4;
+
+            // PDF must contain Fuel Rail + Catalyst B1S1 + Catalyst B1S2 charts, sequential sections, and NO duplicate VIN
+            byte[] pdf107 = TripReport.pdfBytes(sum107);
+            assertValidPdf(pdf107, 1);
+            assertPdfBodyWithinBounds(pdf107);
+            String pdfText107 = extractPdfText(pdf107);
+            assert pdfText107.contains("Fuel rail")
+                    && pdfText107.contains("Catalyst / DPF temp")
+                    && pdfText107.contains("Catalyst / DPF temp, B1S2") : "Missing PDF charts (#107): " + pdfText107;
+            // #119: masked VIN must appear at most once in vehicleHeaderLabel (no "JMBXNGA6W12****** (JMBXNGA6W12******)")
+            assert !sum107.vehicleHeaderLabel().contains("JMBXNGA6W12****** (JMBXNGA6W12******)") : sum107.vehicleHeaderLabel();
+            assert !pdfText107.contains("JMBXNGA6W12****** (JMBXNGA6W12******)");
+            String html107 = new String(TripReport.htmlBytes(sum107), StandardCharsets.UTF_8);
+            assert !html107.contains("JMBXNGA6W12****** (JMBXNGA6W12******)");
+            String md107 = new String(TripReport.markdownBytes(sum107), StandardCharsets.UTF_8);
+            assert !md107.contains("JMBXNGA6W12****** (JMBXNGA6W12******)");
+
+            // #107: GPX must emit all 4 B1S1 <dc:dpf_temp_c> AND B1S2 <dc:dpf_temp_s2_c> readings!
+            String gpx107 = new String(TripReport.gpxBytes(sum107), StandardCharsets.UTF_8);
+            int dpf1Count = gpx107.split("<dc:dpf_temp_c>").length - 1;
+            int dpf2Count = gpx107.split("<dc:dpf_temp_s2_c>").length - 1;
+            assert dpf1Count == 4 && dpf2Count == 4 : "Expected 4 B1S1 & 4 B1S2 GPX tags, got " + dpf1Count + "/" + dpf2Count;
+
+            // #122: PDF section numbering must be strictly sequential:
+            //   - With alerts (sum107 has 1 DPF regen alert): 1., 2., 3., 4. Threshold Alert Events (1), 5. Complete All-Sensor Readings
+            assert pdfText107.contains("1. Trip Summary & Analytics")
+                    && pdfText107.contains("2. GPS Route Heatmaps")
+                    && pdfText107.contains("3. Driving Breakdown & Telemetry Charts")
+                    && pdfText107.contains("4. Threshold Alert Events (1)")
+                    && pdfText107.contains("5. Complete All-Sensor Readings") : "Section numbering mismatch (with alerts): " + pdfText107;
+            //   - Without alerts & without GPS (no-alert OBD-only): 1., 2., 3. Complete All-Sensor Readings (no gaps!)
+            TripRecorder noAlertRec = new TripRecorder(t0, "2026-12-28 12:55:00 +0000", InspectionReport.APP_VERSION);
+            noAlertRec.record(t0, "t0", Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "Engine", false)), null);
+            noAlertRec.record(t0 + 5000L, "t1", Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false)), null);
+            String noAlertPdfText = extractPdfText(TripReport.pdfBytes(noAlertRec.buildSummary("Done", t0 + 5000L, "end")));
+            assert noAlertPdfText.contains("1. Trip Summary & Analytics")
+                    && noAlertPdfText.contains("2. Driving Breakdown & Telemetry Charts")
+                    && noAlertPdfText.contains("3. Complete All-Sensor Readings")
+                    && !noAlertPdfText.contains("4. ") && !noAlertPdfText.contains("5. ") : "Section numbering skipped (no GPS, no alerts): " + noAlertPdfText;
+            // And when alerts > 0 (tripSum has 1 alert + GPS), sections are 1., 2., 3., 4., 5.
+            assert tripPdfText.contains("4. Threshold Alert Events (1)")
+                    && tripPdfText.contains("5. Complete All-Sensor Readings") : tripPdfText;
+        } finally {
+            File[] rem = dir107.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            dir107.delete();
+        }
+
+        // 30l (#108, #112, #120). HTML privacy-first OSM opt-in, time-based hover lookup, and peak marker including gpsPts[0]
+        {
+            assert tripHtml.contains("osmMode = false;")
+                    && tripHtml.contains("tile.openstreetmap.org")
+                    && tripHtml.contains("Offline vector map by default (zero external requests)")
+                    && tripHtml.contains("function nearestIdxByTime(")
+                    && tripHtml.contains("const v0=gpsPts[0].p.v[activeMetric];")
+                    : "Missing HTML fixes (#108, #112, #120)";
+        }
+
+        // 30m (#113). Compacted trip CSV preserves original sample indices before & after .dctrip reload + marks thinned + #DCTRIP-1 backwards compat
+        File dir113 = java.nio.file.Files.createTempDirectory("dc-113").toFile();
+        try {
+            TripRecorder r113 = new TripRecorder(t0, "2026-12-28 13:00:00 +0000", InspectionReport.APP_VERSION);
+            for (int i = 0; i < 12_050; i++) {
+                r113.record(t0 + i * 250L, "t" + i,
+                        Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", (40 + (i % 60)) + " km/h", "Engine", false)), null);
+            }
+            TripRecorder.TripSummary s113 = r113.buildSummary("Done", t0 + 12_050L * 250L, "end");
+            assert s113.compacted && s113.totalSamples == 12_050 && s113.samples.size() <= TripRecorder.MAX_RETAINED_SAMPLES;
+            String csvBefore = new String(TripReport.csvBytes(s113), StandardCharsets.UTF_8);
+            File f113 = TripRecorder.saveToDirectory(dir113, s113);
+            TripRecorder.TripSummary s113Reload = TripRecorder.loadFromFile(f113);
+            assert s113Reload != null && s113Reload.compacted && s113Reload.samples.size() == s113.samples.size();
+            String csvAfter = new String(TripReport.csvBytes(s113Reload), StandardCharsets.UTF_8);
+            assert csvBefore.equals(csvAfter) : "CSV sample indices changed after .dctrip reload (#113)";
+            assert csvBefore.contains(",sampling,alerts\n") && csvBefore.contains("thinned (");
+            // Verify last sample row preserves original 1-based sample index 12050 (not compacted count!)
+            assert csvAfter.contains("\n12050,") : "Original sample index 12050 not preserved in CSV";
+
+            // Legacy #DCTRIP-1 file still loads cleanly
+            String legacyV1 = "#DCTRIP-1\n"
+                    + "version\t1.4.0\nprofileKey\tLegacy Car\nstartedMs\t" + t0 + "\nendedMs\t" + (t0 + 5000L) + "\n"
+                    + "startedIso\t2026-12-28 13:00:00 +0000\nendedIso\t2026-12-28 13:00:05 +0000\n"
+                    + "totalSamples\t2\n#CHANNELS\nVehicle speed\tkm/h\t2\t40\t60\t100\t60\n#ALERTS\n#SAMPLES\n"
+                    + "0\t2026-12-28 13:00:00 +0000\t\t\t\t\t\t\t40.0\n"
+                    + "5000\t2026-12-28 13:00:05 +0000\t\t\t\t\t\t\t60.0\n";
+            File v1File = new File(dir113, "legacy-v1.dctrip");
+            java.nio.file.Files.write(v1File.toPath(), legacyV1.getBytes(StandardCharsets.UTF_8));
+            TripRecorder.TripSummary v1Loaded = TripRecorder.loadFromFile(v1File);
+            assert v1Loaded != null && v1Loaded.samples.size() == 2 && !v1Loaded.truncated : "Legacy #DCTRIP-1 load failed";
+        } finally {
+            File[] rem = dir113.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            dir113.delete();
+        }
+
+        // 30n (#114). Export cache rejects & deletes truncated 64-byte files & mismatched request codes across all 6 cache files
+        File dir114 = java.nio.file.Files.createTempDirectory("dc-cache-114").toFile();
+        try {
+            byte[] validPayload = "COMPLETE_PAYLOAD_1234567890_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_END".getBytes(StandardCharsets.UTF_8);
+            assert RetainedDiagnostics.writePendingPdf(dir114, validPayload, 101);
+            assert Arrays.equals(RetainedDiagnostics.readPendingPdf(dir114, 101), validPayload);
+            // Request code mismatch rejected!
+            assert RetainedDiagnostics.readPendingPdf(dir114, 999) == null : "Mismatched request code accepted";
+
+            // Truncate each of the 6 cache files to 64 bytes -> readPending* MUST return null and delete the file!
+            String[] cacheFiles = {
+                    RetainedDiagnostics.PENDING_PDF_FILE, RetainedDiagnostics.PENDING_HTML_FILE,
+                    RetainedDiagnostics.PENDING_MD_FILE, RetainedDiagnostics.PENDING_GPX_FILE,
+                    RetainedDiagnostics.PENDING_CSV_FILE, RetainedDiagnostics.PENDING_UNAPPLIED_CUF_FILE
+            };
+            byte[] fullPdfPayload = new byte[200];
+            Arrays.fill(fullPdfPayload, (byte) 'X');
+            RetainedDiagnostics.writePendingPdf(dir114, fullPdfPayload, 101);
+            RetainedDiagnostics.writePendingHtml(dir114, fullPdfPayload, 102);
+            RetainedDiagnostics.writePendingMarkdown(dir114, fullPdfPayload, 103);
+            RetainedDiagnostics.writePendingGpx(dir114, fullPdfPayload, 104);
+            RetainedDiagnostics.writePendingCsv(dir114, fullPdfPayload, 105);
+            RetainedDiagnostics.writePendingUnappliedCuf(dir114, fullPdfPayload, 106);
+            for (String cf : cacheFiles) {
+                File f = new File(dir114, cf);
+                byte[] orig = java.nio.file.Files.readAllBytes(f.toPath());
+                java.nio.file.Files.write(f.toPath(), Arrays.copyOf(orig, 64));
+            }
+            assert RetainedDiagnostics.readPendingPdf(dir114, 101) == null && !new File(dir114, RetainedDiagnostics.PENDING_PDF_FILE).exists();
+            assert RetainedDiagnostics.readPendingHtml(dir114, 102) == null && !new File(dir114, RetainedDiagnostics.PENDING_HTML_FILE).exists();
+            assert RetainedDiagnostics.readPendingMarkdown(dir114, 103) == null && !new File(dir114, RetainedDiagnostics.PENDING_MD_FILE).exists();
+            assert RetainedDiagnostics.readPendingGpx(dir114, 104) == null && !new File(dir114, RetainedDiagnostics.PENDING_GPX_FILE).exists();
+            assert RetainedDiagnostics.readPendingCsv(dir114, 105) == null && !new File(dir114, RetainedDiagnostics.PENDING_CSV_FILE).exists();
+            assert RetainedDiagnostics.readPendingUnappliedCuf(dir114, 106) == null && !new File(dir114, RetainedDiagnostics.PENDING_UNAPPLIED_CUF_FILE).exists();
+        } finally {
+            File[] rem = dir114.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            dir114.delete();
+        }
+
+        // 30o (#116). PDF drawRouteHeatmap scale bar printed distance must match drawn bar width proportionally (not >2x overstated!)
+        {
+            List<double[]> pts116 = Arrays.asList(
+                    new double[]{59.330, 18.000, 50.0},
+                    new double[]{59.330, 18.040, 90.0});
+            PdfReportWriter pw116 = new PdfReportWriter();
+            pw116.drawRouteHeatmap("Speed", pts116, 50.0, 90.0, "km/h", null);
+            byte[] pdf116 = pw116.build("Scale Bar Test");
+            String raw116 = new String(pdf116, StandardCharsets.ISO_8859_1);
+            // Match the 1.20 w scale bar horizontal line followed by scale label "(~... m)" or "(~... km)"
+            java.util.regex.Matcher sm = java.util.regex.Pattern.compile(
+                    "1\\.20 w [0-9.]+ [0-9.]+ [0-9.]+ RG ([0-9.]+) ([0-9.]+) m ([0-9.]+) ([0-9.]+) l S.*?Td \\((~[^)]+)\\) Tj",
+                    java.util.regex.Pattern.DOTALL).matcher(raw116);
+            assert sm.find() : "Scale bar not found in PDF stream";
+            double barW = Double.parseDouble(sm.group(3)) - Double.parseDouble(sm.group(1));
+            String label = sm.group(5).replace("~", "").trim();
+            double labelMeters = label.endsWith(" km")
+                    ? Double.parseDouble(label.replace(" km", "").trim()) * 1000.0
+                    : Double.parseDouble(label.replace(" m", "").trim());
+            double expectedWidthMeters = 0.04 * Math.cos(Math.toRadians(59.330)) * 111320.0;
+            double plotW = PdfReportWriter.CONTENT_W - 32f;
+            double actualMetersAtBarW = expectedWidthMeters * (barW / plotW);
+            double ratio = labelMeters / actualMetersAtBarW;
+            assert ratio > 0.90 && ratio < 1.10 : "Scale bar inaccurate (#116): label=" + label
+                    + " barW=" + barW + "pt expected=" + actualMetersAtBarW + "m ratio=" + ratio;
+        }
+
+        // 30p (#111). Concurrent TripSessionHost lock stress test (isRunning + start/stop + completion)
+        File dir111 = java.nio.file.Files.createTempDirectory("dc-lock-111").toFile();
+        try {
+            TripSessionHost host111 = new TripSessionHost();
+            final java.util.concurrent.atomic.AtomicBoolean readerFailed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicBoolean stopReader = new java.util.concurrent.atomic.AtomicBoolean(false);
+            Thread reader = new Thread(() -> {
+                while (!stopReader.get()) {
+                    try {
+                        host111.isRunning();
+                        host111.latestSummaryText();
+                        host111.latestLiveState();
+                    } catch (Throwable t) {
+                        readerFailed.set(true);
+                    }
+                }
+            });
+            reader.start();
+            for (int iter = 0; iter < 10; iter++) {
+                final java.util.concurrent.CountDownLatch l = new java.util.concurrent.CountDownLatch(1);
+                assert host111.start(new WriteSessionHost.Transport() {
+                    @Override public void connect() {}
+                    @Override public InputStream input() { return new ByteArrayInputStream(dropStream.getBytes(StandardCharsets.US_ASCII)); }
+                    @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                    @Override public void settle(InputStream in) {}
+                    @Override public void close() {}
+                }, dir111, "Car", "", new TripSessionHost.Listener() {
+                    @Override public void onTripStatus(String text) {}
+                    @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                    @Override public void onTripCompleted(TripSessionHost.Completion c) { l.countDown(); }
+                });
+                assert l.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert !host111.isRunning();
+            }
+            stopReader.set(true);
+            reader.join(2000L);
+            assert !readerFailed.get();
+        } finally {
+            File[] rem = dir111.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            dir111.delete();
+        }
     }
 
     /**

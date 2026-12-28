@@ -313,6 +313,281 @@ final class PdfReportWriter {
         if (y < MARGIN_BOTTOM) newPage();
     }
 
+    /**
+     * Draws a color-graded vector GPS route heatmap inside an A4 bordered map frame
+     * with Start (A), Finish (B), optional alert pins, North indicator, scale bar, and color legend.
+     * Each entry in pts is {lat, lon, metricVal}.
+     */
+    void drawRouteHeatmap(String title, List<double[]> pts, double minVal, double maxVal,
+                          String unit, List<double[]> alertPins) {
+        if (pts == null || pts.size() < 2) return;
+        float boxH = 220f;
+        ensureSpace(boxH + 28f);
+        drawSubHeader(title);
+
+        float bottomY = y - boxH;
+        fillRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.965f, 0.980f, 0.985f);
+        strokeRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.78f, 0.85f, 0.88f, 0.8f);
+
+        // Compute bounding box with cosine-latitude correction
+        double minLat = Double.POSITIVE_INFINITY, maxLat = Double.NEGATIVE_INFINITY;
+        double minLon = Double.POSITIVE_INFINITY, maxLon = Double.NEGATIVE_INFINITY;
+        for (double[] p : pts) {
+            if (p[0] < minLat) minLat = p[0];
+            if (p[0] > maxLat) maxLat = p[0];
+            if (p[1] < minLon) minLon = p[1];
+            if (p[1] > maxLon) maxLon = p[1];
+        }
+        double midLat = (minLat + maxLat) * 0.5;
+        double cosLat = Math.max(0.2, Math.cos(Math.toRadians(midLat)));
+        double spanLat = Math.max(0.0005, maxLat - minLat);
+        double spanLonCorr = Math.max(0.0005, (maxLon - minLon) * cosLat);
+
+        float padL = 16f, padR = 16f, padT = 16f, padB = 34f;
+        float plotW = CONTENT_W - padL - padR;
+        float plotH = boxH - padT - padB;
+        double scale = Math.min(plotW / spanLonCorr, plotH / spanLat);
+        double drawW = spanLonCorr * scale;
+        double drawH = spanLat * scale;
+        float offX = MARGIN_X + padL + (float) ((plotW - drawW) * 0.5);
+        float offY = bottomY + padB + (float) ((plotH - drawH) * 0.5);
+
+        // Subtle grid lines inside map frame
+        for (int g = 1; g <= 3; g++) {
+            float gx = MARGIN_X + (CONTENT_W * g / 4f);
+            float gy = bottomY + padB + (plotH * g / 4f);
+            drawLine(gx, bottomY + padB, gx, y - 4f, 0.90f, 0.93f, 0.94f, 0.4f);
+            drawLine(MARGIN_X + 4f, gy, MARGIN_X + CONTENT_W - 4f, gy, 0.90f, 0.93f, 0.94f, 0.4f);
+        }
+
+        // Downsample to <= 500 segments for crisp compact vector PDF
+        int step = Math.max(1, pts.size() / 500);
+        double valSpan = Math.max(1e-6, maxVal - minVal);
+        float prevX = 0f, prevY = 0f;
+        boolean hasPrev = false;
+        for (int i = 0; i < pts.size(); i += step) {
+            double[] p = pts.get(i);
+            float px = offX + (float) (((p[1] - minLon) * cosLat) * scale);
+            float py = offY + (float) ((p[0] - minLat) * scale);
+            if (hasPrev) {
+                float t = (float) Math.max(0.0, Math.min(1.0, (p[2] - minVal) / valSpan));
+                float[] rgb = heatColor(t);
+                cur.append(String.format(Locale.ROOT, "q 2.40 w 1 J %.3f %.3f %.3f RG %.2f %.2f m %.2f %.2f l S Q\n",
+                        rgb[0], rgb[1], rgb[2], prevX, prevY, px, py));
+            }
+            prevX = px;
+            prevY = py;
+            hasPrev = true;
+        }
+        // Ensure last point connects
+        double[] lastPt = pts.get(pts.size() - 1);
+        float lastX = offX + (float) (((lastPt[1] - minLon) * cosLat) * scale);
+        float lastY = offY + (float) ((lastPt[0] - minLat) * scale);
+        if (hasPrev && (Math.abs(lastX - prevX) > 0.2f || Math.abs(lastY - prevY) > 0.2f)) {
+            float t = (float) Math.max(0.0, Math.min(1.0, (lastPt[2] - minVal) / valSpan));
+            float[] rgb = heatColor(t);
+            cur.append(String.format(Locale.ROOT, "q 2.40 w 1 J %.3f %.3f %.3f RG %.2f %.2f m %.2f %.2f l S Q\n",
+                    rgb[0], rgb[1], rgb[2], prevX, prevY, lastX, lastY));
+        }
+
+        // Alert pins (small amber/red squares)
+        if (alertPins != null) {
+            int maxPins = Math.min(alertPins.size(), 30);
+            for (int i = 0; i < maxPins; i++) {
+                double[] ap = alertPins.get(i);
+                float ax = offX + (float) (((ap[1] - minLon) * cosLat) * scale);
+                float ay = offY + (float) ((ap[0] - minLat) * scale);
+                if (ax >= MARGIN_X + 4f && ax <= MARGIN_X + CONTENT_W - 4f && ay >= bottomY + padB && ay <= y - 4f) {
+                    fillRect(ax - 2.5f, ay - 2.5f, 5f, 5f, 0.78f, 0.14f, 0.14f);
+                }
+            }
+        }
+
+        // Start (A, green) & End (B, crimson) markers
+        double[] firstPt = pts.get(0);
+        float startX = offX + (float) (((firstPt[1] - minLon) * cosLat) * scale);
+        float startY = offY + (float) ((firstPt[0] - minLat) * scale);
+        fillRect(startX - 5f, startY - 5f, 10f, 10f, 0.05f, 0.45f, 0.30f);
+        drawText(startX - 2.6f, startY - 2.6f, "F2", 7.2f, 1f, 1f, 1f, "A");
+        fillRect(lastX - 5f, lastY - 5f, 10f, 10f, 0.68f, 0.12f, 0.12f);
+        drawText(lastX - 2.6f, lastY - 2.6f, "F2", 7.2f, 1f, 1f, 1f, "B");
+
+        // North indicator (top-right inside frame)
+        float nx = MARGIN_X + CONTENT_W - 18f;
+        float ny = y - 16f;
+        drawText(nx - 2.5f, ny, "F2", 8f, 0.25f, 0.35f, 0.40f, "N");
+        drawLine(nx, ny - 10f, nx, ny - 2f, 0.25f, 0.35f, 0.40f, 0.9f);
+
+        // Legend bar + scale info in bottom strip
+        float legY = bottomY + 10f;
+        float legX = MARGIN_X + 12f;
+        float legW = 140f;
+        int swatches = 20;
+        float sw = legW / swatches;
+        for (int s = 0; s < swatches; s++) {
+            float[] rgb = heatColor((float) s / (swatches - 1));
+            fillRect(legX + s * sw, legY, sw + 0.4f, 6f, rgb[0], rgb[1], rgb[2]);
+        }
+        String u = (unit == null || unit.isEmpty()) ? "" : (" " + unit);
+        drawText(legX, legY + 9f, "F1", 7.5f, 0.25f, 0.35f, 0.40f,
+                String.format(Locale.ROOT, "%.1f%s", minVal, u));
+        drawText(legX + legW - 34f, legY + 9f, "F1", 7.5f, 0.25f, 0.35f, 0.40f,
+                String.format(Locale.ROOT, "%.1f%s", maxVal, u));
+
+        // Proportionally accurate metric scale bar on bottom-right (#116)
+        double widthMeters = (plotW / scale) * 111320.0;
+        double targetMeters = widthMeters * 0.14;
+        double[] niceSteps = {5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 50000, 100000};
+        double barMeters = niceSteps[0];
+        for (double cand : niceSteps) {
+            if (cand <= targetMeters * 1.45) barMeters = cand;
+            else break;
+        }
+        float barW = (float) (plotW * (barMeters / Math.max(1.0, widthMeters)));
+        if (barW < 24f) {
+            barW = 24f;
+            barMeters = widthMeters * (barW / plotW);
+        } else if (barW > 90f) {
+            barW = 90f;
+            barMeters = widthMeters * (barW / plotW);
+        }
+        String scaleTxt = barMeters >= 1000.0
+                ? String.format(Locale.ROOT, "~%.1f km", barMeters / 1000.0)
+                : String.format(Locale.ROOT, "~%.0f m", barMeters);
+        float txtW = measureTextPt(scaleTxt, 7.5f, "F1");
+        float sbX = MARGIN_X + CONTENT_W - 12f - txtW - 6f - barW;
+        drawLine(sbX, legY + 3f, sbX + barW, legY + 3f, 0.20f, 0.30f, 0.35f, 1.2f);
+        drawLine(sbX, legY, sbX, legY + 6f, 0.20f, 0.30f, 0.35f, 1.0f);
+        drawLine(sbX + barW, legY, sbX + barW, legY + 6f, 0.20f, 0.30f, 0.35f, 1.0f);
+        drawText(sbX + barW + 6f, legY + 1f, "F1", 7.5f, 0.25f, 0.35f, 0.40f, scaleTxt);
+        drawText(MARGIN_X + 168f, legY + 2f, "F1", 7.5f, 0.35f, 0.43f, 0.48f, "A=Start   B=Finish");
+
+        y = bottomY - 10f;
+    }
+
+    /**
+     * Draws a crisp vector time-series line chart inside an A4 frame.
+     * Each entry in series is {elapsedSec, value}.
+     */
+    void drawLineChart(String title, String unit, List<double[]> series, double durationSec,
+                       float r, float g, float b, String statsText) {
+        if (series == null || series.size() < 2) return;
+        float boxH = 112f;
+        ensureSpace(boxH + 22f);
+
+        float bottomY = y - boxH;
+        fillRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.985f, 0.992f, 0.995f);
+        strokeRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.82f, 0.88f, 0.90f, 0.7f);
+
+        drawText(MARGIN_X + 8f, y - 12f, "F2", 8.8f, 0.08f, 0.22f, 0.26f, title);
+        if (statsText != null && !statsText.isEmpty()) {
+            float stW = measureTextPt(statsText, 7.8f, "F1");
+            drawText(Math.max(MARGIN_X + 180f, MARGIN_X + CONTENT_W - stW - 8f), y - 12f,
+                    "F1", 7.8f, 0.32f, 0.41f, 0.46f, statsText);
+        }
+
+        double minV = Double.POSITIVE_INFINITY, maxV = Double.NEGATIVE_INFINITY;
+        double maxT = Math.max(1.0, durationSec);
+        for (double[] pt : series) {
+            if (pt[1] < minV) minV = pt[1];
+            if (pt[1] > maxV) maxV = pt[1];
+            if (pt[0] > maxT) maxT = pt[0];
+        }
+        if (Math.abs(maxV - minV) < 1e-4) {
+            minV -= 1.0;
+            maxV += 1.0;
+        }
+
+        float plotX = MARGIN_X + 44f;
+        float plotY = bottomY + 18f;
+        float plotW = CONTENT_W - 54f;
+        float plotH = boxH - 36f;
+
+        // Horizontal gridlines & Y-axis ticks (min, mid, max)
+        for (int gi = 0; gi <= 2; gi++) {
+            float gy = plotY + (plotH * gi / 2f);
+            drawLine(plotX, gy, plotX + plotW, gy, 0.88f, 0.92f, 0.94f, 0.5f);
+            double vTick = minV + ((maxV - minV) * gi / 2.0);
+            String lbl = Math.abs(vTick) >= 100 ? String.format(Locale.ROOT, "%.0f", vTick)
+                    : String.format(Locale.ROOT, "%.1f", vTick);
+            drawText(MARGIN_X + 6f, gy - 2.5f, "F1", 7.2f, 0.35f, 0.44f, 0.49f, lbl);
+        }
+
+        // X-axis labels (0, mid, end)
+        drawText(plotX, bottomY + 6f, "F1", 7.2f, 0.38f, 0.46f, 0.50f, "0m");
+        drawText(plotX + plotW * 0.47f, bottomY + 6f, "F1", 7.2f, 0.38f, 0.46f, 0.50f,
+                TripRecorder.formatDuration((long) (maxT * 500.0)));
+        String endLbl = TripRecorder.formatDuration((long) (maxT * 1000.0));
+        float endW = measureTextPt(endLbl, 7.2f, "F1");
+        drawText(plotX + plotW - endW, bottomY + 6f, "F1", 7.2f, 0.38f, 0.46f, 0.50f, endLbl);
+
+        // Vector polyline (downsampled to <= 450 points)
+        int step = Math.max(1, series.size() / 450);
+        StringBuilder path = new StringBuilder();
+        boolean first = true;
+        for (int i = 0; i < series.size(); i += step) {
+            double[] pt = series.get(i);
+            float px = plotX + (float) ((pt[0] / maxT) * plotW);
+            float py = plotY + (float) (((pt[1] - minV) / (maxV - minV)) * plotH);
+            path.append(String.format(Locale.ROOT, "%.2f %.2f %s ", px, py, first ? "m" : "l"));
+            first = false;
+        }
+        double[] last = series.get(series.size() - 1);
+        float lx = plotX + (float) ((last[0] / maxT) * plotW);
+        float ly = plotY + (float) (((last[1] - minV) / (maxV - minV)) * plotH);
+        path.append(String.format(Locale.ROOT, "%.2f %.2f l", lx, ly));
+        cur.append(String.format(Locale.ROOT, "q 1.35 w 1 J %.3f %.3f %.3f RG %s S Q\n", r, g, b, path));
+
+        y = bottomY - 8f;
+    }
+
+    /**
+     * Draws a compact horizontal distribution bar list (e.g. Speed zones or RPM bands).
+     */
+    void drawHorizontalBars(String title, String[] labels, long[] valuesMs, float[][] colors) {
+        long total = 0L;
+        for (long v : valuesMs) total += Math.max(0L, v);
+        if (total <= 0L) return;
+        float rowH = 16f;
+        float needed = 20f + labels.length * rowH + 8f;
+        ensureSpace(needed);
+        drawSubHeader(title);
+
+        float labelW = 130f;
+        float pctW = 95f;
+        float barW = CONTENT_W - labelW - pctW - 12f;
+        for (int i = 0; i < labels.length; i++) {
+            float pct = (float) Math.max(0L, valuesMs[i]) / (float) total;
+            float barY = y - 11f;
+            drawText(MARGIN_X + 4f, barY, "F1", 8.4f, 0.14f, 0.24f, 0.28f, labels[i]);
+            fillRect(MARGIN_X + labelW, barY - 1f, barW, 8f, 0.92f, 0.95f, 0.96f);
+            float fillW = Math.max(pct > 0.005f ? 2f : 0f, barW * pct);
+            float[] c = (colors != null && i < colors.length) ? colors[i] : new float[]{0.06f, 0.45f, 0.42f};
+            if (fillW > 0f) {
+                fillRect(MARGIN_X + labelW, barY - 1f, fillW, 8f, c[0], c[1], c[2]);
+            }
+            String rightTxt = String.format(Locale.ROOT, "%.0f%% (%s)", pct * 100f, TripRecorder.formatDuration(valuesMs[i]));
+            drawText(MARGIN_X + labelW + barW + 8f, barY, "F1", 8.0f, 0.30f, 0.39f, 0.44f, rightTxt);
+            y -= rowH;
+        }
+        y -= 6f;
+    }
+
+    /** Maps normalized heat value t in [0..1] to blue -> teal/green -> amber -> crimson RGB floats. */
+    static float[] heatColor(float t) {
+        float c = Math.max(0f, Math.min(1f, t));
+        if (c < 0.33f) {
+            float u = c / 0.33f;
+            return new float[]{0.12f * (1f - u) + 0.06f * u, 0.44f * (1f - u) + 0.62f * u, 0.85f * (1f - u) + 0.42f * u};
+        } else if (c < 0.67f) {
+            float u = (c - 0.33f) / 0.34f;
+            return new float[]{0.06f * (1f - u) + 0.92f * u, 0.62f * (1f - u) + 0.60f * u, 0.42f * (1f - u) + 0.08f * u};
+        } else {
+            float u = (c - 0.67f) / 0.33f;
+            return new float[]{0.92f * (1f - u) + 0.82f * u, 0.60f * (1f - u) + 0.14f * u, 0.08f * (1f - u) + 0.14f * u};
+        }
+    }
+
     byte[] build(String footerLeft) {
         int pageCount = pages.size();
         for (int i = 0; i < pageCount; i++) {

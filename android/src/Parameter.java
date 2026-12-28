@@ -28,7 +28,13 @@ enum Parameter {
     PEDAL_E(0x4A, 1, "Pedal position E"),
     ACTUATOR(0x4C, 1, "Commanded throttle"),
     TIME_MIL(0x4D, 2, "Run time with engine light on"),
-    TIME_CLEAR(0x4E, 2, "Time since codes cleared");
+    TIME_CLEAR(0x4E, 2, "Time since codes cleared"),
+    TIMING_ADV(0x0E, 1, "Timing advance"),
+    FUEL_LEVEL(0x2F, 1, "Fuel tank level"),
+    CATALYST_S2(0x3E, 2, "Catalyst / DPF temp, B1S2"),
+    AMBIENT_TEMP(0x46, 1, "Ambient air temp"),
+    OIL_TEMP(0x5C, 1, "Engine oil temp"),
+    FUEL_RATE(0x5E, 2, "Engine fuel rate");
 
     final int pid, size;
     final String label, query;
@@ -50,14 +56,15 @@ enum Parameter {
         switch (this) {
             case MODULE: return format("%.3f V", raw / 1000.0);
             case RPM: return (raw % 4 == 0 ? Integer.toString(raw / 4) : Double.toString(raw / 4.0)) + " rpm";
-            case COOLANT: case INTAKE_TEMP: return (raw - 40) + " °C";
+            case COOLANT: case INTAKE_TEMP: case AMBIENT_TEMP: case OIL_TEMP: return (raw - 40) + " °C";
             case SPEED: return raw + " km/h";
             case MONITORS:
                 int a = raw >>> 24, b = raw >>> 16 & 255;
                 return "MIL " + ((a & 128) != 0 ? "on" : "off") + ", stored codes " + (a & 127)
                     + ", " + ((b & 8) != 0 ? "compression" : "spark") + " ignition";
             case LOAD: case THROTTLE: case RELATIVE: case EGR:
-            case PEDAL_D: case PEDAL_E: case ACTUATOR: return format("%.1f%%", raw * 100.0 / 255);
+            case PEDAL_D: case PEDAL_E: case ACTUATOR: case FUEL_LEVEL:
+                return format("%.1f%%", raw * 100.0 / 255);
             case INTAKE_PRESSURE: case BAROMETER: return raw + " kPa";
             case FLOW: return format("%.2f g/s", raw / 100.0);
             case STANDARD:
@@ -70,8 +77,10 @@ enum Parameter {
             case RAIL: return raw * 10 + " kPa";
             case EGR_ERROR: return format("%.1f%%", (raw - 128) * 100.0 / 128);
             case WARMUPS: return Integer.toString(raw);
-            case CATALYST: return format("%.1f °C", raw / 10.0 - 40);
+            case CATALYST: case CATALYST_S2: return format("%.1f °C", raw / 10.0 - 40);
             case TIME_CLEAR: case TIME_MIL: return raw + " min";
+            case TIMING_ADV: return format("%.1f°", raw / 2.0 - 64.0);
+            case FUEL_RATE: return format("%.2f L/h", raw / 20.0);
             default: throw new AssertionError(this);
         }
     }
