@@ -1,6 +1,6 @@
-# Diamond Controller Android (`1.4.0`)
+# Diamond Controller Android (`1.4.1`)
 
-Diamond Controller is a standalone, zero-dependency Java 8 Android app (`minSdk 23`, `targetSdk 35`, `versionCode 21`, package `app.asx.adaptercheck`) for Mitsubishi ASX / RVR / Outlander Sport vehicles using the `8637A640`–`8637A647` / `8637A914`/`915`/`920` ETACS family over a Bluetooth Classic (SPP) ELM327 adapter.
+Diamond Controller is a standalone, zero-dependency Java 8 Android app (`minSdk 23`, `targetSdk 35`, `versionCode 22`, package `app.asx.adaptercheck`) for Mitsubishi ASX / RVR / Outlander Sport vehicles using the `8637A640`–`8637A647` / `8637A914`/`915`/`920` ETACS family over a Bluetooth Classic (SPP) ELM327 adapter.
 
 It combines an interactive **ETACS Variant (172 fields) & Custom (40 fields)** coding editor with a full **Workshop, Diagnostics & Continuous Trip Telemetry Suite**: Continuous OBD-II (all supported PIDs) + GPS Trip Recorder with background Foreground Service, smart 10-second Ignition-OFF auto-stop, Local Trip Vault, native Route Heatmaps, and 5-format Trip Reports (Interactive HTML5, Vector PDF 1.4, Markdown, CSV, GPX 1.1); One-Tap Complete Vehicle Inspection Reports & standalone Multi-ECU Health Reports (PDF + HTML5 + Markdown + Text); Multi-ECU Health Scan + Per-Module DTC Clear; ELM327 Local Capability & Latency Bench Profiler; 1.8L DI-DC Diesel & Turbo Live Dashboard with Threshold Alerts & CSV logging; Emissions Drive-Cycle & Readiness Assistant; Mode `09` ECU Info; Battery/Cranking/Alternator Health Test; Backup Library with Direct Backup-to-Backup Diff & Cherry-Pick; and Local Diagnostic History.
 

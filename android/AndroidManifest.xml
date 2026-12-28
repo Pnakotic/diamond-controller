@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.asx.adaptercheck" android:versionCode="21" android:versionName="1.4.0">
+    package="app.asx.adaptercheck" android:versionCode="22" android:versionName="1.4.1">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35"/>
     <uses-feature android:name="android.hardware.bluetooth" android:required="true"/>
     <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application android:label="Diamond Controller" android:icon="@drawable/plug"
         android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true"

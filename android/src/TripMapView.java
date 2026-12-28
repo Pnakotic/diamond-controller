@@ -1,28 +1,41 @@
 package app.asx.adaptercheck;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.view.View;
 
 import java.util.*;
 
 /**
  * Zero-dependency native Android Canvas view rendering a color-graded GPS Route Heatmap
- * with Start (A), Finish (B), alert pins, and color legend directly inside MainActivity.
+ * with optional opt-in OpenStreetMap road map tiles, proportional scale bar, Start (A),
+ * Finish (B), alert pins, and color legend directly inside MainActivity.
  */
 final class TripMapView extends View {
     private TripRecorder.TripSummary trip;
     private String metric = "Vehicle speed";
     private boolean darkTheme;
+    private boolean showRoadMap;
 
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tilePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint outlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint segPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pinPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path clipPath = new Path();
+    private final RectF frameRect = new RectF();
+    private final RectF tileDst = new RectF();
+    private final RectF pillRect = new RectF();
+    private final Runnable invalidateSelf = new Runnable() {
+        @Override public void run() { invalidate(); }
+    };
 
     TripMapView(Context ctx) {
         super(ctx);
@@ -34,9 +47,14 @@ final class TripMapView extends View {
     }
 
     void setData(TripRecorder.TripSummary trip, String metric, boolean darkTheme) {
+        setData(trip, metric, darkTheme, false);
+    }
+
+    void setData(TripRecorder.TripSummary trip, String metric, boolean darkTheme, boolean showRoadMap) {
         this.trip = trip;
         this.metric = (metric == null || metric.isEmpty()) ? "Vehicle speed" : metric;
         this.darkTheme = darkTheme;
+        this.showRoadMap = showRoadMap;
         invalidate();
     }
 
@@ -47,8 +65,10 @@ final class TripMapView extends View {
         if (w <= 0 || h <= 0) return;
 
         float dp = getResources().getDisplayMetrics().density;
+        float radius = 12f * dp;
+        frameRect.set(0f, 0f, w, h);
         bgPaint.setColor(darkTheme ? 0xFF102027 : 0xFFEBF3F6);
-        canvas.drawRoundRect(0, 0, w, h, 12f * dp, 12f * dp, bgPaint);
+        canvas.drawRoundRect(frameRect, radius, radius, bgPaint);
 
         if (trip == null || !trip.hasGpsTrack()) {
             textPaint.setColor(darkTheme ? 0xFF9EB5BE : 0xFF546A76);
@@ -80,30 +100,58 @@ final class TripMapView extends View {
         boolean hasMeasured = !Double.isInfinite(minV);
         if (!hasMeasured) { minV = 0.0; maxV = 1.0; }
 
-        // Subtle grid
-        gridPaint.setColor(darkTheme ? 0xFF1B333E : 0xFFD6E4EA);
-        gridPaint.setStrokeWidth(1f * dp);
-        float padT = 16f * dp, padB = 34f * dp, padX = 18f * dp;
-        float plotW = w - (padX * 2f);
-        float plotH = h - padT - padB;
-        for (int g = 1; g <= 3; g++) {
-            float gx = padX + (plotW * g / 4f);
-            float gy = padT + (plotH * g / 4f);
-            canvas.drawLine(gx, padT, gx, h - padB, gridPaint);
-            canvas.drawLine(padX, gy, w - padX, gy, gridPaint);
+        float legendStripH = 30f * dp;
+        float mapH = Math.max(60f * dp, h - legendStripH);
+        float padPx = 22f * dp;
+        // Fit route into Web Mercator pixel viewport so OSM road tiles align pixel-for-pixel.
+        MapProjection.Viewport vp = MapProjection.Viewport.fit(
+                minLat, maxLat, minLon, maxLon, w, mapH, padPx, 20);
+
+        int saveCount = canvas.save();
+        clipPath.reset();
+        clipPath.addRoundRect(frameRect, radius, radius, Path.Direction.CW);
+        canvas.clipPath(clipPath);
+
+        int tilesLoaded = 0;
+        int tilesTotal = 0;
+        if (showRoadMap) {
+            // Draw cached OpenStreetMap tiles (fetching missing ones asynchronously).
+            for (int tx = vp.tileX0; tx <= vp.tileX1; tx++) {
+                for (int ty = vp.tileY0; ty <= vp.tileY1; ty++) {
+                    tilesTotal++;
+                    Bitmap tile = OsmTileCache.getTileOrFetch(getContext(), vp.zoom, tx, ty, invalidateSelf);
+                    if (tile != null && !tile.isRecycled()) {
+                        float left = (float) vp.tileLeftPx(tx);
+                        float top = (float) vp.tileTopPx(ty);
+                        tileDst.set(left, top, left + MapProjection.TILE_SIZE, top + MapProjection.TILE_SIZE);
+                        canvas.drawBitmap(tile, null, tileDst, tilePaint);
+                        tilesLoaded++;
+                    }
+                }
+            }
+            if (tilesLoaded > 0) {
+                // Soften road map slightly so colored telemetry heatmap segments pop cleanly.
+                bgPaint.setColor(darkTheme ? 0x550B1A22 : 0x22FFFFFF);
+                canvas.drawRect(0f, 0f, w, mapH, bgPaint);
+            }
         }
 
-        double cosLat = Math.max(0.2, Math.cos(Math.toRadians((minLat + maxLat) * 0.5)));
-        double spanLat = Math.max(0.0004, maxLat - minLat);
-        double spanLon = Math.max(0.0004, (maxLon - minLon) * cosLat);
-        double scale = Math.min(plotW / spanLon, plotH / spanLat);
-        float offX = padX + (float) ((plotW - spanLon * scale) * 0.5);
-        float offY = padT + (float) ((plotH - spanLat * scale) * 0.5);
-        double vSpan = Math.max(1e-6, maxV - minV);
+        if (!showRoadMap || tilesLoaded == 0) {
+            // Subtle offline vector grid
+            gridPaint.setColor(darkTheme ? 0xFF1B333E : 0xFFD6E4EA);
+            gridPaint.setStrokeWidth(1f * dp);
+            for (int g = 1; g <= 3; g++) {
+                float gx = w * g / 4f;
+                float gy = mapH * g / 4f;
+                canvas.drawLine(gx, 0f, gx, mapH, gridPaint);
+                canvas.drawLine(0f, gy, w, gy, gridPaint);
+            }
+        }
 
-        outlinePaint.setColor(darkTheme ? 0x99000000 : 0xBBFFFFFF);
-        outlinePaint.setStrokeWidth(6.5f * dp);
-        segPaint.setStrokeWidth(4.0f * dp);
+        double vSpan = Math.max(1e-6, maxV - minV);
+        outlinePaint.setColor(darkTheme ? 0xCC061318 : 0xDDFFFFFF);
+        outlinePaint.setStrokeWidth(7.0f * dp);
+        segPaint.setStrokeWidth(4.2f * dp);
         int missingColor = darkTheme ? 0xFF6B828E : 0xFF8FA3AE;
 
         int step = Math.max(1, pts.size() / 450);
@@ -112,8 +160,8 @@ final class TripMapView extends View {
         int lastDrawnIdx = -1;
         for (int i = 0; i < pts.size(); i += step) {
             double[] p = pts.get(i);
-            float px = offX + (float) (((p[1] - minLon) * cosLat) * scale);
-            float py = offY + (float) ((maxLat - p[0]) * scale);
+            float px = (float) vp.projectX(p[1]);
+            float py = (float) vp.projectY(p[0]);
             if (hasPrev) {
                 drawRouteSegment(canvas, prevX, prevY, px, py, p[2], hasMeasured, minV, vSpan, missingColor);
             }
@@ -126,8 +174,8 @@ final class TripMapView extends View {
         int endIdx = pts.size() - 1;
         if (hasPrev && lastDrawnIdx < endIdx) {
             double[] pEnd = pts.get(endIdx);
-            float exFinal = offX + (float) (((pEnd[1] - minLon) * cosLat) * scale);
-            float eyFinal = offY + (float) ((maxLat - pEnd[0]) * scale);
+            float exFinal = (float) vp.projectX(pEnd[1]);
+            float eyFinal = (float) vp.projectY(pEnd[0]);
             drawRouteSegment(canvas, prevX, prevY, exFinal, eyFinal, pEnd[2], hasMeasured, minV, vSpan, missingColor);
         }
 
@@ -136,25 +184,45 @@ final class TripMapView extends View {
         pinPaint.setColor(0xFFDC2626);
         for (TripRecorder.AlertEvent ae : trip.alertEvents) {
             if (!ae.hasGps) continue;
-            float ax = offX + (float) (((ae.lon - minLon) * cosLat) * scale);
-            float ay = offY + (float) ((maxLat - ae.lat) * scale);
+            float ax = (float) vp.projectX(ae.lon);
+            float ay = (float) vp.projectY(ae.lat);
             canvas.drawCircle(ax, ay, 4f * dp, pinPaint);
         }
 
         // Start (A) & End (B) pins
         double[] p0 = pts.get(0);
         double[] pN = pts.get(pts.size() - 1);
-        float sx = offX + (float) (((p0[1] - minLon) * cosLat) * scale);
-        float sy = offY + (float) ((maxLat - p0[0]) * scale);
-        float ex = offX + (float) (((pN[1] - minLon) * cosLat) * scale);
-        float ey = offY + (float) ((maxLat - pN[0]) * scale);
-        drawBadgePin(canvas, sx, sy, 0xFF0A6E4C, "A", dp);
-        drawBadgePin(canvas, ex, ey, 0xFFB91C1C, "B", dp);
+        drawBadgePin(canvas, (float) vp.projectX(p0[1]), (float) vp.projectY(p0[0]), 0xFF0A6E4C, "A", dp);
+        drawBadgePin(canvas, (float) vp.projectX(pN[1]), (float) vp.projectY(pN[0]), 0xFFB91C1C, "B", dp);
 
-        // Bottom legend strip
-        float legY = h - 14f * dp;
-        float legX = padX;
-        float legW = 110f * dp;
+        // Top-left attribution / loading badge when OSM road map is enabled
+        if (showRoadMap) {
+            String badge = (tilesLoaded < tilesTotal && tilesTotal > 0)
+                    ? (tilesLoaded == 0 ? "Loading OSM road map…" : "© OpenStreetMap (loading…)")
+                    : "© OpenStreetMap contributors";
+            textPaint.setTextSize(9.5f * dp);
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            float tw = textPaint.measureText(badge);
+            pillRect.set(8f * dp, 8f * dp, 18f * dp + tw, 24f * dp);
+            bgPaint.setColor(darkTheme ? 0xCC0D2129 : 0xDDFFFFFF);
+            canvas.drawRoundRect(pillRect, 6f * dp, 6f * dp, bgPaint);
+            textPaint.setColor(darkTheme ? 0xFFCDE1E8 : 0xFF28424D);
+            canvas.drawText(badge, 13f * dp, 19.5f * dp, textPaint);
+        }
+
+        // Proportional metric scale bar at bottom-right of map area
+        drawScaleBar(canvas, vp, w - 10f * dp, mapH - 10f * dp, dp);
+
+        // Solid legend strip at bottom so text is always crisp over street tiles
+        bgPaint.setColor(darkTheme ? 0xF0102027 : 0xF4EEF5F8);
+        canvas.drawRect(0f, mapH, w, h, bgPaint);
+        gridPaint.setColor(darkTheme ? 0xFF243F4C : 0xFFCDE0E7);
+        gridPaint.setStrokeWidth(1f * dp);
+        canvas.drawLine(0f, mapH, w, mapH, gridPaint);
+
+        float legY = mapH + legendStripH * 0.56f;
+        float legX = 12f * dp;
+        float legW = 92f * dp;
         int swCount = 16;
         float sw = legW / swCount;
         for (int s = 0; s < swCount; s++) {
@@ -165,12 +233,54 @@ final class TripMapView extends View {
         TripRecorder.ChannelStats cs = trip.channels.get(metric);
         String unit = (cs != null && !cs.unit.isEmpty()) ? (" " + cs.unit) : "";
         textPaint.setColor(darkTheme ? 0xFFB8CFD7 : 0xFF2E4752);
-        textPaint.setTextSize(10.5f * dp);
+        textPaint.setTextSize(10f * dp);
         textPaint.setTextAlign(Paint.Align.LEFT);
-        canvas.drawText(String.format(Locale.ROOT, "%.1f – %.1f%s", minV, maxV, unit),
-                legX + legW + 8f * dp, legY + 3f * dp, textPaint);
+        canvas.drawText(String.format(Locale.ROOT, "%.1f–%.1f%s", minV, maxV, unit),
+                legX + legW + 6f * dp, legY + 3f * dp, textPaint);
         textPaint.setTextAlign(Paint.Align.RIGHT);
-        canvas.drawText("A=Start · B=End", w - padX, legY + 3f * dp, textPaint);
+        canvas.drawText("A=Start · B=End", w - 12f * dp, legY + 3f * dp, textPaint);
+
+        canvas.restoreToCount(saveCount);
+    }
+
+    private void drawScaleBar(Canvas c, MapProjection.Viewport vp, float rightX, float baseY, float dp) {
+        double mPerPx = vp.metersPerPx();
+        double targetM = mPerPx * (72.0 * dp);
+        double[] steps = {10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000};
+        double chosenM = steps[0];
+        for (double s : steps) {
+            if (s <= targetM * 1.45) chosenM = s;
+            else break;
+        }
+        float barPx = (float) (chosenM / Math.max(1e-6, mPerPx));
+        if (barPx < 28f * dp) {
+            barPx = 28f * dp;
+            chosenM = barPx * mPerPx;
+        } else if (barPx > 110f * dp) {
+            barPx = 110f * dp;
+            chosenM = barPx * mPerPx;
+        }
+        String label = chosenM >= 1000.0
+                ? String.format(Locale.ROOT, "%.1f km", chosenM / 1000.0)
+                : String.format(Locale.ROOT, "%.0f m", chosenM);
+        textPaint.setTextSize(9f * dp);
+        textPaint.setTextAlign(Paint.Align.RIGHT);
+        float tw = textPaint.measureText(label);
+        float totalW = barPx + tw + 14f * dp;
+        pillRect.set(rightX - totalW, baseY - 14f * dp, rightX, baseY + 2f * dp);
+        bgPaint.setColor(darkTheme ? 0xCC0D2129 : 0xDDFFFFFF);
+        c.drawRoundRect(pillRect, 5f * dp, 5f * dp, bgPaint);
+
+        float x1 = rightX - tw - 10f * dp - barPx;
+        float x2 = x1 + barPx;
+        float y = baseY - 5f * dp;
+        gridPaint.setColor(darkTheme ? 0xFFCDE1E8 : 0xFF28424D);
+        gridPaint.setStrokeWidth(1.5f * dp);
+        c.drawLine(x1, y, x2, y, gridPaint);
+        c.drawLine(x1, y - 3f * dp, x1, y + 3f * dp, gridPaint);
+        c.drawLine(x2, y - 3f * dp, x2, y + 3f * dp, gridPaint);
+        textPaint.setColor(darkTheme ? 0xFFCDE1E8 : 0xFF28424D);
+        c.drawText(label, rightX - 5f * dp, baseY - 2f * dp, textPaint);
     }
 
     private void drawRouteSegment(Canvas canvas, float x1, float y1, float x2, float y2,

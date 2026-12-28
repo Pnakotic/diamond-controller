@@ -56,7 +56,9 @@ final class TripRecorder {
         MAF("Air mass flow"),
         FUEL_RATE("Engine fuel rate"),
         LOAD("Engine load"),
+        COMMANDED_EGR("Commanded EGR"),
         EGR_ERROR("EGR error"),
+        PEDAL_D("Pedal position D"),
         VOLTAGE("Adapter voltage", "ECU voltage"),
         ALTITUDE("Altitude");
 
@@ -247,7 +249,7 @@ final class TripRecorder {
 
         String formatVal(double v) {
             String num;
-            if (Math.abs(v - Math.rint(v)) < 0.05 && (unit.equals("rpm") || unit.equals("km/h") || unit.equals("kPa") || unit.equals("s") || unit.equals("km") || unit.equals("min"))) {
+            if (Math.abs(v - Math.rint(v)) < 0.05 && (unit.isEmpty() || unit.equals("rpm") || unit.equals("km/h") || unit.equals("kPa") || unit.equals("s") || unit.equals("km") || unit.equals("min"))) {
                 num = Long.toString(Math.round(v));
             } else if (unit.equals("V") || unit.equals("L/h") || unit.equals("g/s")) {
                 num = String.format(Locale.ROOT, "%.2f", v);
@@ -585,7 +587,9 @@ final class TripRecorder {
     private double estimatedFuelLiters;
     private boolean usedEcuFuelRate;
     private boolean usedMafFuel;
+    private boolean usedLoadAdjustedDieselMaf;
     private long fuelCoveredTimeMs;
+    private int egrAlertStreak;
     private final long[] speedZoneMs = new long[4];
     private final long[] rpmBandMs = new long[4];
 
@@ -666,6 +670,9 @@ final class TripRecorder {
         double rpm = Double.NaN;
         double fuelRateLh = Double.NaN;
         double mafGs = Double.NaN;
+        double engineLoadPct = Double.NaN;
+        double pedalDPct = Double.NaN;
+        double commandedEgrPct = Double.NaN;
 
         // Validate GPS freshness and uniqueness (#104):
         //  - Reject fixes older than GPS_STALE_MS relative to sample time.
@@ -694,12 +701,16 @@ final class TripRecorder {
             }
         }
 
-        // First scan Engine monitor so explicit compression/spark ignition is applied before MAF fuel math (#105).
+        // Pre-scan Engine monitor (ignition type) and Commanded EGR (to suppress closed-EGR transition math spikes).
         if (items != null) {
             for (VehicleCheck.TelemetryItem it : items) {
-                if (it != null && "Engine monitor".equals(it.label) && it.value != null
-                        && InspectionReport.isMeasuredValue(it.value)) {
+                if (it == null || it.label == null || it.value == null
+                        || !InspectionReport.isMeasuredValue(it.value)) continue;
+                if ("Engine monitor".equals(it.label)) {
                     applyMonitorIgnitionType(it.value);
+                } else if (ChannelKey.COMMANDED_EGR.matches(it.label)) {
+                    double v = SensorAlerts.parseLeadingNumber(it.value);
+                    if (!Double.isNaN(v)) commandedEgrPct = v;
                 }
             }
         }
@@ -729,9 +740,27 @@ final class TripRecorder {
                             fuelRateLh = parsed;
                         } else if (ChannelKey.MAF.matches(it.label)) {
                             mafGs = parsed;
+                        } else if (ChannelKey.LOAD.matches(it.label)) {
+                            engineLoadPct = parsed;
+                        } else if (ChannelKey.PEDAL_D.matches(it.label)) {
+                            pedalDPct = parsed;
                         }
                     }
                     SensorAlerts.Alert al = SensorAlerts.evaluate(it.label, it.value);
+                    if (ChannelKey.EGR_ERROR.matches(it.label)) {
+                        // On diesel ECUs, (Actual - Commanded) / Commanded blows up to ±100% during 1-sample transitions
+                        // when Commanded EGR is near 0%. Gate on Commanded EGR >= 10% (when present) and >= 3 consecutive samples.
+                        boolean closedEgr = !Double.isNaN(commandedEgrPct) && commandedEgrPct < 10.0;
+                        if (al.isActive() && !closedEgr) {
+                            egrAlertStreak++;
+                            if (egrAlertStreak < 3) {
+                                al = SensorAlerts.Alert.NONE;
+                            }
+                        } else {
+                            egrAlertStreak = 0;
+                            al = SensorAlerts.Alert.NONE;
+                        }
+                    }
                     if (al.isActive()) {
                         activeAlerts.add(it.label + ": " + al.message);
                         if (recordAlertEvent(elapsedMs, isoTime, it.label, it.value, al.level, al.message, newValidGps)) {
@@ -855,9 +884,27 @@ final class TripRecorder {
                 fuelCoveredTimeMs += dtMs;
             } else if (!Double.isNaN(mafGs) && mafGs >= 0.0) {
                 boolean useDieselFormula = (fuelType == FuelType.DIESEL);
-                double afr = useDieselFormula ? 22.0 : 14.7;
-                double densityGPerL = useDieselFormula ? 835.0 : 745.0;
-                double estLh = (mafGs * 3600.0) / (afr * densityGPerL);
+                double estLh;
+                if (useDieselFormula) {
+                    // Diesels are unthrottled: airflow remains high during overrun/decel (zero fuel injected)
+                    // and light cruise runs much leaner (~40-58:1) than full load (~18-22:1).
+                    boolean decelOverrun = !Double.isNaN(pedalDPct) && pedalDPct <= 1.0
+                            && !Double.isNaN(obdSpeed) && obdSpeed > 10.0
+                            && (Double.isNaN(engineLoadPct) || engineLoadPct <= 5.0);
+                    if (decelOverrun) {
+                        estLh = 0.0;
+                        usedLoadAdjustedDieselMaf = true;
+                    } else if (!Double.isNaN(engineLoadPct)) {
+                        double loadClamped = Math.max(0.0, Math.min(100.0, engineLoadPct));
+                        double afr = Math.max(18.0, 58.0 - 0.55 * loadClamped);
+                        estLh = (mafGs * 3600.0) / (afr * 835.0);
+                        usedLoadAdjustedDieselMaf = true;
+                    } else {
+                        estLh = (mafGs * 3600.0) / (22.0 * 835.0);
+                    }
+                } else {
+                    estLh = (mafGs * 3600.0) / (14.7 * 745.0);
+                }
                 estimatedFuelLiters += estLh * dtHours;
                 usedMafFuel = true;
                 fuelCoveredTimeMs += dtMs;
@@ -887,12 +934,13 @@ final class TripRecorder {
                 items == null ? Collections.<VehicleCheck.TelemetryItem>emptyList() : items);
     }
 
-    /** Returns true when a new deduplicated AlertEvent was recorded (state transition / cooldown expiry). */
+    /** Returns true when a new deduplicated AlertEvent was recorded (escalation or 30s cooldown expiry). */
     private boolean recordAlertEvent(long elapsedMs, String isoTime, String sensor, String value,
                                      SensorAlerts.Level level, String message, GpsFix gps) {
         SensorAlerts.Level prevLevel = lastAlertLevel.get(sensor);
         Long prevTime = alertCooldownMs.get(sensor);
-        boolean escalated = prevLevel == null || level.ordinal() > prevLevel.ordinal();
+        // Only bypass the 30s cooldown on genuine severity escalation while active (never on 1-sample OK/WARN flicker).
+        boolean escalated = prevLevel != null && level.ordinal() > prevLevel.ordinal();
         boolean changed = prevLevel == null || prevLevel != level;
         boolean cooledDown = prevTime == null || (elapsedMs - prevTime.longValue()) >= 30000L;
         lastAlertLevel.put(sensor, level);
@@ -1021,7 +1069,7 @@ final class TripRecorder {
 
     private String buildFuelSourceLabel(int fuelCovPct) {
         String mafDesc = fuelType == FuelType.DIESEL
-                ? "MAF (diesel, AFR 22:1)"
+                ? (usedLoadAdjustedDieselMaf ? "MAF (diesel, load-adjusted AFR)" : "MAF (diesel, AFR 22:1)")
                 : (fuelType == FuelType.PETROL
                 ? "MAF (petrol, AFR 14.7:1)"
                 : "MAF (fuel type unknown, petrol 14.7:1 assumed)");

@@ -2301,7 +2301,9 @@ public final class VehicleTest {
         assert SensorAlerts.evaluate("Adapter voltage", "12.6V").level == SensorAlerts.Level.OK;
         assert SensorAlerts.evaluate("Coolant", "109 °C").level == SensorAlerts.Level.CRITICAL;
         assert SensorAlerts.evaluate("Coolant", "88 °C").level == SensorAlerts.Level.OK;
-        assert SensorAlerts.evaluate("Boost (gauge)", "+185 kPa (+1.85 bar)").level == SensorAlerts.Level.CRITICAL;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+155 kPa (+1.55 bar)").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+180 kPa (+1.80 bar)").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+200 kPa (+2.00 bar)").level == SensorAlerts.Level.CRITICAL;
         assert SensorAlerts.evaluate("EGR error", "-35.0%").level == SensorAlerts.Level.WARN;
         assert SensorAlerts.evaluate("Catalyst / DPF temp", "620.0 °C").level == SensorAlerts.Level.INFO;
         assert SensorAlerts.evaluate("Catalyst / DPF temp", "780.0 °C").level == SensorAlerts.Level.CRITICAL;
@@ -2316,12 +2318,12 @@ public final class VehicleTest {
         dieselLog.record(new VehicleCheck.TelemetryFrame(2, "2026-12-28 12:10:01 +0000", true, true, false,
                 Arrays.asList(
                         new VehicleCheck.TelemetryItem("Coolant", "104 °C", "Engine", true),
-                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+160 kPa (+1.60 bar)", "Air & Turbo", true),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+180 kPa (+1.80 bar)", "Air & Turbo", true),
                         new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "630.0 °C", "Fuel & Emissions", false))), 2000L);
         dieselLog.record(new VehicleCheck.TelemetryFrame(3, "2026-12-28 12:10:02 +0000", true, true, false,
                 Arrays.asList(
                         new VehicleCheck.TelemetryItem("Coolant", "94 °C", "Engine", false),
-                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+130 kPa (+1.30 bar)", "Air & Turbo", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+110 kPa (+1.10 bar)", "Air & Turbo", false),
                         new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "620.0 °C", "Fuel & Emissions", false))), 3000L);
         assert dieselLog.durationMs() == 2000L && Math.abs(dieselLog.sampleRateHz() - 1.0) < 0.01;
         assert Math.abs(dieselLog.peakFor("Coolant").avg() - 96.0) < 0.01;
@@ -3103,7 +3105,7 @@ public final class VehicleTest {
         }
 
         // 28h. #93: Shared APP_VERSION constant matches InspectionReport output
-        assert InspectionReport.APP_VERSION.equals("1.4.0")
+        assert InspectionReport.APP_VERSION.equals("1.4.1")
                 && inspRep.appVersion.equals(InspectionReport.APP_VERSION);
 
         // 28i. #94: PDF and Markdown never label missing sensors or active warnings (11.9V, MIL ON) as OK
@@ -3554,7 +3556,8 @@ public final class VehicleTest {
                 && !tripGpx.contains("JMBXNGA2WCZ999888") : tripGpx;
 
         runV140AuditTests(t0, boostInit, dropStream, tripSum, tripPdfText, tripHtml);
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), and v1.4.0 Continuous Trip Recorder + audit (#97-#122) checks passed");
+        runV141CalibrationAndMapTests(t0, tripSum);
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), and v1.4.1 calibrations & background map checks passed");
     }
 
     // ========================================================================================================
@@ -4299,6 +4302,134 @@ public final class VehicleTest {
             File[] rem = dir111.listFiles();
             if (rem != null) for (File rf : rem) rf.delete();
             dir111.delete();
+        }
+    }
+
+    // ========================================================================================================
+    // 31. v1.4.1 Real-World 4N13 Calibrations & Background Road Map Suite
+    // ========================================================================================================
+    private static void runV141CalibrationAndMapTests(long t0, TripRecorder.TripSummary tripSum) {
+        // 31a. 4N13 boost thresholds: stock +155 kPa is OK, +175 kPa is WARN, +195 kPa is CRITICAL
+        assert SensorAlerts.evaluate("Boost (gauge)", "+155 kPa (+1.55 bar)").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+174 kPa (+1.74 bar)").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+175 kPa (+1.75 bar)").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+194 kPa (+1.94 bar)").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+195 kPa (+1.95 bar)").level == SensorAlerts.Level.CRITICAL;
+
+        // 31b. Closed-EGR (<10%) transition spikes & 1-2 sample spikes suppressed; sustained (>=3) fires & respects 30s cooldown even when flickering
+        {
+            TripRecorder egrRec = new TripRecorder(t0, "2026-12-28 17:48:08 +0100", InspectionReport.APP_VERSION);
+            // 10 samples of Commanded EGR 0.4%..3.5% with EGR error -100% / +99.2% (exact real-world ASX transition spikes) -> MUST emit 0 alerts!
+            for (int i = 0; i < 10; i++) {
+                egrRec.record(t0 + i * 1000L, "t" + i, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", (i % 2 == 0 ? "0.8%" : "3.5%"), "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", (i % 2 == 0 ? "-100.0%" : "99.2%"), "Fuel & Emissions", true)), null);
+            }
+            // 2 consecutive samples with Commanded EGR = 25% & EGR error = -45% followed by OK -> debounced, still 0 alerts!
+            egrRec.record(t0 + 11_000L, "t11", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "-45.0%", "Fuel & Emissions", true)), null);
+            egrRec.record(t0 + 12_000L, "t12", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "-45.0%", "Fuel & Emissions", true)), null);
+            egrRec.record(t0 + 13_000L, "t13", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "2.0%", "Fuel & Emissions", false)), null);
+            assert egrRec.buildSummary("mid", t0 + 13_000L, "mid").alertEvents.isEmpty()
+                    : "Closed-EGR or <3-sample transient spikes must emit 0 alerts";
+
+            // 3 consecutive samples with Commanded EGR = 25% & EGR error = -50% (t=14..16s) -> fires 1st alert at t=16s!
+            for (int s = 14; s <= 16; s++) {
+                egrRec.record(t0 + s * 1000L, "t" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", "-50.0%", "Fuel & Emissions", true)), null);
+            }
+            // Dip to OK at t=17s, then another 3-sample burst at t=18..20s (only 4s after first alert!) -> MUST NOT bypass 30s cooldown!
+            egrRec.record(t0 + 17_000L, "t17", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "0.0%", "Fuel & Emissions", false)), null);
+            for (int s = 18; s <= 20; s++) {
+                egrRec.record(t0 + s * 1000L, "t" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", "-50.0%", "Fuel & Emissions", true)), null);
+            }
+            // After 30s cooldown (t=47..49s), sustained burst fires 2nd alert!
+            egrRec.record(t0 + 46_000L, "t46", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "0.0%", "Fuel & Emissions", false)), null);
+            for (int s = 47; s <= 49; s++) {
+                egrRec.record(t0 + s * 1000L, "t" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", "-50.0%", "Fuel & Emissions", true)), null);
+            }
+            TripRecorder.TripSummary egrSum = egrRec.buildSummary("Done", t0 + 49_000L, "end");
+            assert egrSum.alertEvents.size() == 2 : "Expected 2 deduplicated EGR alerts (cooldown respected across flicker), got " + egrSum.alertEvents.size();
+        }
+
+        // 31c. Load- & overrun-aware diesel MAF fuel model + integer unitless channel formatting (Warm-ups = 255, not 255.0)
+        {
+            TripRecorder fuelRec = new TripRecorder(t0, "2026-12-28 17:48:08 +0100", InspectionReport.APP_VERSION);
+            fuelRec.setMetadata("ELM327", "ASX", "", "04 0D 10 30 49", TripRecorder.FuelType.DIESEL, true);
+            // Anchor at t=0
+            fuelRec.record(t0, "t0", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine load", "20.0%", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Pedal position D", "18.0%", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Air mass flow", "28.00 g/s", "Air & Turbo", false),
+                    new VehicleCheck.TelemetryItem("Warm-ups", "255", "Status", false)), null);
+            // 30s of overrun/coasting decel (Pedal D = 0%, Load = 0%, Speed = 60 km/h, MAF = 20 g/s) -> MUST integrate 0.00 L!
+            for (int i = 1; i <= 6; i++) {
+                fuelRec.record(t0 + i * 5000L, "ov" + i, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine load", "0.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Pedal position D", "0.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Air mass flow", "20.00 g/s", "Air & Turbo", false),
+                        new VehicleCheck.TelemetryItem("Warm-ups", "255", "Status", false)), null);
+            }
+            TripRecorder.TripSummary ovSum = fuelRec.buildSummary("ov", t0 + 30_000L, "ov");
+            assert ovSum.estimatedFuelLiters == 0.0 : "Overrun decel should integrate 0.0 L, got " + ovSum.estimatedFuelLiters;
+            assert ovSum.channels.get("Warm-ups").formatVal(255.0).equals("255") : ovSum.channels.get("Warm-ups").formatVal(255.0);
+
+            // Next 60s of steady 60 km/h light cruise (Load = 20%, Pedal = 18%, MAF = 28 g/s -> AFR = 58 - 11 = 47:1 -> 0.0428 L for 1.0 km => ~4.3 L/100km)
+            for (int i = 7; i <= 18; i++) {
+                fuelRec.record(t0 + i * 5000L, "cr" + i, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine load", "20.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Pedal position D", "18.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Air mass flow", "28.00 g/s", "Air & Turbo", false)), null);
+            }
+            TripRecorder.TripSummary crSum = fuelRec.buildSummary("Done", t0 + 90_000L, "end");
+            assert crSum.fuelSource.contains("load-adjusted AFR")
+                    && crSum.estimatedFuelLiters > 0.038 && crSum.estimatedFuelLiters < 0.050
+                    : "Load-adjusted diesel fuel wrong: " + crSum.fuelSource + " L=" + crSum.estimatedFuelLiters;
+        }
+
+        // 31d. MapProjection Web Mercator math & PdfReportWriter JPEG XObject background map embedding + exact xref validation
+        {
+            // Real Umea route bounding box from on-car test drive
+            MapProjection.Viewport vp = MapProjection.Viewport.fit(63.832, 63.848, 20.304, 20.330, 1022.0, 372.0, 32.0, 24);
+            assert vp.zoom >= 11 && vp.zoom <= 16 && vp.tileCount() > 0 && vp.tileCount() <= 24
+                    : "Bad viewport zoom=" + vp.zoom + " tiles=" + vp.tileCount();
+            double xMin = vp.projectX(20.304), xMax = vp.projectX(20.330);
+            double yTop = vp.projectY(63.848), yBot = vp.projectY(63.832);
+            assert xMin >= 20.0 && xMax <= 1002.0 && xMax > xMin : "X out of bounds: " + xMin + ".." + xMax;
+            assert yTop >= 20.0 && yBot <= 352.0 && yBot > yTop : "Y out of bounds: " + yTop + ".." + yBot;
+            assert MapProjection.wrapTileX(-1, 4) == 15 && MapProjection.wrapTileX(16, 4) == 0;
+            assert vp.metersPerPx() > 0.5 && vp.metersPerPx() < 50.0;
+
+            // Embed a synthetic valid JPEG stub into TripReport.pdfBytes(tripSum, bgMap) using tripSum's Stockholm bounds and verify PDF 1.4 structure & xref offsets!
+            MapProjection.Viewport vpTrip = MapProjection.Viewport.fit(59.329, 59.354, 18.068, 18.095, 1022.0, 372.0, 32.0, 24);
+            byte[] fakeJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10,
+                    'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, (byte) 0xFF, (byte) 0xD9};
+            PdfReportWriter.MapBackgroundImage bgImg = new PdfReportWriter.MapBackgroundImage(fakeJpeg, 1022, 372, vpTrip);
+            byte[] mappedPdf = TripReport.pdfBytes(tripSum, bgImg);
+            String mappedRaw = assertValidPdf(mappedPdf, 2);
+            assertPdfBodyWithinBounds(mappedPdf);
+            assert mappedRaw.contains("/Subtype /Image")
+                    && mappedRaw.contains("/Filter /DCTDecode")
+                    && mappedRaw.contains("/XObject << /Im1 ")
+                    && !mappedRaw.contains("/Im2 ") // Deduplicated: shared across both Speed & Boost heatmaps!
+                    && mappedRaw.contains("Map (c) OpenStreetMap") : "PDF background map XObject validation failed";
         }
     }
 

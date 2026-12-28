@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
     private static final String PREF_LAST_PROFILE_PREFIX = "last_profile_";
     private static final String PREF_CUSTOM_PIDS = "custom_live_pids";
     private static final String PREF_NICK_PREFIX = "vehicle_nick_";
+    private static final String PREF_TRIP_ROAD_MAP = "trip_road_map_opt_in";
     private static final String PERMISSION = Manifest.permission.BLUETOOTH_CONNECT;
     private static final int REQ_SAVE_REPORT = 2;
     private static final int REQ_COMPARE_FILE = 3;
@@ -89,6 +90,7 @@ public final class MainActivity extends Activity {
     private String activeTripMetric = "Vehicle speed";
     private boolean pendingTripStartAfterPerm;
     private boolean activeTripUnsaved;
+    private boolean tripRoadMapEnabled;
     private VehicleCheck.TelemetryFrame activeTelemetry;
     private LiveSessionLog activeLiveLog;
     private List<Parameter> selectedCustomPids = new ArrayList<>();
@@ -342,6 +344,7 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         themeMode = prefs.getInt(PREF_THEME, UiTheme.MODE_AUTO);
+        tripRoadMapEnabled = prefs.getBoolean(PREF_TRIP_ROAD_MAP, false);
         theme = UiTheme.resolve(this, themeMode);
 
         scroll = new ScrollView(this);
@@ -1107,12 +1110,34 @@ public final class MainActivity extends Activity {
             mlp.topMargin = dp(8);
             mapCard.setLayoutParams(mlp);
 
+            LinearLayout mapHeader = new LinearLayout(this);
+            mapHeader.setOrientation(LinearLayout.HORIZONTAL);
+            mapHeader.setGravity(Gravity.CENTER_VERTICAL);
+
             TextView mt = new TextView(this);
             mt.setText("GPS Route Heatmap · " + chosen);
             mt.setTextSize(13);
             mt.setTypeface(Typeface.DEFAULT_BOLD);
             mt.setTextColor(theme.textPrimary);
-            mapCard.addView(mt);
+            mapHeader.addView(mt, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            Button roadMapBtn = makeOutlinedButton(
+                    tripRoadMapEnabled ? "Road map: On (OSM)" : "Road map: Off",
+                    tripRoadMapEnabled ? theme.accent : theme.surfaceMuted,
+                    tripRoadMapEnabled ? theme.accent : theme.border,
+                    tripRoadMapEnabled ? theme.accentText : theme.textPrimary,
+                    v -> {
+                        tripRoadMapEnabled = !tripRoadMapEnabled;
+                        if (prefs != null) {
+                            prefs.edit().putBoolean(PREF_TRIP_ROAD_MAP, tripRoadMapEnabled).apply();
+                        }
+                        renderReportView();
+                    });
+            roadMapBtn.setTextSize(11);
+            roadMapBtn.setMinHeight(dp(30));
+            roadMapBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+            mapHeader.addView(roadMapBtn, new LinearLayout.LayoutParams(-2, -2));
+            mapCard.addView(mapHeader, new LinearLayout.LayoutParams(-1, -2));
 
             if (!metrics.isEmpty()) {
                 HorizontalScrollView hsv = new HorizontalScrollView(this);
@@ -1145,13 +1170,15 @@ public final class MainActivity extends Activity {
             }
 
             TripMapView mapView = new TripMapView(this);
-            mapView.setData(trip, chosen, theme.dark);
-            LinearLayout.LayoutParams mvLp = new LinearLayout.LayoutParams(-1, dp(240));
+            mapView.setData(trip, chosen, theme.dark, tripRoadMapEnabled);
+            LinearLayout.LayoutParams mvLp = new LinearLayout.LayoutParams(-1, dp(260));
             mvLp.topMargin = dp(8);
             mapCard.addView(mapView, mvLp);
 
             TextView mapHint = new TextView(this);
-            mapHint.setText("Export Interactive HTML for road map overlay (OpenStreetMap), synchronized multi-channel graphs & timeline scrubber.");
+            mapHint.setText(tripRoadMapEnabled
+                    ? "OpenStreetMap road tiles enabled (cached locally & embedded in PDF exports). Tap Road map: On to switch back to 100% offline vector."
+                    : "Offline vector map (zero external requests). Tap Road map: Off to load OpenStreetMap streets behind the route (also embedded in PDF exports).");
             mapHint.setTextSize(11);
             mapHint.setTextColor(theme.textSecondary);
             mapHint.setPadding(0, dp(6), 0, 0);
@@ -2669,6 +2696,33 @@ public final class MainActivity extends Activity {
         return prefs.getString(PREF_NICK_PREFIX + profileKey, "");
     }
 
+    private String resolveTripProfileKey(String adapterAddr) {
+        String key = rememberedProfileForAdapter(adapterAddr);
+        if (key.isEmpty() && editor.activeCapture != null) {
+            String part = editor.activeCapture.part == null ? "" : editor.activeCapture.part.trim();
+            String vin = editor.activeCapture.vin == null ? "" : BackupLibrary.maskVin(editor.activeCapture.vin);
+            if (!part.isEmpty() && !vin.isEmpty()) key = part + " · " + vin;
+            else if (!part.isEmpty()) key = part;
+            else if (!vin.isEmpty()) key = vin;
+        }
+        if (key.isEmpty() && prefs != null) {
+            Set<String> known = new LinkedHashSet<>();
+            for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
+                String k = e.getKey();
+                if (k != null && k.startsWith(PREF_LAST_PROFILE_PREFIX) && e.getValue() instanceof String) {
+                    String v = ((String) e.getValue()).trim();
+                    if (!v.isEmpty() && !"OBD Vehicle".equals(v)) known.add(v);
+                }
+            }
+            if (known.size() == 1) {
+                key = known.iterator().next();
+            }
+        }
+        if (key.isEmpty()) return "OBD Vehicle";
+        String nick = vehicleNickname(key);
+        return nick.isEmpty() ? key : (nick + " · " + key);
+    }
+
     private void saveDiagnosticHistoryAsync(DiagnosticHistory.Record record) {
         if (record == null) return;
         final File dir = historyDir();
@@ -3566,6 +3620,24 @@ public final class MainActivity extends Activity {
 
     private void exportTripPdf(TripRecorder.TripSummary trip) {
         if (trip == null) return;
+        if (tripRoadMapEnabled && trip.hasGpsTrack()) {
+            setStatusText("Preparing PDF Trip Report with OpenStreetMap road map…");
+            final int token = ++libraryScanToken;
+            new Thread(() -> {
+                PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(this, trip, true);
+                byte[] bytes = TripReport.pdfBytes(trip, bgMap);
+                ui.post(() -> {
+                    if (token != libraryScanToken || isFinishing() || isDestroyed() || isSessionActive()) return;
+                    pendingBytes = bytes;
+                    RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes, REQ_SAVE_PDF);
+                    pendingExportOriginal = false;
+                    pendingExportReq = REQ_SAVE_PDF;
+                    pendingExportFileName = trip.suggestedFileName(".pdf");
+                    createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
+                });
+            }, "trip-pdf-map").start();
+            return;
+        }
         byte[] bytes = TripReport.pdfBytes(trip);
         pendingBytes = bytes;
         RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes, REQ_SAVE_PDF);
@@ -4285,8 +4357,7 @@ public final class MainActivity extends Activity {
             return;
         }
         BluetoothDevice device = devices.get(index);
-        String profileKey = rememberedProfileForAdapter(device.getAddress());
-        if (profileKey.isEmpty()) profileKey = "OBD Vehicle";
+        String profileKey = resolveTripProfileKey(device.getAddress());
 
         started = VehicleCheck.timestamp();
         reportStatus = "";

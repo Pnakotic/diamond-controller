@@ -37,7 +37,11 @@ final class TripReport {
     }
 
     static byte[] pdfBytes(TripRecorder.TripSummary trip) {
-        return formatPdf(trip);
+        return formatPdf(trip, null);
+    }
+
+    static byte[] pdfBytes(TripRecorder.TripSummary trip, PdfReportWriter.MapBackgroundImage bgMap) {
+        return formatPdf(trip, bgMap);
     }
 
     static byte[] markdownBytes(TripRecorder.TripSummary trip) {
@@ -57,6 +61,10 @@ final class TripReport {
     // =========================================================================
 
     static byte[] formatPdf(TripRecorder.TripSummary t) {
+        return formatPdf(t, null);
+    }
+
+    static byte[] formatPdf(TripRecorder.TripSummary t, PdfReportWriter.MapBackgroundImage bgMap) {
         PdfReportWriter pdf = new PdfReportWriter();
         String kicker = "Diamond Controller " + t.appVersion + " · Continuous Trip Telemetry Report";
         String subtitle = t.startedIso + " · " + t.headline()
@@ -110,7 +118,7 @@ final class TripReport {
             pdf.drawKeyValue("Engine monitor / MIL", milTxt);
         }
 
-        // Route Heatmaps (Vector GPS Track)
+        // Route Heatmaps (Vector GPS Track + optional embedded OSM street background)
         if (t.hasGpsTrack()) {
             pdf.drawSectionHeader((sec++) + ". GPS Route Heatmaps");
             List<double[]> alertPins = new ArrayList<>();
@@ -120,7 +128,7 @@ final class TripReport {
 
             TripRecorder.ChannelKey primaryKey = t.channelFor(TripRecorder.ChannelKey.SPEED) != null
                     ? TripRecorder.ChannelKey.SPEED : TripRecorder.ChannelKey.GPS_SPEED;
-            drawPdfHeatmapForKey(pdf, t, primaryKey, "Route Heatmap — Speed", alertPins);
+            drawPdfHeatmapForKey(pdf, t, primaryKey, "Route Heatmap — Speed", alertPins, bgMap);
 
             // Second heatmap for Boost, Catalyst/DPF B1S1, or RPM if recorded
             TripRecorder.ChannelKey secondKey = null;
@@ -133,7 +141,7 @@ final class TripReport {
             }
             if (secondKey != null && secondKey != primaryKey) {
                 String chName = t.channelNameFor(secondKey);
-                drawPdfHeatmapForKey(pdf, t, secondKey, "Route Heatmap — " + chName, alertPins);
+                drawPdfHeatmapForKey(pdf, t, secondKey, "Route Heatmap — " + chName, alertPins, bgMap);
             }
         }
 
@@ -207,7 +215,8 @@ final class TripReport {
     }
 
     private static void drawPdfHeatmapForKey(PdfReportWriter pdf, TripRecorder.TripSummary t,
-                                             TripRecorder.ChannelKey key, String title, List<double[]> alertPins) {
+                                             TripRecorder.ChannelKey key, String title,
+                                             List<double[]> alertPins, PdfReportWriter.MapBackgroundImage bgMap) {
         TripRecorder.ChannelStats cs = t.channelFor(key);
         List<double[]> pts = new ArrayList<>();
         double minV = Double.POSITIVE_INFINITY, maxV = Double.NEGATIVE_INFINITY;
@@ -222,7 +231,7 @@ final class TripReport {
         }
         if (pts.size() < 2) return;
         String unit = cs != null ? cs.unit : "";
-        pdf.drawRouteHeatmap(title, pts, minV, maxV, unit, alertPins);
+        pdf.drawRouteHeatmap(title, pts, minV, maxV, unit, alertPins, bgMap);
     }
 
     private static void drawPdfChartForKey(PdfReportWriter pdf, TripRecorder.TripSummary t,

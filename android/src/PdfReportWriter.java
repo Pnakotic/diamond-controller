@@ -25,12 +25,39 @@ final class PdfReportWriter {
     static final int TONE_INFO = 4;
     static final int TONE_MUTED = 5;
 
+    static final class MapBackgroundImage {
+        final byte[] jpegBytes;
+        final int widthPx;
+        final int heightPx;
+        final MapProjection.Viewport viewport;
+
+        MapBackgroundImage(byte[] jpegBytes, int widthPx, int heightPx, MapProjection.Viewport viewport) {
+            this.jpegBytes = jpegBytes;
+            this.widthPx = widthPx;
+            this.heightPx = heightPx;
+            this.viewport = viewport;
+        }
+
+        boolean isValid() {
+            return jpegBytes != null && jpegBytes.length > 0 && widthPx > 0 && heightPx > 0 && viewport != null;
+        }
+    }
+
     private final List<StringBuilder> pages = new ArrayList<>();
+    private final List<MapBackgroundImage> images = new ArrayList<>();
     private StringBuilder cur;
     private float y;
 
     PdfReportWriter() {
         newPage();
+    }
+
+    private String registerImage(MapBackgroundImage img) {
+        for (int i = 0; i < images.size(); i++) {
+            if (images.get(i) == img) return "/Im" + (i + 1);
+        }
+        images.add(img);
+        return "/Im" + images.size();
     }
 
     private void newPage() {
@@ -320,16 +347,23 @@ final class PdfReportWriter {
      */
     void drawRouteHeatmap(String title, List<double[]> pts, double minVal, double maxVal,
                           String unit, List<double[]> alertPins) {
+        drawRouteHeatmap(title, pts, minVal, maxVal, unit, alertPins, null);
+    }
+
+    void drawRouteHeatmap(String title, List<double[]> pts, double minVal, double maxVal,
+                          String unit, List<double[]> alertPins, MapBackgroundImage bgMap) {
         if (pts == null || pts.size() < 2) return;
         float boxH = 220f;
         ensureSpace(boxH + 28f);
         drawSubHeader(title);
 
         float bottomY = y - boxH;
-        fillRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.965f, 0.980f, 0.985f);
-        strokeRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.78f, 0.85f, 0.88f, 0.8f);
+        float padB = 34f;
+        float mapAreaH = boxH - padB;
+        boolean hasBgMap = bgMap != null && bgMap.isValid();
 
-        // Compute bounding box with cosine-latitude correction
+        fillRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.965f, 0.980f, 0.985f);
+
         double minLat = Double.POSITIVE_INFINITY, maxLat = Double.NEGATIVE_INFINITY;
         double minLon = Double.POSITIVE_INFINITY, maxLon = Double.NEGATIVE_INFINITY;
         for (double[] p : pts) {
@@ -343,7 +377,7 @@ final class PdfReportWriter {
         double spanLat = Math.max(0.0005, maxLat - minLat);
         double spanLonCorr = Math.max(0.0005, (maxLon - minLon) * cosLat);
 
-        float padL = 16f, padR = 16f, padT = 16f, padB = 34f;
+        float padL = 16f, padR = 16f, padT = 16f;
         float plotW = CONTENT_W - padL - padR;
         float plotH = boxH - padT - padB;
         double scale = Math.min(plotW / spanLonCorr, plotH / spanLat);
@@ -352,13 +386,21 @@ final class PdfReportWriter {
         float offX = MARGIN_X + padL + (float) ((plotW - drawW) * 0.5);
         float offY = bottomY + padB + (float) ((plotH - drawH) * 0.5);
 
-        // Subtle grid lines inside map frame
-        for (int g = 1; g <= 3; g++) {
-            float gx = MARGIN_X + (CONTENT_W * g / 4f);
-            float gy = bottomY + padB + (plotH * g / 4f);
-            drawLine(gx, bottomY + padB, gx, y - 4f, 0.90f, 0.93f, 0.94f, 0.4f);
-            drawLine(MARGIN_X + 4f, gy, MARGIN_X + CONTENT_W - 4f, gy, 0.90f, 0.93f, 0.94f, 0.4f);
+        if (hasBgMap) {
+            String imgName = registerImage(bgMap);
+            cur.append(String.format(Locale.ROOT, "q %.2f 0 0 %.2f %.2f %.2f cm %s Do Q\n",
+                    CONTENT_W, mapAreaH, MARGIN_X, bottomY + padB, imgName));
+            drawLine(MARGIN_X, bottomY + padB, MARGIN_X + CONTENT_W, bottomY + padB, 0.78f, 0.85f, 0.88f, 0.7f);
+        } else {
+            // Subtle grid lines inside map frame
+            for (int g = 1; g <= 3; g++) {
+                float gx = MARGIN_X + (CONTENT_W * g / 4f);
+                float gy = bottomY + padB + (plotH * g / 4f);
+                drawLine(gx, bottomY + padB, gx, y - 4f, 0.90f, 0.93f, 0.94f, 0.4f);
+                drawLine(MARGIN_X + 4f, gy, MARGIN_X + CONTENT_W - 4f, gy, 0.90f, 0.93f, 0.94f, 0.4f);
+            }
         }
+        strokeRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.78f, 0.85f, 0.88f, 0.8f);
 
         // Downsample to <= 500 segments for crisp compact vector PDF
         int step = Math.max(1, pts.size() / 500);
@@ -367,11 +409,19 @@ final class PdfReportWriter {
         boolean hasPrev = false;
         for (int i = 0; i < pts.size(); i += step) {
             double[] p = pts.get(i);
-            float px = offX + (float) (((p[1] - minLon) * cosLat) * scale);
-            float py = offY + (float) ((p[0] - minLat) * scale);
+            float px = hasBgMap
+                    ? projectBgX(bgMap.viewport, p[1])
+                    : offX + (float) (((p[1] - minLon) * cosLat) * scale);
+            float py = hasBgMap
+                    ? projectBgY(bgMap.viewport, p[0], bottomY + padB, mapAreaH)
+                    : offY + (float) ((p[0] - minLat) * scale);
             if (hasPrev) {
                 float t = (float) Math.max(0.0, Math.min(1.0, (p[2] - minVal) / valSpan));
                 float[] rgb = heatColor(t);
+                if (hasBgMap) {
+                    cur.append(String.format(Locale.ROOT, "q 4.00 w 1 J 1 1 1 RG %.2f %.2f m %.2f %.2f l S Q\n",
+                            prevX, prevY, px, py));
+                }
                 cur.append(String.format(Locale.ROOT, "q 2.40 w 1 J %.3f %.3f %.3f RG %.2f %.2f m %.2f %.2f l S Q\n",
                         rgb[0], rgb[1], rgb[2], prevX, prevY, px, py));
             }
@@ -381,11 +431,19 @@ final class PdfReportWriter {
         }
         // Ensure last point connects
         double[] lastPt = pts.get(pts.size() - 1);
-        float lastX = offX + (float) (((lastPt[1] - minLon) * cosLat) * scale);
-        float lastY = offY + (float) ((lastPt[0] - minLat) * scale);
+        float lastX = hasBgMap
+                ? projectBgX(bgMap.viewport, lastPt[1])
+                : offX + (float) (((lastPt[1] - minLon) * cosLat) * scale);
+        float lastY = hasBgMap
+                ? projectBgY(bgMap.viewport, lastPt[0], bottomY + padB, mapAreaH)
+                : offY + (float) ((lastPt[0] - minLat) * scale);
         if (hasPrev && (Math.abs(lastX - prevX) > 0.2f || Math.abs(lastY - prevY) > 0.2f)) {
             float t = (float) Math.max(0.0, Math.min(1.0, (lastPt[2] - minVal) / valSpan));
             float[] rgb = heatColor(t);
+            if (hasBgMap) {
+                cur.append(String.format(Locale.ROOT, "q 4.00 w 1 J 1 1 1 RG %.2f %.2f m %.2f %.2f l S Q\n",
+                        prevX, prevY, lastX, lastY));
+            }
             cur.append(String.format(Locale.ROOT, "q 2.40 w 1 J %.3f %.3f %.3f RG %.2f %.2f m %.2f %.2f l S Q\n",
                     rgb[0], rgb[1], rgb[2], prevX, prevY, lastX, lastY));
         }
@@ -395,8 +453,12 @@ final class PdfReportWriter {
             int maxPins = Math.min(alertPins.size(), 30);
             for (int i = 0; i < maxPins; i++) {
                 double[] ap = alertPins.get(i);
-                float ax = offX + (float) (((ap[1] - minLon) * cosLat) * scale);
-                float ay = offY + (float) ((ap[0] - minLat) * scale);
+                float ax = hasBgMap
+                        ? projectBgX(bgMap.viewport, ap[1])
+                        : offX + (float) (((ap[1] - minLon) * cosLat) * scale);
+                float ay = hasBgMap
+                        ? projectBgY(bgMap.viewport, ap[0], bottomY + padB, mapAreaH)
+                        : offY + (float) ((ap[0] - minLat) * scale);
                 if (ax >= MARGIN_X + 4f && ax <= MARGIN_X + CONTENT_W - 4f && ay >= bottomY + padB && ay <= y - 4f) {
                     fillRect(ax - 2.5f, ay - 2.5f, 5f, 5f, 0.78f, 0.14f, 0.14f);
                 }
@@ -405,8 +467,12 @@ final class PdfReportWriter {
 
         // Start (A, green) & End (B, crimson) markers
         double[] firstPt = pts.get(0);
-        float startX = offX + (float) (((firstPt[1] - minLon) * cosLat) * scale);
-        float startY = offY + (float) ((firstPt[0] - minLat) * scale);
+        float startX = hasBgMap
+                ? projectBgX(bgMap.viewport, firstPt[1])
+                : offX + (float) (((firstPt[1] - minLon) * cosLat) * scale);
+        float startY = hasBgMap
+                ? projectBgY(bgMap.viewport, firstPt[0], bottomY + padB, mapAreaH)
+                : offY + (float) ((firstPt[0] - minLat) * scale);
         fillRect(startX - 5f, startY - 5f, 10f, 10f, 0.05f, 0.45f, 0.30f);
         drawText(startX - 2.6f, startY - 2.6f, "F2", 7.2f, 1f, 1f, 1f, "A");
         fillRect(lastX - 5f, lastY - 5f, 10f, 10f, 0.68f, 0.12f, 0.12f);
@@ -415,6 +481,11 @@ final class PdfReportWriter {
         // North indicator (top-right inside frame)
         float nx = MARGIN_X + CONTENT_W - 18f;
         float ny = y - 16f;
+        if (hasBgMap) {
+            fillRect(nx - 8f, ny - 12f, 16f, 22f, 0.98f, 0.99f, 0.99f);
+            fillRect(MARGIN_X + 6f, y - 16f, 106f, 11f, 0.98f, 0.99f, 0.99f);
+            drawText(MARGIN_X + 9f, y - 13f, "F1", 6.8f, 0.22f, 0.32f, 0.38f, "Map (c) OpenStreetMap");
+        }
         drawText(nx - 2.5f, ny, "F2", 8f, 0.25f, 0.35f, 0.40f, "N");
         drawLine(nx, ny - 10f, nx, ny - 2f, 0.25f, 0.35f, 0.40f, 0.9f);
 
@@ -435,7 +506,10 @@ final class PdfReportWriter {
                 String.format(Locale.ROOT, "%.1f%s", maxVal, u));
 
         // Proportionally accurate metric scale bar on bottom-right (#116)
-        double widthMeters = (plotW / scale) * 111320.0;
+        float refPlotW = hasBgMap ? CONTENT_W : plotW;
+        double widthMeters = hasBgMap
+                ? (bgMap.viewport.metersPerPx() * bgMap.viewport.widthPx)
+                : ((plotW / scale) * 111320.0);
         double targetMeters = widthMeters * 0.14;
         double[] niceSteps = {5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 50000, 100000};
         double barMeters = niceSteps[0];
@@ -443,13 +517,13 @@ final class PdfReportWriter {
             if (cand <= targetMeters * 1.45) barMeters = cand;
             else break;
         }
-        float barW = (float) (plotW * (barMeters / Math.max(1.0, widthMeters)));
+        float barW = (float) (refPlotW * (barMeters / Math.max(1.0, widthMeters)));
         if (barW < 24f) {
             barW = 24f;
-            barMeters = widthMeters * (barW / plotW);
+            barMeters = widthMeters * (barW / refPlotW);
         } else if (barW > 90f) {
             barW = 90f;
-            barMeters = widthMeters * (barW / plotW);
+            barMeters = widthMeters * (barW / refPlotW);
         }
         String scaleTxt = barMeters >= 1000.0
                 ? String.format(Locale.ROOT, "~%.1f km", barMeters / 1000.0)
@@ -463,6 +537,18 @@ final class PdfReportWriter {
         drawText(MARGIN_X + 168f, legY + 2f, "F1", 7.5f, 0.35f, 0.43f, 0.48f, "A=Start   B=Finish");
 
         y = bottomY - 10f;
+    }
+
+    private static float projectBgX(MapProjection.Viewport vp, double lon) {
+        double frac = vp.projectX(lon) / Math.max(1.0, vp.widthPx);
+        double clamped = Math.max(0.01, Math.min(0.99, frac));
+        return MARGIN_X + (float) (clamped * CONTENT_W);
+    }
+
+    private static float projectBgY(MapProjection.Viewport vp, double lat, float mapBottomY, float mapAreaH) {
+        double frac = vp.projectY(lat) / Math.max(1.0, vp.heightPx);
+        double clamped = Math.max(0.02, Math.min(0.98, frac));
+        return (mapBottomY + mapAreaH) - (float) (clamped * mapAreaH);
     }
 
     /**
@@ -610,11 +696,21 @@ final class PdfReportWriter {
         // 4: Font F2 (Helvetica-Bold)
         // 5: Font F3 (Courier)
         // For page i (0..N-1): contentObj = 6 + 2*i, pageObj = 7 + 2*i
-        int totalObjects = 5 + (pageCount * 2);
+        // For image j (0..M-1): imgObj = 6 + 2*N + j
+        int firstImageId = 6 + (pageCount * 2);
+        int totalObjects = 5 + (pageCount * 2) + images.size();
         StringBuilder kids = new StringBuilder();
         for (int i = 0; i < pageCount; i++) {
             if (i > 0) kids.append(' ');
             kids.append(7 + (2 * i)).append(" 0 R");
+        }
+        StringBuilder xobjRes = new StringBuilder();
+        if (!images.isEmpty()) {
+            xobjRes.append(" /XObject <<");
+            for (int j = 0; j < images.size(); j++) {
+                xobjRes.append(" /Im").append(j + 1).append(' ').append(firstImageId + j).append(" 0 R");
+            }
+            xobjRes.append(" >>");
         }
 
         // 1: Catalog
@@ -645,8 +741,20 @@ final class PdfReportWriter {
 
             offsets.add(out.size());
             writeAscii(out, pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-                    + "/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> "
+                    + "/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >>" + xobjRes + " >> "
                     + "/Contents " + contentId + " 0 R >>\nendobj\n");
+        }
+
+        for (int j = 0; j < images.size(); j++) {
+            int imgId = firstImageId + j;
+            MapBackgroundImage img = images.get(j);
+            offsets.add(out.size());
+            writeAscii(out, imgId + " 0 obj\n<< /Type /XObject /Subtype /Image "
+                    + "/Width " + img.widthPx + " /Height " + img.heightPx
+                    + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+                    + img.jpegBytes.length + " >>\nstream\n");
+            out.write(img.jpegBytes, 0, img.jpegBytes.length);
+            writeAscii(out, "\nendstream\nendobj\n");
         }
 
         int xrefStart = out.size();

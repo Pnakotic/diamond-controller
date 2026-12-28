@@ -63,8 +63,8 @@ final class SensorAlerts {
             return Alert.NONE;
         }
         if (lower.contains("boost")) {
-            if (num >= 180.0) return new Alert(Level.CRITICAL, "Overboost (>=+180 kPa)");
-            if (num >= 155.0) return new Alert(Level.WARN, "High boost (>=+155 kPa)");
+            if (num >= 195.0) return new Alert(Level.CRITICAL, "Overboost (>=+195 kPa)");
+            if (num >= 175.0) return new Alert(Level.WARN, "High boost (>=+175 kPa)");
             return Alert.NONE;
         }
         if (lower.contains("egr error")) {
