@@ -393,6 +393,8 @@ final class VehicleCheck {
         lastObdDtcs = Collections.unmodifiableList(all);
 
         boolean anyFailed = stored.failed() || pending.failed() || permanent.failed();
+        boolean anyUnavailable = stored.unavailable() || pending.unavailable() || permanent.unavailable();
+        boolean partialCoverage = anyFailed || anyUnavailable;
         MultiEcuScan.Status status;
         if (!all.isEmpty()) {
             status = MultiEcuScan.Status.FAULT;
@@ -415,7 +417,7 @@ final class VehicleCheck {
                 + ",0A=" + permanent.state.name();
         return new MultiEcuScan.ModuleResult(
                 "Engine ECU (OBD-II)", "7E0", source, status, "", detail.toString(),
-                all, anyFailed, modeCoverage);
+                all, partialCoverage, modeCoverage);
     }
 
     private static String summarizeObdModes(StoredCodes.Result stored,
@@ -548,7 +550,15 @@ final class VehicleCheck {
             if (pending.confirmed() && permanent.confirmed()) {
                 return "Code check complete. No stored, pending, or permanent trouble codes reported. Nothing cleared.";
             }
+            if (pending.unavailable() || permanent.unavailable()) {
+                return "Partial code check. " + summarizeObdModes(stored, pending, permanent, true) + ". Nothing cleared.";
+            }
             return "Code check complete. " + summarizeObdModes(stored, pending, permanent, true) + ". Nothing cleared.";
+        }
+        if (pending.unavailable() || permanent.unavailable()) {
+            return "Partial code check: " + lastObdDtcs.size()
+                    + (lastObdDtcs.size() == 1 ? " trouble code" : " trouble codes")
+                    + " found (" + summarizeObdModes(stored, pending, permanent, false) + "). Nothing cleared.";
         }
         return "Code check complete. " + lastObdDtcs.size()
                 + (lastObdDtcs.size() == 1 ? " trouble code" : " trouble codes") + " found. Nothing cleared.";
@@ -577,6 +587,10 @@ final class VehicleCheck {
             return healthReport.headline() + ". " + reason + " Reconnect and retry.";
         }
         if (healthReport.incomplete) {
+            if (!healthReport.partialCoverageNote.isEmpty()
+                    && healthReport.unscannedCount == 0 && healthReport.errorCount == 0) {
+                return healthReport.headline() + ". Incomplete coverage (" + healthReport.partialCoverageNote + ").";
+            }
             return healthReport.headline() + ". Incomplete coverage — some modules could not be scanned or read.";
         }
         return healthReport.headline() + ". Read-only scan complete.";
@@ -1299,35 +1313,51 @@ final class VehicleCheck {
         String snapReason = checkStationaryPair(lastSnapshotRpmRaw, lastSnapshotSpeedRaw, "Stopped after snapshot");
         if (snapReason != null) {
             inspectionReport = new InspectionReport.Report(
-                    ts, "1.3.1", null, null, null, lastTelemetry,
+                    ts, InspectionReport.APP_VERSION, null, null, null, lastTelemetry,
                     lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, snapReason,
                     adapterInfo, supportedPidHexList());
             publish(inspectionReport.text);
             return inspectionReport.headline + ". " + snapReason;
         }
 
-        if (cancel.cancelled()) return "Check cancelled.";
-        publish("Step 2/4 · Reading Emissions Readiness & Freeze Frame…");
-        readReadinessAndFreeze(first);
+        MultiEcuScan.ModuleResult engine = null;
+        try {
+            if (cancel.cancelled()) return "Check cancelled.";
+            publish("Step 2/4 · Reading Emissions Readiness & Freeze Frame…");
+            readReadinessAndFreeze(first);
 
-        if (cancel.cancelled()) return "Check cancelled.";
-        publish("Step 3/4 · Reading Mode 09 ECU Info (VIN, CALID, CVN, IPT)…");
-        readVehicleInfo();
+            if (cancel.cancelled()) return "Check cancelled.";
+            publish("Step 3/4 · Reading Mode 09 ECU Info (VIN, CALID, CVN, IPT)…");
+            readVehicleInfo();
 
-        if (cancel.cancelled()) return "Check cancelled.";
-        publish("Step 4/4 · Reading Engine OBD-II & verifying stationary state before CAN module scan…");
-        MultiEcuScan.ModuleResult engine = queryEngineModule(first);
+            if (cancel.cancelled()) return "Check cancelled.";
+            publish("Step 4/4 · Reading Engine OBD-II & verifying stationary state before CAN module scan…");
+            engine = queryEngineModule(first);
 
-        // Recheck RPM and speed from Engine ECU 7E8 immediately before opening CAN module sessions (#71).
-        String preScanReason = recheckStationaryBeforeModuleScan();
-        if (preScanReason != null) {
-            healthReport = new MultiEcuScan.Report(ts, Collections.singletonList(engine), true, preScanReason);
+            // Recheck RPM and speed from Engine ECU 7E8 immediately before opening CAN module sessions (#71).
+            String preScanReason = recheckStationaryBeforeModuleScan();
+            if (preScanReason != null) {
+                healthReport = new MultiEcuScan.Report(ts, Collections.singletonList(engine), true, preScanReason);
+                inspectionReport = new InspectionReport.Report(
+                        ts, InspectionReport.APP_VERSION, vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
+                        lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, preScanReason,
+                        adapterInfo, supportedPidHexList());
+                publish(inspectionReport.text);
+                return inspectionReport.headline + ". " + preScanReason;
+            }
+        } catch (IOException e) {
+            if (cancel.cancelled()) throw e;
+            // Retain all completed inspection steps in an exportable partial report without sending further commands (#95).
+            String reason = "Interrupted or invalid reply at " + current + ".";
+            if (engine != null && healthReport == null) {
+                healthReport = new MultiEcuScan.Report(ts, Collections.singletonList(engine), true, reason);
+            }
             inspectionReport = new InspectionReport.Report(
-                    ts, "1.3.1", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
-                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, preScanReason,
+                    ts, InspectionReport.APP_VERSION, vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
+                    lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, reason,
                     adapterInfo, supportedPidHexList());
             publish(inspectionReport.text);
-            return inspectionReport.headline + ". " + preScanReason;
+            return inspectionReport.headline + ". " + reason + " Reconnect and retry.";
         }
 
         publish("Step 4/4 · Scanning all Mitsubishi CAN modules…");
@@ -1341,7 +1371,7 @@ final class VehicleCheck {
         }
 
         inspectionReport = new InspectionReport.Report(
-                ts, "1.3.1", vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
+                ts, InspectionReport.APP_VERSION, vehicleInfoReport, healthReport, readinessReport, lastTelemetry,
                 lastSnapshotReceived, lastSnapshotExpected, lastSnapshotPartial, "",
                 adapterInfo, supportedPidHexList());
         publish(inspectionReport.text);

@@ -25,7 +25,7 @@ import app.asx.adaptercheck.VehicleCheck.Mode;
 import java.util.*;
 
 public final class MainActivity extends Activity {
-    static final String VERSION = "1.3.1";
+    static final String VERSION = InspectionReport.APP_VERSION;
     private static final UUID SPP = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
     private static final String PREFS = "diamond_prefs";
     private static final String PREF_THEME = "theme_mode";
@@ -427,7 +427,7 @@ public final class MainActivity extends Activity {
         secDiagBody = (LinearLayout) diagParts[1];
         secDiagBody.addView(twoColRow(
                 buildActionTile("Scan all ECUs", "10 CAN modules + OBD", true, v -> confirmHealthScan()),
-                buildActionTile("Inspection report", "4-step HTML / TXT", true, v -> confirmInspectionReport()),
+                buildActionTile("Inspection report", "4-step PDF / HTML / MD", true, v -> confirmInspectionReport()),
                 6));
         secDiagBody.addView(twoColRow(
                 buildActionTile("Live sensors", "Core / Diesel / Ext / Custom", false, v -> chooseLivePreset()),
@@ -1722,7 +1722,10 @@ public final class MainActivity extends Activity {
         banner.addView(sub);
 
         if (!isSessionActive() && activeInspection == null) {
-            Button exportBtn = makeButton("Export health report (PDF / HTML / Markdown)…",
+            String btnLabel = health.modules.size() > 1
+                    ? "Export health report (PDF / HTML / Markdown)…"
+                    : "Export engine codes report (PDF / HTML / Markdown)…";
+            Button exportBtn = makeButton(btnLabel,
                     theme.accent, theme.accentText,
                     v -> showReportExportPicker(InspectionReport.Report.forHealthScan(
                             VERSION, health, maskedVin, vehicleId, lastScanAdapterInfo)));
@@ -3046,8 +3049,9 @@ public final class MainActivity extends Activity {
     }
 
     private void showReportExportPicker(InspectionReport.Report insp) {
-        if (insp == null || !canPresentDialog()) return;
-        String title = insp.healthOnly ? "Export Health Report" : "Export Inspection Report";
+        if (insp == null || !canPresentDialog() || isSessionActive()) return;
+        String title = insp.engineCodesOnly ? "Export Engine Codes Report"
+                : (insp.healthOnly ? "Export Health Report" : "Export Inspection Report");
         String[] options = new String[]{
                 "PDF document (.pdf) — standalone printable report",
                 "HTML document (.html) — offline web & print view",
@@ -3055,6 +3059,7 @@ public final class MainActivity extends Activity {
         };
         dialog().setTitle(title)
                 .setItems(options, (d, which) -> {
+                    if (isSessionActive()) return;
                     if (which == 0) exportInspectionPdf(insp);
                     else if (which == 1) exportInspectionHtml(insp);
                     else if (which == 2) exportInspectionMarkdown(insp);
@@ -3122,34 +3127,28 @@ public final class MainActivity extends Activity {
             return RetainedDiagnostics.readPendingCsv(getCacheDir());
         }
         if (request == REQ_SAVE_HTML) {
-            byte[] cached = RetainedDiagnostics.readPendingHtml(getCacheDir());
-            if (cached != null) return cached;
             if (activeInspection != null) return activeInspection.htmlBytes();
             if (activeHealthReport != null) {
                 return InspectionReport.Report.forHealthScan(
                         VERSION, activeHealthReport, "", "", lastScanAdapterInfo).htmlBytes();
             }
-            return null;
+            return RetainedDiagnostics.readPendingHtml(getCacheDir());
         }
         if (request == REQ_SAVE_PDF) {
-            byte[] cached = RetainedDiagnostics.readPendingPdf(getCacheDir());
-            if (cached != null) return cached;
             if (activeInspection != null) return activeInspection.pdfBytes();
             if (activeHealthReport != null) {
                 return InspectionReport.Report.forHealthScan(
                         VERSION, activeHealthReport, "", "", lastScanAdapterInfo).pdfBytes();
             }
-            return null;
+            return RetainedDiagnostics.readPendingPdf(getCacheDir());
         }
         if (request == REQ_SAVE_MD) {
-            byte[] cached = RetainedDiagnostics.readPendingMarkdown(getCacheDir());
-            if (cached != null) return cached;
             if (activeInspection != null) return activeInspection.markdownBytes();
             if (activeHealthReport != null) {
                 return InspectionReport.Report.forHealthScan(
                         VERSION, activeHealthReport, "", "", lastScanAdapterInfo).markdownBytes();
             }
-            return null;
+            return RetainedDiagnostics.readPendingMarkdown(getCacheDir());
         }
         if (request == REQ_SAVE_STAGED_CUF) {
             return RetainedDiagnostics.readPendingUnappliedCuf(getCacheDir());
@@ -3390,6 +3389,12 @@ public final class MainActivity extends Activity {
                 } else {
                     notifyUser("Choose a valid .kon, .cuf, or Diamond Controller report file.");
                 }
+            } finally {
+                if (request == REQ_SAVE_STAGED_CUF) RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
+                else if (request == REQ_SAVE_CSV) RetainedDiagnostics.clearPendingCsv(getCacheDir());
+                else if (request == REQ_SAVE_HTML) RetainedDiagnostics.clearPendingHtml(getCacheDir());
+                else if (request == REQ_SAVE_PDF) RetainedDiagnostics.clearPendingPdf(getCacheDir());
+                else if (request == REQ_SAVE_MD) RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
             }
         }, "report-file").start();
     }
@@ -3507,7 +3512,7 @@ public final class MainActivity extends Activity {
                         + "2. Emissions Readiness & Freeze Frame\n"
                         + "3. Mode 09 ECU Info (masked VIN, CALID, CVN, IPT)\n"
                         + "4. Multi-ECU Health Scan (Engine + 10 CAN modules)\n\n"
-                        + "Compiles a printable offline HTML workshop report and plain-text summary.")
+                        + "Compiles a complete offline workshop report exportable as PDF, HTML, Markdown, or plain text.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Run inspection", (d, w) -> startSession(Mode.INSPECTION_REPORT, null))
                 .show();

@@ -154,15 +154,18 @@ final class RetainedDiagnostics {
     }
 
     private static boolean writeCacheFile(File cacheDir, String name, byte[] bytes) {
-        if (cacheDir == null || bytes == null || bytes.length == 0) return false;
+        if (cacheDir == null) return false;
+        File out = new File(cacheDir, name);
+        if (out.exists()) out.delete();
+        if (bytes == null || bytes.length == 0) return false;
         try {
             if (!cacheDir.exists() && !cacheDir.mkdirs()) return false;
-            File out = new File(cacheDir, name);
             try (FileOutputStream fos = new FileOutputStream(out)) {
                 fos.write(bytes);
             }
             return true;
         } catch (IOException | RuntimeException e) {
+            if (out.exists()) out.delete();
             return false;
         }
     }

@@ -22,6 +22,8 @@ final class StoredCodes {
 
         boolean confirmed() { return state == State.OK; }
         boolean failed() { return state == State.INVALID; }
+        boolean unavailable() { return state == State.UNAVAILABLE; }
+        boolean incomplete() { return state == State.INVALID || state == State.UNAVAILABLE; }
     }
 
     private StoredCodes() {}
