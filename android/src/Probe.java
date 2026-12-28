@@ -142,6 +142,7 @@ final class Probe {
         if (cmd == null) return 512;
         String upper = cmd.trim().toUpperCase(Locale.ROOT);
         if (upper.equals("03") || upper.equals("07") || upper.equals("0A")
+                || upper.startsWith("09")
                 || upper.startsWith("18") || upper.startsWith("19")
                 || upper.startsWith("1A") || upper.startsWith("21")
                 || upper.startsWith("22")) {

@@ -86,13 +86,21 @@ final class WriteSessionHost {
                                VehicleCheck.WriteRequest writeReq,
                                Etacs.Sleeper sleeper, Etacs.BackupSink backupSink,
                                long timeoutMs, Listener initialListener) {
+        return start(mode, started, transport, writeReq, null, sleeper, backupSink, timeoutMs, initialListener);
+    }
+
+    synchronized boolean start(Mode mode, String started, Transport transport,
+                               VehicleCheck.WriteRequest writeReq,
+                               VehicleCheck.ClearRequest clearReq,
+                               Etacs.Sleeper sleeper, Etacs.BackupSink backupSink,
+                               long timeoutMs, Listener initialListener) {
         if (!VehicleCheck.isWriteMode(mode)) {
             throw new IllegalArgumentException("WriteSessionHost only hosts write modes: " + mode);
         }
         if (active != null) return false;
         pendingCompletion = null;
         listener = initialListener;
-        ActiveWrite job = new ActiveWrite(mode, started, transport, writeReq, sleeper, backupSink, timeoutMs);
+        ActiveWrite job = new ActiveWrite(mode, started, transport, writeReq, clearReq, sleeper, backupSink, timeoutMs);
         active = job;
         Thread worker = new Thread(job, "etacs-write-session");
         worker.start();
@@ -200,6 +208,7 @@ final class WriteSessionHost {
         final String started;
         final Transport transport;
         final VehicleCheck.WriteRequest writeReq;
+        final VehicleCheck.ClearRequest clearReq;
         final Etacs.Sleeper sleeper;
         final Etacs.BackupSink backupSink;
         final long timeoutMs;
@@ -207,16 +216,17 @@ final class WriteSessionHost {
         volatile boolean cancelled;
         volatile boolean forceCancelled;
         volatile String cancelReason = "";
-        String statusText = "Connecting for ETACS write…";
+        String statusText = "Connecting for ECU operation…";
         String summaryText = "";
 
         ActiveWrite(Mode mode, String started, Transport transport,
-                    VehicleCheck.WriteRequest writeReq, Etacs.Sleeper sleeper,
-                    Etacs.BackupSink backupSink, long timeoutMs) {
+                    VehicleCheck.WriteRequest writeReq, VehicleCheck.ClearRequest clearReq,
+                    Etacs.Sleeper sleeper, Etacs.BackupSink backupSink, long timeoutMs) {
             this.mode = mode;
             this.started = started == null ? "" : started;
             this.transport = transport;
             this.writeReq = writeReq;
+            this.clearReq = clearReq;
             this.sleeper = sleeper;
             this.backupSink = backupSink;
             this.timeoutMs = timeoutMs;
@@ -252,10 +262,12 @@ final class WriteSessionHost {
                         OutputStream out = transport.output();
                         publishStatus(this, writeReq != null
                                 ? "Verifying safety gates & writing ETACS…"
-                                : "Connecting to ETACS…");
+                                : (clearReq != null ? "Clearing " + clearReq.moduleName + " trouble codes…"
+                                : "Connecting to ETACS…"));
                         Probe.Display display = text -> publishProgress(this, text);
                         VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled,
                                 writeReq, sleeper, backupSink);
+                        if (clearReq != null) check.setClearRequest(clearReq);
                         result = check.run(mode);
                         cap = check.lastCapture();
                         outcome = check.lastWriteOutcome();

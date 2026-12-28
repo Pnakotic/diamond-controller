@@ -17,6 +17,7 @@ final class EtacsDtc {
         final int failureTypeByte;
         final String rawCodeHex;
         final String failureTypeDesc;
+        final String hint;
 
         Entry(String code, boolean active, int status) {
             this(code, active, status, active ? "active" : "stored", -1, "");
@@ -37,6 +38,7 @@ final class EtacsDtc {
             this.failureTypeByte = failureTypeByte;
             this.rawCodeHex = rawCodeHex == null ? "" : rawCodeHex.toUpperCase(Locale.ROOT);
             this.failureTypeDesc = failureTypeByte >= 0 ? describeFtb(failureTypeByte) : "";
+            this.hint = DtcCatalog.hint(code);
         }
 
         String displayCode() {

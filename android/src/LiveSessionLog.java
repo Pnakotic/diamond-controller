@@ -45,11 +45,23 @@ final class LiveSessionLog {
         }
     }
 
+    private static final int MAX_SERIES_POINTS = 60;
+
     private final List<String> columns = new ArrayList<>();
     private final Set<String> columnSet = new LinkedHashSet<>();
     private final Map<String, Peak> peaks = new LinkedHashMap<>();
+    private final Map<String, List<Double>> series = new LinkedHashMap<>();
     private final List<Row> rows = new ArrayList<>();
     private boolean extended;
+    private boolean customPreset;
+
+    void setCustomPreset(boolean custom) {
+        this.customPreset = custom;
+    }
+
+    boolean isCustomPreset() {
+        return customPreset;
+    }
 
     void record(VehicleCheck.TelemetryFrame frame) {
         if (frame == null || !frame.live) return;
@@ -78,6 +90,16 @@ final class LiveSessionLog {
         } catch (NumberFormatException e) {
             return;
         }
+        List<Double> pts = series.get(label);
+        if (pts == null) {
+            pts = new ArrayList<>();
+            series.put(label, pts);
+        }
+        if (pts.size() >= MAX_SERIES_POINTS) {
+            pts.remove(0);
+        }
+        pts.add(num);
+
         String compact = compactDisplay(m.group(1), m.group(2));
         Peak prev = peaks.get(label);
         if (prev == null) {
@@ -106,6 +128,11 @@ final class LiveSessionLog {
         return peaks.get(label);
     }
 
+    List<Double> seriesFor(String label) {
+        List<Double> pts = series.get(label);
+        return pts == null ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(pts));
+    }
+
     int rowCount() {
         return rows.size();
     }
@@ -115,7 +142,7 @@ final class LiveSessionLog {
     }
 
     String suggestedFileName(String dateStamp) {
-        String tag = extended ? "live-extended" : "live-core";
+        String tag = customPreset ? "live-custom" : (extended ? "live-extended" : "live-core");
         return "Diamond-" + tag + "-" + dateStamp + ".csv";
     }
 

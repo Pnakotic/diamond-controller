@@ -1527,7 +1527,261 @@ public final class VehicleTest {
             tmpCache.delete();
         }
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2 (#15-#26) & v1.2.0 (#28-#38) checks passed");
+        // =========================================================================
+        // 23. v1.2.0 Extended Diagnostics & Workshop Features Suite (7 features)
+        // =========================================================================
+
+        // 23a. Mode 09 ECU Info (VIN, CALID, CVN, Diesel IPT) + honest unavailable/declined handling
+        String calIdHex = "490401" + "31383630423537383031000000000000"; // "1860B57801"
+        String vin09Hex = "490201" + "4A4D42584E47413257435A303030303031"; // JMBXNGA2WCZ000001
+        String cvn09Hex = "490601A1B2C3D4";
+        // Diesel IPT (090B): count=10 words: OBDCOND=250 (00FA), IGNCNTR=412 (019C),
+        // pair0 NMHC=10/250, pair1 NOx=0/250, pair2 NOxAds=0/250, pair3 PM/DPF=180/250 (00B4/00FA)
+        String ipt09BHex = "490B0A00FA019C000A00FA000000FA000000FA00B400FA";
+        // 0900 bitmap advertising 02, 04, 06, 0B -> bits 30,28,26,21 -> 0x54200000
+        String mode09In = INIT
+                + singleFrameFor("7E8", "49000154200000") + ">"
+                + framesFor("7E8", vin09Hex) + ">"
+                + framesFor("7E8", calIdHex) + ">"
+                + singleFrameFor("7E8", cvn09Hex) + ">"
+                + framesFor("7E8", ipt09BHex) + ">"
+                + "OK>";
+        VehicleCheck vInfoCheck = new VehicleCheck(
+                new ByteArrayInputStream(mode09In.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        String vInfoSum = vInfoCheck.run(Mode.VEHICLE_INFO);
+        ObdVehicleInfo.Report vi = vInfoCheck.lastVehicleInfo();
+        assert vi != null && vi.hasAnyData()
+                && vi.maskedVin.equals("JMBXNGA2WCZ******")
+                && !vi.text.contains("000001") // raw VIN must never leak in report text
+                && vi.calibrationIds.size() == 1 && vi.calibrationIds.get(0).equals("1860B57801")
+                && vi.cvns.size() == 1 && vi.cvns.get(0).equals("A1B2C3D4")
+                && vi.ipt != null && vi.ipt.compression && vi.ipt.obdConditions == 250 && vi.ipt.ignitionCycles == 412
+                && vi.text.contains("PM Filter (DPF) · 180 / 250 (0.72)") : vi == null ? vInfoSum : vi.text;
+
+        // Mode 09 unavailable / declined handling
+        String mode09FailIn = INIT
+                + "NO DATA>"                           // 0900
+                + singleFrameFor("7E8", "7F0911") + ">" // 0902 unsupported
+                + singleFrameFor("7E8", "7F0922") + ">" // 0904 declined
+                + "NO DATA>"                           // 0906 unavailable
+                + "NO DATA>NO DATA>"                   // 090B, 0908 unavailable
+                + "OK>";
+        VehicleCheck vInfoFailCheck = new VehicleCheck(
+                new ByteArrayInputStream(mode09FailIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        vInfoFailCheck.run(Mode.VEHICLE_INFO);
+        ObdVehicleInfo.Report viFail = vInfoFailCheck.lastVehicleInfo();
+        assert viFail != null && !viFail.hasAnyData()
+                && viFail.vinState == ObdVehicleInfo.FieldState.UNSUPPORTED
+                && viFail.calIdState == ObdVehicleInfo.FieldState.DECLINED
+                && viFail.cvnState == ObdVehicleInfo.FieldState.UNAVAILABLE : viFail.text;
+
+        // 23b. Live Sparkline series tracking + Custom PID Watchlist (Mode.LIVE_CUSTOM)
+        LiveSessionLog sparkLog = new LiveSessionLog();
+        sparkLog.setCustomPreset(true);
+        for (int s = 1; s <= 75; s++) {
+            sparkLog.record(new VehicleCheck.TelemetryFrame(s, "2026-12-28 11:00:00 +0000", true, false, false,
+                    Collections.singletonList(new VehicleCheck.TelemetryItem("Engine speed", (800 + s * 10) + " rpm", "Engine", false))));
+        }
+        List<Double> rpmSeries = sparkLog.seriesFor("Engine speed");
+        assert rpmSeries.size() == 60 && rpmSeries.get(0) == 960.0 && rpmSeries.get(59) == 1550.0 : rpmSeries.size();
+        assert sparkLog.suggestedFileName("20261228").equals("Diamond-live-custom-20261228.csv");
+
+        final boolean[] stopCustomLive = {false};
+        ByteArrayOutputStream customLiveCmds = new ByteArrayOutputStream();
+        List<VehicleCheck.TelemetryFrame> customFrames = new ArrayList<>();
+        VehicleCheck customLiveCheck = new VehicleCheck(
+                new ByteArrayInputStream((boostInit + "12.4V>7E804410C0D4B>7E803410B78>7E803413365>OK>").getBytes(StandardCharsets.US_ASCII)),
+                customLiveCmds, text -> {}, () -> stopCustomLive[0], null, NO_SLEEP);
+        customLiveCheck.setCustomLivePids(Arrays.asList(Parameter.RPM, Parameter.INTAKE_PRESSURE, Parameter.BAROMETER));
+        customLiveCheck.setTelemetryListener(f -> { customFrames.add(f); stopCustomLive[0] = true; });
+        String customLiveSum = customLiveCheck.run(Mode.LIVE_CUSTOM);
+        String customSent = new String(customLiveCmds.toByteArray(), StandardCharsets.US_ASCII);
+        assert customLiveSum.equals("Live stopped.") && customFrames.size() == 1 : customLiveSum;
+        assert !customSent.contains("0105\r") && !customSent.contains("010D\r") : "Unselected PIDs should not be polled: " + customSent;
+        boolean customHasBoost = false;
+        for (VehicleCheck.TelemetryItem it : customFrames.get(0).items) {
+            if (it.label.equals("Boost (gauge)") && it.value.equals("+19 kPa (+0.19 bar)")) customHasBoost = true;
+        }
+        assert customHasBoost : "Custom PID watchlist with MAP+Baro must auto-compute Boost";
+
+        // 23c. Battery, Cranking & Alternator Health Test (end-to-end Mode.BATTERY_TEST + edge grades)
+        StringBuilder batIn = new StringBuilder(INIT);
+        // 3 resting samples (12.6V, 0 RPM)
+        batIn.append("12.6V>7E804410C0000>12.6V>7E804410C0000>12.5V>7E804410C0000>");
+        // 2 cranking dip samples (10.4V with ECU NO DATA during crank + 10.5V @ 220 RPM)
+        batIn.append("10.4V>NO DATA>10.5V>7E804410C0370>");
+        // 3 running charging samples (14.2V @ 800 RPM -> 3200 = 0x0C80)
+        batIn.append("14.1V>7E804410C0C80>14.2V>7E804410C0C80>14.2V>7E804410C0C80>");
+        batIn.append("OK>");
+        final int[] batUpdates = {0};
+        final boolean[] stopBat = {false};
+        VehicleCheck batCheck = new VehicleCheck(
+                new ByteArrayInputStream(batIn.toString().getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> stopBat[0], null, NO_SLEEP);
+        batCheck.setBatteryListener(rep -> {
+            batUpdates[0]++;
+            if (rep.sampleCount >= 8) stopBat[0] = true;
+        });
+        String batSum = batCheck.run(Mode.BATTERY_TEST);
+        BatteryTest.Report batRep = batCheck.lastBatteryReport();
+        assert batRep != null && batUpdates[0] >= 8 && batRep.sampleCount == 8
+                && batRep.restingGrade == BatteryTest.Grade.GOOD
+                && batRep.crankGrade == BatteryTest.Grade.GOOD && Math.abs(batRep.crankMinVolts - 10.4) < 0.01
+                && batRep.chargingGrade == BatteryTest.Grade.GOOD && Math.abs(batRep.chargingVolts - 14.2) < 0.05
+                && !batRep.hasWarning() && batRep.voltageSeries.size() == 8 : batRep == null ? batSum : batRep.text;
+
+        // BatteryTest honest NOT_OBSERVED when engine never started + weak/overcharging grades
+        BatteryTest restOnly = new BatteryTest("2026-12-28 11:05:00 +0000");
+        restOnly.record(0, 12.5, 0);
+        restOnly.record(250, 12.5, 0);
+        BatteryTest.Report restOnlyRep = restOnly.buildReport(false);
+        assert restOnlyRep.restingGrade == BatteryTest.Grade.GOOD
+                && restOnlyRep.crankGrade == BatteryTest.Grade.NOT_OBSERVED
+                && restOnlyRep.chargingGrade == BatteryTest.Grade.NOT_OBSERVED
+                && restOnlyRep.text.contains("Not observed") : restOnlyRep.text;
+        assert BatteryTest.gradeResting(11.7) == BatteryTest.Grade.WEAK
+                && BatteryTest.gradeCranking(9.2) == BatteryTest.Grade.WEAK
+                && BatteryTest.gradeCharging(12.8, 12.9) == BatteryTest.Grade.WEAK
+                && BatteryTest.gradeCharging(15.2, 15.3) == BatteryTest.Grade.OVERCHARGING;
+
+        // 23d. Expanded Mitsubishi DTC dictionary & probable-cause hints
+        assert DtcCatalog.isKnown("P1272") && DtcCatalog.isKnown("P1276")
+                && DtcCatalog.isKnown("P0868") && DtcCatalog.isKnown("C1261") && DtcCatalog.isKnown("P2563");
+        assert !DtcCatalog.hint("P0401").isEmpty() && DtcCatalog.hint("P0401").contains("EGR");
+        assert !DtcCatalog.hint("P1496").isEmpty() && !DtcCatalog.hint("U1417").isEmpty();
+        assert !DtcCatalog.hint("U0100").isEmpty() && !DtcCatalog.hint("B2100").isEmpty();
+        assert !new EtacsDtc.Entry("P0401", true, -1, "stored").hint.isEmpty();
+
+        // 23e. Per-Module DTC Clear (Engine Mode 04 + UDS CAN + KWP persistent fault + voltage gate)
+        String engClearOkIn = PARK.replace("00180000", "80180000")
+                + singleFrameFor("7E8", "44") + ">"        // Mode 04 accepted
+                + "7E806410100080000>"                     // 0101 MIL off after clear
+                + "7E8024300>7E8024700>7E8024A00>"         // 03/07/0A all clean
+                + "OK>";
+        VehicleCheck engClearCheck = new VehicleCheck(
+                new ByteArrayInputStream(engClearOkIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        engClearCheck.setClearRequest(new VehicleCheck.ClearRequest("Engine ECU (OBD-II)", "7E0", "7E8", true, false));
+        String engClearSum = engClearCheck.run(Mode.CLEAR_MODULE_DTCS);
+        assert engClearSum.contains("cleared and verified (0 remaining)") : engClearSum;
+
+        // Engine Mode 04 declined (7F0422)
+        String engClearDeclIn = PARK + singleFrameFor("7E8", "7F0422") + ">OK>";
+        VehicleCheck engDeclCheck = new VehicleCheck(
+                new ByteArrayInputStream(engClearDeclIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        engDeclCheck.setClearRequest(new VehicleCheck.ClearRequest("Engine ECU (OBD-II)", "7E0", "7E8", true, false));
+        String engDeclSum = engDeclCheck.run(Mode.CLEAR_MODULE_DTCS);
+        assert engDeclSum.contains("declined Mode 04") && engDeclSum.contains("NOT cleared") : engDeclSum;
+
+        // UDS CAN module clear (ABS/ASC 784 -> 785) with 14FFFFFF -> 54 -> 1902FF -> 5902FF (0 remaining)
+        String udsClearIn = PARK
+                + "OK>" // ATAL
+                + cfgOk // ATSH784..ATSTFF
+                + singleFrameFor("785", "5003") + ">"
+                + singleFrameFor("785", "54") + ">"
+                + singleFrameFor("785", "5902FF") + ">"
+                + singleFrameFor("785", "5001") + ">"
+                + "OK>";
+        ByteArrayOutputStream udsClearOut = new ByteArrayOutputStream();
+        VehicleCheck udsClearCheck = new VehicleCheck(
+                new ByteArrayInputStream(udsClearIn.getBytes(StandardCharsets.US_ASCII)),
+                udsClearOut, text -> {}, () -> false);
+        udsClearCheck.setClearRequest(new VehicleCheck.ClearRequest("ABS / ASC", "784", "785", false, true));
+        String udsClearSum = udsClearCheck.run(Mode.CLEAR_MODULE_DTCS);
+        String udsClearSent = new String(udsClearOut.toByteArray(), StandardCharsets.US_ASCII);
+        assert udsClearSum.contains("cleared and verified (0 remaining)") : udsClearSum;
+        assert udsClearSent.contains("14FFFFFF\r") && udsClearSent.contains("1902FF\r") && udsClearSent.contains("1001\r");
+
+        // KWP CAN module clear with 1 persistent fault remaining
+        String kwpPersistIn = PARK
+                + "OK>" + cfgOk
+                + singleFrameFor("504", "5092") + ">"
+                + singleFrameFor("504", "54") + ">"
+                + singleFrameFor("504", "5801D41780") + ">"
+                + singleFrameFor("504", "5081") + ">"
+                + "OK>";
+        VehicleCheck kwpPersistCheck = new VehicleCheck(
+                new ByteArrayInputStream(kwpPersistIn.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        kwpPersistCheck.setClearRequest(new VehicleCheck.ClearRequest("ETACS", "620", "504", false, false));
+        String kwpPersistSum = kwpPersistCheck.run(Mode.CLEAR_MODULE_DTCS);
+        assert kwpPersistSum.contains("1 active fault remains") : kwpPersistSum;
+
+        // Low battery voltage blocks CLEAR_MODULE_DTCS before touching CAN
+        VehicleCheck lowVoltClear = new VehicleCheck(
+                new ByteArrayInputStream(PARK.replace("12.4V", "11.1V").getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false);
+        lowVoltClear.setClearRequest(new VehicleCheck.ClearRequest("ABS / ASC", "784", "785", false, true));
+        assert lowVoltClear.run(Mode.CLEAR_MODULE_DTCS).contains("outside safe write range");
+
+        // 23f. Interactive Backup Diff & Selective Setting Cherry-Pick (BackupDiff)
+        byte[] curCustom = EtacsCatalog.parseHex(DATA);
+        byte[] bakCustom = EtacsCatalog.parseHex(DATA_NOT_AUTO);
+        List<BackupDiff.FieldDiff> cDiffs = BackupDiff.diff(EtacsCatalog.Bank.CUSTOM, curCustom, bakCustom);
+        assert cDiffs.size() == 1 && cDiffs.get(0).applicable
+                && cDiffs.get(0).field.name.equals("Auto fold mirror") : cDiffs.size();
+        BackupDiff.ApplyOutcome cpOut = BackupDiff.applySelected(cDiffs, curCustom);
+        assert cpOut.applied == 1 && Arrays.equals(curCustom, bakCustom);
+        // "Cannot select" (0x0F) in backup is flagged non-applicable and refused by applySelected
+        byte[] badBak = EtacsCatalog.parseHex(DATA);
+        EtacsCatalog.findField(EtacsCatalog.Bank.CUSTOM, "Auto fold mirror").writeCode(badBak, 0x0F);
+        List<BackupDiff.FieldDiff> skipDiffs = BackupDiff.diff(EtacsCatalog.Bank.CUSTOM, curCustom, badBak);
+        assert skipDiffs.size() == 1 && !skipDiffs.get(0).applicable
+                && skipDiffs.get(0).skipReason.contains("Cannot select");
+        BackupDiff.ApplyOutcome refusedOut = BackupDiff.applySelected(skipDiffs, curCustom);
+        assert refusedOut.applied == 0 && refusedOut.skipped == 1 && Arrays.equals(curCustom, bakCustom);
+
+        // 23g. DiagnosticHistory persistence, vehicle profile grouping, and honest scan-to-scan diff
+        File tmpHist = java.nio.file.Files.createTempDirectory("dc-hist-test").toFile();
+        try {
+            MultiEcuScan.Report olderScan = new MultiEcuScan.Report("2026-12-01 09:00:00 +0000", Arrays.asList(
+                    new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.FAULT, "", "2 stored",
+                            Arrays.asList(new EtacsDtc.Entry("P0401", true, -1, "stored"), new EtacsDtc.Entry("P2002", true, -1, "stored"))),
+                    new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList()),
+                    new MultiEcuScan.ModuleResult("ABS / ASC", "784", "785", MultiEcuScan.Status.FAULT, "4670A579", "UDS",
+                            Collections.singletonList(new EtacsDtc.Entry("C121C", true, 0x01, "active", 0x11, "521C11")))
+            ));
+            MultiEcuScan.Report newerScan = new MultiEcuScan.Report("2026-12-28 09:00:00 +0000", Arrays.asList(
+                    new MultiEcuScan.ModuleResult("Engine ECU (OBD-II)", "7E0", "7E8", MultiEcuScan.Status.FAULT, "", "2 stored",
+                            Arrays.asList(new EtacsDtc.Entry("P2002", true, -1, "stored"), new EtacsDtc.Entry("P0101", true, -1, "stored"))),
+                    new MultiEcuScan.ModuleResult("ETACS (Body Control)", "620", "504", MultiEcuScan.Status.OK, "8637A644", "OK", Collections.emptyList()),
+                    new MultiEcuScan.ModuleResult("ABS / ASC", "784", "785", MultiEcuScan.Status.SETUP_ERROR, "", "Adapter rejected setup", Collections.emptyList())
+            ));
+            DiagnosticHistory.Record hOld = DiagnosticHistory.fromHealthReport(olderScan, "JMBXNGA2WCZ000001", 1000L);
+            DiagnosticHistory.Record hNew = DiagnosticHistory.fromHealthReport(newerScan, "JMBXNGA2WCZ000001", 2000L);
+            DiagnosticHistory.Record rHist = DiagnosticHistory.fromReadinessReport(rd, hNew.profileKey, 3000L);
+            assert DiagnosticHistory.save(tmpHist, hOld);
+            assert DiagnosticHistory.save(tmpHist, hNew);
+            assert DiagnosticHistory.save(tmpHist, rHist);
+
+            List<DiagnosticHistory.Record> loadedHist = DiagnosticHistory.loadAll(tmpHist);
+            assert loadedHist.size() == 3 && loadedHist.get(0).kind == DiagnosticHistory.Kind.READINESS
+                    && loadedHist.get(1).profileKey.equals("8637A644 · JMBXNGA2WCZ******") : loadedHist.size();
+            assert !loadedHist.get(1).profileKey.contains("000001"); // no raw VIN stored
+
+            List<DiagnosticHistory.Record> healthOnly = DiagnosticHistory.filterByKind(loadedHist, DiagnosticHistory.Kind.HEALTH);
+            DiagnosticHistory.DiffResult hDiff = DiagnosticHistory.compareHealth(healthOnly.get(1), healthOnly.get(0));
+            assert hDiff.newFaults.size() == 1 && hDiff.newFaults.get(0).contains("P0101") : hDiff.text;
+            assert hDiff.recurringFaults.size() == 1 && hDiff.recurringFaults.get(0).contains("P2002") : hDiff.text;
+            assert hDiff.resolvedFaults.size() == 1 && hDiff.resolvedFaults.get(0).contains("P0401") : hDiff.text;
+            // ABS/ASC was SETUP_ERROR in newer scan -> C121C-11 must NOT be falsely listed as resolved!
+            assert hDiff.coverageNotes.size() == 1 && hDiff.coverageNotes.get(0).contains("ABS / ASC")
+                    && !hDiff.text.contains("- ABS / ASC") : hDiff.text;
+        } finally {
+            File[] files = tmpHist.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            tmpHist.delete();
+        }
+
+        // RetainedDiagnostics 6-arg preserves Mode 09 VehicleInfo and BatteryTest across recreate()
+        long tok6 = retained.save(hr, rd, tf, liveLog, vi, batRep);
+        RetainedDiagnostics.Snapshot snap6 = retained.restore(tok6);
+        assert snap6 != null && snap6.vehicleInfo == vi && snap6.battery == batRep;
+
+        System.out.println("All Phase 1, Phase 2, v1.1.2 (#15-#26) & v1.2.0 (#28-#38 + 7 new features) checks passed");
     }
 
     private static String singleFrameFor(String rxId, String payload) {

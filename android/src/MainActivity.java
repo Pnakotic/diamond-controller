@@ -30,6 +30,8 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "diamond_prefs";
     private static final String PREF_THEME = "theme_mode";
     private static final String PREF_LAST_ADAPTER = "last_adapter";
+    private static final String PREF_CUSTOM_PIDS = "custom_live_pids";
+    private static final String PREF_NICK_PREFIX = "vehicle_nick_";
     private static final String PERMISSION = Manifest.permission.BLUETOOTH_CONNECT;
     private static final int REQ_SAVE_REPORT = 2;
     private static final int REQ_COMPARE_FILE = 3;
@@ -54,10 +56,10 @@ public final class MainActivity extends Activity {
     private TextView status, report, stagedLabel, adapterCaption, inspectionBanner;
     private EditText filterBox;
     private CheckBox modifiedOnlyBox;
-    private Button themeBtn, action, copy, settings, save, saveKon, saveCuf, saveCsv, compare, presetsBtn;
+    private Button themeBtn, action, copy, settings, save, saveKon, saveCuf, saveCsv, compare, presetsBtn, cherryPickBtn;
     private Button writeCustomBtn, writeVariantBtn, resetEditsBtn, toggleRawBtn;
     private Button tabSummary, tabCustom, tabVariant;
-    private View restoreTile, inspectTile, libraryTile;
+    private View restoreTile, inspectTile, libraryTile, historyTile;
     private ScrollView scroll;
     private boolean secDiagOpen = true, secEtacsOpen = true, secToolsOpen = true;
     private boolean btReady;
@@ -70,8 +72,11 @@ public final class MainActivity extends Activity {
     private String pendingExportFileName = "";
     private MultiEcuScan.Report activeHealthReport;
     private ObdReadiness.Report activeReadiness;
+    private ObdVehicleInfo.Report activeVehicleInfo;
+    private BatteryTest.Report activeBatteryReport;
     private VehicleCheck.TelemetryFrame activeTelemetry;
     private LiveSessionLog activeLiveLog;
+    private List<Parameter> selectedCustomPids = new ArrayList<>();
     private boolean showRawLog;
     private int activeTab = TAB_SUMMARY;
     private Spinner picker;
@@ -413,17 +418,21 @@ public final class MainActivity extends Activity {
         secDiagBody = (LinearLayout) diagParts[1];
         secDiagBody.addView(twoColRow(
                 buildActionTile("Scan all ECUs", "10 CAN modules + OBD", true, v -> confirmHealthScan()),
-                buildActionTile("Live sensors", "Core / Extended + CSV", false, v -> chooseLivePreset()),
+                buildActionTile("Live sensors", "Core / Ext / Custom", false, v -> chooseLivePreset()),
                 6));
         secDiagBody.addView(twoColRow(
                 buildActionTile("Engine snapshot", "All 26 PIDs + Boost", false, v -> startOrCancel(Mode.SNAPSHOT, null)),
                 buildActionTile("Trouble codes", "Mode 03 / 07 / 0A", false, v -> startOrCancel(Mode.CODES, null)),
                 8));
-        View readinessTile = buildActionTile("Readiness & Freeze Frame", "01 01 emissions monitors · Mode 02 freeze snapshot",
-                false, v -> startOrCancel(Mode.READINESS, null));
-        LinearLayout.LayoutParams rdLp = new LinearLayout.LayoutParams(-1, -2);
-        rdLp.topMargin = dp(8);
-        secDiagBody.addView(readinessTile, rdLp);
+        secDiagBody.addView(twoColRow(
+                buildActionTile("Readiness & Freeze", "01 01 monitors · Mode 02", false, v -> startOrCancel(Mode.READINESS, null)),
+                buildActionTile("Mode 09 ECU info", "VIN, CALID, CVN, IPT", false, v -> startOrCancel(Mode.VEHICLE_INFO, null)),
+                8));
+        View batteryTile = buildActionTile("Battery & Alternator test", "Resting voltage · cranking dip · charging output",
+                false, v -> confirmBatteryTest());
+        LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(-1, -2);
+        batLp.topMargin = dp(8);
+        secDiagBody.addView(batteryTile, batLp);
 
         secEtacsRoot = createSection("ETACS Coding (8637A64x)", secEtacsOpen, () -> {
             secEtacsOpen = !secEtacsOpen;
@@ -449,11 +458,11 @@ public final class MainActivity extends Activity {
         View[] toolParts = (View[]) secToolsRoot.getTag();
         secToolsHeader = (TextView) toolParts[0];
         secToolsBody = (LinearLayout) toolParts[1];
-        libraryTile = buildActionTile("Backup library", "Saved .kon / .cuf vehicle profiles · diff & restore", true,
+        libraryTile = buildActionTile("Backup library", ".kon / .cuf profiles", true,
                 v -> openBackupLibrary());
-        LinearLayout.LayoutParams libLp = new LinearLayout.LayoutParams(-1, -2);
-        libLp.topMargin = dp(6);
-        secToolsBody.addView(libraryTile, libLp);
+        historyTile = buildActionTile("Diagnostic history", "Past scans & diffs", false,
+                v -> openDiagnosticHistory());
+        secToolsBody.addView(twoColRow(libraryTile, historyTile, 6));
         inspectTile = buildActionTile("Inspect / edit offline", "Open .kon / .cuf / .txt", false,
                 v -> openDocument(REQ_LOAD_FILE));
         restoreTile = buildActionTile("Restore backup", "Write .kon / .cuf to car", false,
@@ -530,6 +539,12 @@ public final class MainActivity extends Activity {
         presetsBtn.setTextSize(13);
         presetsBtn.setMinHeight(dp(42));
         add(presetsBtn, 6);
+
+        cherryPickBtn = makeOutlinedButton("Cherry-pick settings from backup…",
+                theme.surface, theme.border, theme.textPrimary, v -> openBackupCherryPick());
+        cherryPickBtn.setTextSize(13);
+        cherryPickBtn.setMinHeight(dp(42));
+        add(cherryPickBtn, 6);
 
         editorList = new LinearLayout(this);
         editorList.setOrientation(LinearLayout.VERTICAL);
@@ -630,6 +645,8 @@ public final class MainActivity extends Activity {
             if (diagSnap != null) {
                 activeHealthReport = diagSnap.health;
                 activeReadiness = diagSnap.readiness;
+                activeVehicleInfo = diagSnap.vehicleInfo;
+                activeBatteryReport = diagSnap.battery;
                 activeTelemetry = diagSnap.telemetry;
                 activeLiveLog = diagSnap.liveLog;
             }
@@ -643,6 +660,8 @@ public final class MainActivity extends Activity {
     private void clearDiagnosticResults() {
         activeHealthReport = null;
         activeReadiness = null;
+        activeVehicleInfo = null;
+        activeBatteryReport = null;
         activeTelemetry = null;
         activeLiveLog = null;
         showRawLog = false;
@@ -754,15 +773,20 @@ public final class MainActivity extends Activity {
         filterBox.setVisibility(showEditor ? View.VISIBLE : View.GONE);
         modifiedOnlyBox.setVisibility(showEditor ? View.VISIBLE : View.GONE);
         presetsBtn.setVisibility(showEditor && editor.canEditOffline() ? View.VISIBLE : View.GONE);
+        cherryPickBtn.setVisibility(showEditor && editor.canEditOffline() ? View.VISIBLE : View.GONE);
         if (showEditor) {
             presetsBtn.setText(activeTab == TAB_CUSTOM
                     ? "Apply Custom preset / recipe…"
                     : "Apply Variant preset / recipe…");
+            cherryPickBtn.setText(activeTab == TAB_CUSTOM
+                    ? "Cherry-pick Custom settings from backup…"
+                    : "Cherry-pick Variant settings from backup…");
         }
         editorList.setVisibility(showEditor ? View.VISIBLE : View.GONE);
 
         boolean hasVisualCards = !showEditor
-                && (activeTelemetry != null || activeHealthReport != null || activeReadiness != null);
+                && (activeTelemetry != null || activeHealthReport != null || activeReadiness != null
+                || activeVehicleInfo != null || activeBatteryReport != null);
         toggleRawBtn.setVisibility(hasVisualCards ? View.VISIBLE : View.GONE);
         if (hasVisualCards) {
             toggleRawBtn.setText(showRawLog ? "Show visual cards" : "Show raw log");
@@ -822,7 +846,11 @@ public final class MainActivity extends Activity {
 
     private void renderDiagPanel() {
         diagPanel.removeAllViews();
-        if (activeTelemetry != null) {
+        if (activeBatteryReport != null) {
+            renderBatteryCards(activeBatteryReport);
+        } else if (activeVehicleInfo != null) {
+            renderVehicleInfoCards(activeVehicleInfo);
+        } else if (activeTelemetry != null) {
             renderTelemetryCards(activeTelemetry);
         } else if (activeReadiness != null) {
             renderReadinessCards(activeReadiness);
@@ -840,7 +868,8 @@ public final class MainActivity extends Activity {
                 frame.voltageWarn ? theme.rust : theme.accent, dp(14), dp(1)));
         TextView headTitle = new TextView(this);
         String badge = !frame.live ? "SNAPSHOT"
-                : (frame.extended ? "LIVE EXTENDED · #" + frame.sampleNumber : "LIVE CORE · #" + frame.sampleNumber);
+                : (activeLiveLog != null && activeLiveLog.isCustomPreset() ? "LIVE CUSTOM · #" + frame.sampleNumber
+                : (frame.extended ? "LIVE EXTENDED · #" + frame.sampleNumber : "LIVE CORE · #" + frame.sampleNumber));
         headTitle.setText(badge + "   " + shortTime(frame.timestamp));
         headTitle.setTextSize(13);
         headTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -849,7 +878,7 @@ public final class MainActivity extends Activity {
         if (frame.live && activeLiveLog != null && activeLiveLog.rowCount() > 0) {
             TextView rec = new TextView(this);
             int rows = activeLiveLog.rowCount();
-            rec.setText("Recording CSV · " + rows + (rows == 1 ? " sample" : " samples") + " (Min / Max tracked)");
+            rec.setText("Recording CSV · " + rows + (rows == 1 ? " sample" : " samples") + " (Min / Max & sparklines)");
             rec.setTextSize(12);
             rec.setTextColor(theme.textSecondary);
             rec.setPadding(0, dp(2), 0, 0);
@@ -915,6 +944,14 @@ public final class MainActivity extends Activity {
         card.addView(val);
 
         if (showPeaks && activeLiveLog != null) {
+            List<Double> pts = activeLiveLog.seriesFor(item.label);
+            if (pts.size() >= 2) {
+                SparklineView spark = new SparklineView(this, pts,
+                        item.warn ? theme.rust : theme.accent, theme.border);
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(28));
+                slp.topMargin = dp(4);
+                card.addView(spark, slp);
+            }
             LiveSessionLog.Peak peak = activeLiveLog.peakFor(item.label);
             if (peak != null && peak.count >= 2) {
                 TextView pk = new TextView(this);
@@ -1282,6 +1319,17 @@ public final class MainActivity extends Activity {
         sub.setTextColor(theme.textSecondary);
         sub.setPadding(0, dp(3), 0, 0);
         banner.addView(sub);
+
+        if (!isSessionActive() && health.modules.size() > 1) {
+            Button cmpHist = makeOutlinedButton("Compare with previous scan…",
+                    theme.surface, theme.border, theme.textPrimary,
+                    v -> compareCurrentHealthWithHistory(health));
+            cmpHist.setTextSize(12);
+            cmpHist.setMinHeight(dp(36));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+            clp.topMargin = dp(8);
+            banner.addView(cmpHist, clp);
+        }
         diagPanel.addView(banner, new LinearLayout.LayoutParams(-1, -2));
 
         List<String> unscannedNames = new ArrayList<>();
@@ -1446,9 +1494,529 @@ public final class MainActivity extends Activity {
             descLine.setTextColor(theme.textPrimary);
             descLine.setPadding(0, dp(2), 0, 0);
             dtcBox.addView(descLine);
+
+            if (!dtc.hint.isEmpty()) {
+                TextView hintLine = new TextView(this);
+                hintLine.setText("Check: " + dtc.hint);
+                hintLine.setTextSize(12);
+                hintLine.setTextColor(theme.textSecondary);
+                hintLine.setPadding(0, dp(3), 0, 0);
+                dtcBox.addView(hintLine);
+            }
             card.addView(dtcBox);
         }
+
+        if (isFault && btReady && !isSessionActive()) {
+            Button clrBtn = makeOutlinedButton("Clear " + mod.name + " DTCs…",
+                    theme.surface, theme.rust, theme.rust,
+                    v -> confirmClearModuleDtcs(mod));
+            clrBtn.setTextSize(12);
+            clrBtn.setMinHeight(dp(38));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+            blp.topMargin = dp(8);
+            card.addView(clrBtn, blp);
+        }
         return card;
+    }
+
+    private void renderVehicleInfoCards(ObdVehicleInfo.Report info) {
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.VERTICAL);
+        banner.setPadding(dp(14), dp(12), dp(14), dp(12));
+        banner.setBackground(theme.borderedPanel(
+                info.hasAnyData() ? theme.accentSoft : theme.amberBg,
+                info.hasAnyData() ? theme.accent : theme.amberText, dp(14), dp(1)));
+
+        TextView head = new TextView(this);
+        head.setText(info.headline());
+        head.setTextSize(16);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setTextColor(info.hasAnyData() ? theme.accentSoftText : theme.amberText);
+        banner.addView(head);
+
+        TextView sub = new TextView(this);
+        sub.setText("Mode 09 Engine Vehicle & Calibration Info · ECU " + info.source + " · " + shortTime(info.timestamp));
+        sub.setTextSize(12);
+        sub.setTextColor(theme.textSecondary);
+        sub.setPadding(0, dp(3), 0, 0);
+        banner.addView(sub);
+        diagPanel.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout idCard = new LinearLayout(this);
+        idCard.setOrientation(LinearLayout.VERTICAL);
+        idCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        idCard.setBackground(theme.borderedPanel(theme.surface, theme.border, dp(14), dp(1)));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(-1, -2);
+        ilp.topMargin = dp(8);
+        idCard.setLayoutParams(ilp);
+
+        addKeyValueRow(idCard, "VIN (09 02)", !info.maskedVin.isEmpty() ? info.maskedVin : ObdVehicleInfo.stateLabel(info.vinState), false);
+        addKeyValueRow(idCard, "Calibration ID (09 04)", !info.calibrationIds.isEmpty()
+                ? joinList(info.calibrationIds, "\n") : ObdVehicleInfo.stateLabel(info.calIdState), true);
+        addKeyValueRow(idCard, "Calibration CVN (09 06)", !info.cvns.isEmpty()
+                ? joinList(info.cvns, ", ") : ObdVehicleInfo.stateLabel(info.cvnState), true);
+        diagPanel.addView(idCard);
+
+        LinearLayout iptCard = new LinearLayout(this);
+        iptCard.setOrientation(LinearLayout.VERTICAL);
+        iptCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        iptCard.setBackground(theme.borderedPanel(theme.surface, theme.border, dp(14), dp(1)));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
+        plp.topMargin = dp(8);
+        iptCard.setLayoutParams(plp);
+
+        TextView iptTitle = new TextView(this);
+        iptTitle.setText(info.ipt != null
+                ? ("In-Use Monitor Performance (" + (info.ipt.compression ? "Diesel · 09 0B" : "Petrol · 09 08") + ")")
+                : "In-Use Monitor Performance (09 08 / 09 0B)");
+        iptTitle.setTextSize(14);
+        iptTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        iptTitle.setTextColor(theme.textPrimary);
+        iptCard.addView(iptTitle);
+
+        if (info.ipt == null) {
+            TextView none = new TextView(this);
+            none.setText(ObdVehicleInfo.stateLabel(info.iptState));
+            none.setTextSize(13);
+            none.setTextColor(theme.textSecondary);
+            none.setPadding(0, dp(4), 0, 0);
+            iptCard.addView(none);
+        } else {
+            addKeyValueRow(iptCard, "OBD monitoring conditions", Integer.toString(info.ipt.obdConditions), false);
+            addKeyValueRow(iptCard, "Ignition cycles", Integer.toString(info.ipt.ignitionCycles), false);
+            for (ObdVehicleInfo.IptRatio r : info.ipt.ratios) {
+                addKeyValueRow(iptCard, r.monitor, r.formattedRatio(), false);
+            }
+        }
+        diagPanel.addView(iptCard);
+    }
+
+    private void addKeyValueRow(LinearLayout parent, String label, String value, boolean mono) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(6);
+        row.setLayoutParams(lp);
+
+        TextView k = new TextView(this);
+        k.setText(label);
+        k.setTextSize(11);
+        k.setTypeface(Typeface.DEFAULT_BOLD);
+        k.setTextColor(theme.textSecondary);
+        row.addView(k);
+
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTextSize(13);
+        if (mono) v.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        else v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setTextColor(theme.textPrimary);
+        v.setPadding(0, dp(1), 0, 0);
+        row.addView(v);
+        parent.addView(row);
+    }
+
+    private void renderBatteryCards(BatteryTest.Report r) {
+        boolean warn = r.hasWarning();
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.VERTICAL);
+        banner.setPadding(dp(14), dp(12), dp(14), dp(12));
+        banner.setBackground(theme.borderedPanel(
+                warn ? theme.amberBg : theme.accentSoft,
+                warn ? theme.amberText : theme.accent, dp(14), dp(1)));
+
+        TextView head = new TextView(this);
+        head.setText(r.headline());
+        head.setTextSize(15);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setTextColor(warn ? theme.amberText : theme.accentSoftText);
+        banner.addView(head);
+
+        TextView sub = new TextView(this);
+        sub.setText(String.format(Locale.ROOT, "Samples: %d · Duration: %.1f s%s",
+                r.sampleCount, r.durationMs / 1000.0,
+                r.latestRpm >= 0 ? String.format(Locale.ROOT, " · %.0f rpm", r.latestRpm) : ""));
+        sub.setTextSize(12);
+        sub.setTextColor(theme.textSecondary);
+        sub.setPadding(0, dp(3), 0, 0);
+        banner.addView(sub);
+        diagPanel.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+
+        if (r.voltageSeries.size() >= 2) {
+            LinearLayout curveCard = new LinearLayout(this);
+            curveCard.setOrientation(LinearLayout.VERTICAL);
+            curveCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+            curveCard.setBackground(theme.borderedPanel(theme.surface, theme.border, dp(14), dp(1)));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+            clp.topMargin = dp(8);
+            curveCard.setLayoutParams(clp);
+
+            TextView ct = new TextView(this);
+            ct.setText("Voltage Curve (V)");
+            ct.setTextSize(12);
+            ct.setTypeface(Typeface.DEFAULT_BOLD);
+            ct.setTextColor(theme.textSecondary);
+            curveCard.addView(ct);
+
+            SparklineView spark = new SparklineView(this, r.voltageSeries,
+                    warn ? theme.rust : theme.accent, theme.border);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(86));
+            slp.topMargin = dp(6);
+            curveCard.addView(spark, slp);
+            diagPanel.addView(curveCard);
+        }
+
+        diagPanel.addView(buildBatteryPhaseCard(
+                "1. Resting voltage (ignition ON, engine OFF)",
+                r.restingGrade == BatteryTest.Grade.NOT_OBSERVED
+                        ? "Not observed"
+                        : String.format(Locale.ROOT, "%.2f V", r.restingVolts),
+                r.restingGrade,
+                r.restingGrade == BatteryTest.Grade.NOT_OBSERVED
+                        ? "Keep ignition ON (0 RPM) for a couple seconds before starting."
+                        : "Target ≥ 12.4 V before starting or writing ETACS."));
+
+        diagPanel.addView(buildBatteryPhaseCard(
+                "2. Cranking dip minimum (starter load)",
+                r.crankGrade == BatteryTest.Grade.NOT_OBSERVED
+                        ? "Not observed"
+                        : String.format(Locale.ROOT, "%.2f V", r.crankMinVolts),
+                r.crankGrade,
+                r.crankGrade == BatteryTest.Grade.NOT_OBSERVED
+                        ? "Start the engine during the test to capture starter voltage dip."
+                        : "Healthy batteries stay ≥ 10.2 V while cranking."));
+
+        diagPanel.addView(buildBatteryPhaseCard(
+                "3. Charging / Alternator output (engine running)",
+                r.chargingGrade == BatteryTest.Grade.NOT_OBSERVED
+                        ? "Not observed"
+                        : String.format(Locale.ROOT, "%.2f V avg (peak %.2f V)", r.chargingVolts, r.chargingMaxVolts),
+                r.chargingGrade,
+                r.chargingGrade == BatteryTest.Grade.NOT_OBSERVED
+                        ? "Start the engine and let it idle to verify alternator charging."
+                        : "Healthy charging range: 13.6–14.8 V."));
+    }
+
+    private View buildBatteryPhaseCard(String title, String value, BatteryTest.Grade grade, String hint) {
+        boolean isGood = grade == BatteryTest.Grade.GOOD;
+        boolean isBad = grade == BatteryTest.Grade.WEAK || grade == BatteryTest.Grade.OVERCHARGING;
+        boolean isMid = grade == BatteryTest.Grade.BORDERLINE;
+        int stroke = isBad ? theme.rust : (isMid ? theme.amberText : theme.border);
+        int fill = isBad ? theme.rustBg : (isMid ? theme.amberBg : theme.surface);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(11), dp(14), dp(11));
+        card.setBackground(theme.borderedPanel(fill, stroke, dp(13), dp(1)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(8);
+        card.setLayoutParams(lp);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(13);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(theme.textPrimary);
+        top.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView pill = new TextView(this);
+        pill.setText(BatteryTest.gradeLabel(grade).toUpperCase(Locale.ROOT));
+        pill.setTextSize(11);
+        pill.setTypeface(Typeface.DEFAULT_BOLD);
+        pill.setTextColor(isBad ? Color.WHITE : (isMid ? theme.amberText : (isGood ? theme.accentSoftText : theme.textSecondary)));
+        pill.setPadding(dp(9), dp(3), dp(9), dp(3));
+        pill.setBackground(theme.panel(
+                isBad ? theme.rust : (isMid ? theme.amberBg : (isGood ? theme.accentSoft : theme.surfaceMuted)), dp(9)));
+        top.addView(pill, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(top);
+
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTextSize(17);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setTextColor(isBad ? theme.rust : theme.textPrimary);
+        v.setPadding(0, dp(4), 0, 0);
+        card.addView(v);
+
+        TextView h = new TextView(this);
+        h.setText(hint);
+        h.setTextSize(12);
+        h.setTextColor(theme.textSecondary);
+        h.setPadding(0, dp(2), 0, 0);
+        card.addView(h);
+        return card;
+    }
+
+    private void openBackupCherryPick() {
+        if (!editor.canEditOffline() || activeTab == TAB_SUMMARY || isSessionActive() || !canPresentDialog()) return;
+        final EtacsCatalog.Bank bank = activeTab == TAB_CUSTOM ? EtacsCatalog.Bank.CUSTOM : EtacsCatalog.Bank.VARIANT;
+        final int scanToken = ++libraryScanToken;
+        final Context appCtx = getApplicationContext();
+        setStatusText("Scanning Backup Library for matching " + bank.name() + " backups…");
+        new Thread(() -> {
+            List<BackupLibrary.Entry> all = collectBackupLibrary(appCtx);
+            List<BackupLibrary.Entry> matching = new ArrayList<>();
+            for (BackupLibrary.Entry e : all) {
+                if (e.valid && e.bank == bank) matching.add(e);
+            }
+            ui.post(() -> {
+                if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+                if (matching.isEmpty()) {
+                    setStatusText("No valid " + (bank == EtacsCatalog.Bank.CUSTOM ? ".cuf" : ".kon") + " backups found in library.");
+                    Toast.makeText(this, "Save a backup first or open one in Backup Library.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String[] titles = new String[matching.size()];
+                for (int i = 0; i < matching.size(); i++) {
+                    BackupLibrary.Entry e = matching.get(i);
+                    titles[i] = e.displayTitle() + "\n" + e.displaySubtitle();
+                }
+                dialog()
+                        .setTitle("Choose backup to compare & cherry-pick")
+                        .setItems(titles, (d, which) -> showCherryPickChecklist(bank, matching.get(which), scanToken))
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            });
+        }, "backup-cherry-pick").start();
+    }
+
+    private void showCherryPickChecklist(EtacsCatalog.Bank bank, BackupLibrary.Entry backup, int scanToken) {
+        if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive() || !editor.canEditOffline()) return;
+        byte[] current = bank == EtacsCatalog.Bank.CUSTOM ? editor.stagedCustom : editor.stagedVariant;
+        List<BackupDiff.FieldDiff> allDiffs = BackupDiff.diff(bank, current, backup.codingBytes);
+        if (allDiffs.isEmpty()) {
+            Toast.makeText(this, "All decoded settings already match " + backup.fileName + ".", Toast.LENGTH_LONG).show();
+            return;
+        }
+        List<BackupDiff.FieldDiff> applicable = new ArrayList<>();
+        int skippedCount = 0;
+        for (BackupDiff.FieldDiff fd : allDiffs) {
+            if (fd.applicable) applicable.add(fd);
+            else skippedCount++;
+        }
+        if (applicable.isEmpty()) {
+            Toast.makeText(this, "Only non-applicable (Cannot select / unknown) differences found.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String[] labels = new String[applicable.size()];
+        boolean[] checked = new boolean[applicable.size()];
+        for (int i = 0; i < applicable.size(); i++) {
+            labels[i] = applicable.get(i).summaryLine();
+            checked[i] = false;
+        }
+        String title = "Cherry-pick from " + backup.fileName
+                + (skippedCount > 0 ? " (" + skippedCount + " skipped)" : "");
+        dialog()
+                .setTitle(title)
+                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Stage selected", (d, w) -> {
+                    if (!editor.canEditOffline()) return;
+                    List<BackupDiff.FieldDiff> chosen = new ArrayList<>();
+                    for (int i = 0; i < applicable.size(); i++) {
+                        if (checked[i]) chosen.add(applicable.get(i));
+                    }
+                    if (chosen.isEmpty()) {
+                        Toast.makeText(this, "No settings selected.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    byte[] target = bank == EtacsCatalog.Bank.CUSTOM ? editor.stagedCustom : editor.stagedVariant;
+                    BackupDiff.ApplyOutcome out = BackupDiff.applySelected(chosen, target);
+                    renderReportView();
+                    Toast.makeText(this, "Staged " + out.applied + (out.applied == 1 ? " setting" : " settings")
+                            + " from " + backup.fileName + ".", Toast.LENGTH_LONG).show();
+                })
+                .show();
+    }
+
+    private File historyDir() {
+        return new File(getFilesDir(), "history");
+    }
+
+    private String vehicleNickname(String profileKey) {
+        if (profileKey == null || profileKey.isEmpty()) return "";
+        return prefs.getString(PREF_NICK_PREFIX + profileKey, "");
+    }
+
+    private void saveDiagnosticHistoryAsync(DiagnosticHistory.Record record) {
+        if (record == null) return;
+        final File dir = historyDir();
+        new Thread(() -> DiagnosticHistory.save(dir, record), "diag-history-save").start();
+    }
+
+    private void openDiagnosticHistory() {
+        if (isSessionActive() || !canPresentDialog()) return;
+        final int scanToken = ++libraryScanToken;
+        final File dir = historyDir();
+        setStatusText("Loading saved diagnostic history…");
+        new Thread(() -> {
+            List<DiagnosticHistory.Record> records = DiagnosticHistory.loadAll(dir);
+            ui.post(() -> {
+                if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+                if (records.isEmpty()) {
+                    setStatusText("No saved diagnostic scans yet.");
+                    dialog()
+                            .setTitle("Diagnostic history")
+                            .setMessage("No scans recorded yet.\n\nCompleted Multi-ECU Health Scans and Readiness checks are automatically saved here grouped by vehicle profile so you can track new, recurring, and resolved trouble codes over time.")
+                            .setPositiveButton("Close", null)
+                            .show();
+                    return;
+                }
+                setStatusText("Loaded " + records.size() + (records.size() == 1 ? " saved scan." : " saved scans."));
+                String[] items = new String[records.size()];
+                for (int i = 0; i < records.size(); i++) {
+                    DiagnosticHistory.Record r = records.get(i);
+                    items[i] = r.displayTitle(vehicleNickname(r.profileKey)) + "\n" + r.displaySubtitle();
+                }
+                dialog()
+                        .setTitle("Diagnostic history (" + records.size() + ")")
+                        .setItems(items, (d, which) -> showHistoryRecordActions(records, records.get(which), scanToken))
+                        .setNegativeButton("Close", null)
+                        .show();
+            });
+        }, "diag-history-load").start();
+    }
+
+    private void showHistoryRecordActions(List<DiagnosticHistory.Record> all, DiagnosticHistory.Record rec, int scanToken) {
+        if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+        List<DiagnosticHistory.Record> otherHealth = new ArrayList<>();
+        if (rec.kind == DiagnosticHistory.Kind.HEALTH) {
+            for (DiagnosticHistory.Record r : all) {
+                if (r.kind == DiagnosticHistory.Kind.HEALTH && !r.id.equals(rec.id)) {
+                    otherHealth.add(r);
+                }
+            }
+        }
+        List<String> opts = new ArrayList<>();
+        opts.add("View summary");
+        if (!otherHealth.isEmpty()) opts.add("Compare with another health scan…");
+        opts.add("Set vehicle nickname (" + rec.profileKey + ")");
+
+        dialog()
+                .setTitle(rec.displayTitle(vehicleNickname(rec.profileKey)))
+                .setItems(opts.toArray(new String[0]), (d, which) -> {
+                    if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+                    String c = opts.get(which);
+                    if (c.startsWith("View")) {
+                        StringBuilder sb = new StringBuilder();
+                        sb.append(rec.displayTitle(vehicleNickname(rec.profileKey))).append('\n')
+                          .append(rec.displaySubtitle());
+                        for (DiagnosticHistory.ModuleRecord m : rec.modules) {
+                            if (m.status == MultiEcuScan.Status.NO_REPLY) continue;
+                            sb.append("\n• ").append(m.name);
+                            if (!m.partNumber.isEmpty()) sb.append(" · ").append(m.partNumber);
+                            sb.append(" — ").append(m.status.name());
+                            for (String code : m.dtcCodes) {
+                                sb.append("\n    ").append(code);
+                            }
+                        }
+                        if (rec.kind == DiagnosticHistory.Kind.READINESS && !rec.freezeDtc.isEmpty()) {
+                            sb.append("\nFreeze frame DTC · ").append(rec.freezeDtc);
+                        }
+                        clearDiagnosticResults();
+                        started = rec.timestamp;
+                        reportStatus = "Viewing saved history snapshot.";
+                        summaryText = sb.toString();
+                        activeTab = TAB_SUMMARY;
+                        showRawLog = true;
+                        setStatusText("Viewing saved scan from " + rec.timestamp);
+                        renderReportView();
+                    } else if (c.startsWith("Compare")) {
+                        pickHistoryComparisonTarget(rec, otherHealth, scanToken);
+                    } else if (c.startsWith("Set vehicle")) {
+                        promptVehicleNickname(rec.profileKey);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void compareCurrentHealthWithHistory(MultiEcuScan.Report currentHealth) {
+        if (currentHealth == null || isSessionActive() || !canPresentDialog()) return;
+        final int scanToken = ++libraryScanToken;
+        final File dir = historyDir();
+        final DiagnosticHistory.Record currentRec = DiagnosticHistory.fromHealthReport(
+                currentHealth, editor.activeCapture != null ? editor.activeCapture.vin : "", System.currentTimeMillis());
+        new Thread(() -> {
+            List<DiagnosticHistory.Record> healthRecs = DiagnosticHistory.filterByKind(
+                    DiagnosticHistory.loadAll(dir), DiagnosticHistory.Kind.HEALTH);
+            List<DiagnosticHistory.Record> candidates = new ArrayList<>();
+            for (DiagnosticHistory.Record r : healthRecs) {
+                if (!r.timestamp.equals(currentHealth.timestamp)) candidates.add(r);
+            }
+            ui.post(() -> {
+                if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+                if (candidates.isEmpty()) {
+                    Toast.makeText(this, "No previous health scan saved yet to compare against.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                pickHistoryComparisonTarget(currentRec, candidates, scanToken);
+            });
+        }, "diag-history-cmp").start();
+    }
+
+    private void pickHistoryComparisonTarget(DiagnosticHistory.Record primary,
+                                             List<DiagnosticHistory.Record> candidates, int scanToken) {
+        if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            DiagnosticHistory.Record r = candidates.get(i);
+            labels[i] = r.displayTitle(vehicleNickname(r.profileKey)) + "\n" + r.displaySubtitle();
+        }
+        dialog()
+                .setTitle("Compare against which scan?")
+                .setItems(labels, (d, which) -> {
+                    if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+                    DiagnosticHistory.Record other = candidates.get(which);
+                    DiagnosticHistory.Record older = primary.savedAtMs >= other.savedAtMs ? other : primary;
+                    DiagnosticHistory.Record newer = primary.savedAtMs >= other.savedAtMs ? primary : other;
+                    DiagnosticHistory.DiffResult diff = DiagnosticHistory.compareHealth(older, newer);
+                    clearDiagnosticResults();
+                    started = VehicleCheck.timestamp();
+                    reportStatus = "Diagnostic scan comparison.";
+                    summaryText = diff.text;
+                    activeTab = TAB_SUMMARY;
+                    showRawLog = true;
+                    setStatusText("Compared scans (" + diff.newFaults.size() + " new, "
+                            + diff.recurringFaults.size() + " recurring, " + diff.resolvedFaults.size() + " resolved).");
+                    renderReportView();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void promptVehicleNickname(String profileKey) {
+        if (!canPresentDialog()) return;
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("e.g. 2012 ASX 1.8 DI-D");
+        input.setText(vehicleNickname(profileKey));
+        input.setTextColor(theme.textPrimary);
+        input.setPadding(dp(16), dp(12), dp(16), dp(12));
+        dialog()
+                .setTitle("Vehicle nickname")
+                .setMessage("Profile: " + profileKey)
+                .setView(input)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", (d, w) -> {
+                    String nick = input.getText().toString().trim();
+                    prefs.edit().putString(PREF_NICK_PREFIX + profileKey, nick).apply();
+                    Toast.makeText(this, nick.isEmpty() ? "Nickname cleared." : "Saved nickname: " + nick, Toast.LENGTH_SHORT).show();
+                })
+                .show();
+    }
+
+    private static String joinList(List<String> items, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(items.get(i));
+        }
+        return sb.toString();
     }
 
     private static String shortTime(String ts) {
@@ -1803,7 +2371,8 @@ public final class MainActivity extends Activity {
         b.putInt("pendExpReq", pendingExportReq);
         b.putString("pendExpName", pendingExportFileName);
         long diagToken = RetainedDiagnostics.shared().save(
-                activeHealthReport, activeReadiness, activeTelemetry, activeLiveLog);
+                activeHealthReport, activeReadiness, activeTelemetry, activeLiveLog,
+                activeVehicleInfo, activeBatteryReport);
         b.putLong("diagToken", diagToken);
         b.putBoolean("showRawLog", showRawLog);
         b.putBoolean("secDiagOpen", secDiagOpen);
@@ -2301,7 +2870,7 @@ public final class MainActivity extends Activity {
     }
 
     private static boolean isLiveMode(Mode mode) {
-        return mode == Mode.LIVE || mode == Mode.LIVE_EXTENDED;
+        return mode == Mode.LIVE || mode == Mode.LIVE_EXTENDED || mode == Mode.LIVE_CUSTOM;
     }
 
     private void confirmHealthScan() {
@@ -2326,13 +2895,97 @@ public final class MainActivity extends Activity {
             return;
         }
         String[] presets = {
-                "Core (4 PIDs · fast) — Voltage, RPM, Coolant, Speed (Min/Max + CSV)",
-                "Extended Engine / Diesel (11 PIDs + Boost) — Load, MAP, Baro, Boost, Intake, Rail, EGR, Cat/DPF (Min/Max + CSV)"
+                "Core (4 PIDs · fast) — Voltage, RPM, Coolant, Speed (Sparklines + CSV)",
+                "Extended Engine / Diesel (11 PIDs + Boost) — Load, MAP, Baro, Boost, Intake, Rail, EGR, Cat/DPF",
+                "Custom watchlist (pick PIDs for faster rate)…"
         };
         dialog()
                 .setTitle("Choose live data preset")
-                .setItems(presets, (d, which) -> startOrCancel(which == 0 ? Mode.LIVE : Mode.LIVE_EXTENDED, null))
+                .setItems(presets, (d, which) -> {
+                    if (which == 0) startOrCancel(Mode.LIVE, null);
+                    else if (which == 1) startOrCancel(Mode.LIVE_EXTENDED, null);
+                    else showCustomPidPicker();
+                })
                 .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showCustomPidPicker() {
+        if (!canPresentDialog() || isSessionActive()) return;
+        Parameter[] pool = VehicleCheck.LIVE_CUSTOM_POOL;
+        String savedCsv = prefs.getString(PREF_CUSTOM_PIDS, "RPM,COOLANT,INTAKE_PRESSURE,BAROMETER");
+        Set<String> savedSet = new HashSet<>();
+        for (String tok : savedCsv.split(",")) {
+            if (!tok.trim().isEmpty()) savedSet.add(tok.trim());
+        }
+        String[] labels = new String[pool.length];
+        boolean[] checked = new boolean[pool.length];
+        for (int i = 0; i < pool.length; i++) {
+            labels[i] = pool[i].label + " (" + pool[i].query + ")";
+            checked[i] = savedSet.contains(pool[i].name());
+        }
+        dialog()
+                .setTitle("Custom live PID watchlist (select MAP + Baro for Boost)")
+                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Start live", (d, w) -> {
+                    List<Parameter> chosen = new ArrayList<>();
+                    StringBuilder save = new StringBuilder();
+                    for (int i = 0; i < pool.length; i++) {
+                        if (checked[i]) {
+                            chosen.add(pool[i]);
+                            if (save.length() > 0) save.append(',');
+                            save.append(pool[i].name());
+                        }
+                    }
+                    if (chosen.isEmpty()) {
+                        Toast.makeText(this, "Choose at least one sensor.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    prefs.edit().putString(PREF_CUSTOM_PIDS, save.toString()).apply();
+                    selectedCustomPids = chosen;
+                    startOrCancel(Mode.LIVE_CUSTOM, null);
+                })
+                .show();
+    }
+
+    private void confirmBatteryTest() {
+        if (picker.getSelectedItemPosition() <= 0) {
+            setStatusText("Choose your OBD adapter first.");
+            return;
+        }
+        dialog()
+                .setTitle("Battery, Cranking & Alternator Test")
+                .setMessage("Park safely in Neutral/Park with parking brake ON and ignition ON (engine OFF).\n\n"
+                        + "1. Start the test and wait ~3 seconds to capture resting voltage.\n"
+                        + "2. Start the engine to measure starter cranking voltage dip.\n"
+                        + "3. Let the engine idle for ~5 seconds to verify alternator charging output, then tap Stop test (or wait 30 s).")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Start test", (d, w) -> startOrCancel(Mode.BATTERY_TEST, null))
+                .show();
+    }
+
+    private void confirmClearModuleDtcs(MultiEcuScan.ModuleResult mod) {
+        if (mod == null || isSessionActive() || !canPresentDialog()) return;
+        if (picker.getSelectedItemPosition() <= 0) {
+            setStatusText("Choose your OBD adapter first.");
+            return;
+        }
+        boolean isEngine = mod.isEngineObd();
+        String msg = isEngine
+                ? "Park safely with ignition ON and engine OFF (0 RPM / 0 km/h).\n\n"
+                + "Sends OBD-II Mode 04 to clear Engine ECU trouble codes and immediately re-reads Mode 03 / 07 / 0A.\n\n"
+                + "Warning: Clearing Engine DTCs turns off the MIL, erases freeze-frame data, and resets emissions readiness monitors to Incomplete until drive cycles complete."
+                : "Park safely with ignition ON and engine OFF (0 RPM / 0 km/h).\n\n"
+                + "Sends " + (mod.isUds() ? "UDS ClearDiagnosticInformation (14 FF FF FF)" : "KWP2000 ClearDTC (14 FF 00)")
+                + " to " + mod.name + " (" + mod.txId + " → " + mod.rxId + ") and immediately re-reads trouble codes to verify.";
+        VehicleCheck.ClearRequest req = new VehicleCheck.ClearRequest(
+                mod.name, mod.txId, mod.rxId, isEngine, mod.isUds());
+        dialog()
+                .setTitle("Clear " + mod.name + " trouble codes?")
+                .setMessage(msg)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear DTCs", (d, w) -> startOrCancel(Mode.CLEAR_MODULE_DTCS, null, req))
                 .show();
     }
 
@@ -2364,7 +3017,8 @@ public final class MainActivity extends Activity {
         boolean isCriticalWrite = mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT;
         action.setEnabled(true);
         action.setText(isLiveMode(mode) ? "Stop live"
-                : (isCriticalWrite ? "Force cancel write" : "Cancel"));
+                : (mode == Mode.BATTERY_TEST ? "Stop test"
+                : (isCriticalWrite ? "Force cancel write" : "Cancel")));
         action.setBackground(theme.ripplePanel(isCriticalWrite ? theme.rust : theme.accent, dp(12)));
         scroll.scrollTo(0, 0);
         setStatusText(statusText);
@@ -2385,6 +3039,10 @@ public final class MainActivity extends Activity {
     }
 
     private void startOrCancel(Mode mode, VehicleCheck.WriteRequest writeReq) {
+        startOrCancel(mode, writeReq, null);
+    }
+
+    private void startOrCancel(Mode mode, VehicleCheck.WriteRequest writeReq, VehicleCheck.ClearRequest clearReq) {
         if (WriteSessionHost.shared().isRunning()) {
             Mode runningMode = WriteSessionHost.shared().activeMode();
             if (runningMode == Mode.WRITE_CUSTOM || runningMode == Mode.WRITE_VARIANT) {
@@ -2397,12 +3055,14 @@ public final class MainActivity extends Activity {
                         .show();
                 return;
             }
-            WriteSessionHost.shared().forceCancel("ETACS operation cancelled by user.");
+            WriteSessionHost.shared().forceCancel("ECU operation cancelled by user.");
             return;
         }
         if (session != null) {
             final Session running = session;
-            running.stop(isLiveMode(running.mode) ? "Live stopped." : "Check cancelled.", null, null, null, null, null);
+            String stopMsg = isLiveMode(running.mode) ? "Live stopped."
+                    : (running.mode == Mode.BATTERY_TEST ? "Battery test stopped." : "Check cancelled.");
+            running.stop(stopMsg, null, null, null, null, null, null, null);
             return;
         }
         if (permissionNeeded) { requestPermissions(new String[]{PERMISSION}, 1); return; }
@@ -2417,7 +3077,8 @@ public final class MainActivity extends Activity {
         long timeoutMs = mode == Mode.ADAPTER ? 20000L
                 : (mode == Mode.WRITE_VARIANT ? 90000L
                 : (mode == Mode.HEALTH_SCAN ? 75000L
-                : (mode == Mode.ETACS_FULL || mode == Mode.WRITE_CUSTOM ? 60000L : 35000L)));
+                : (mode == Mode.ETACS_FULL || mode == Mode.WRITE_CUSTOM ? 60000L
+                : (mode == Mode.BATTERY_TEST ? 45000L : 35000L))));
 
         if (VehicleCheck.isWriteMode(mode)) {
             final Context appCtx = getApplicationContext();
@@ -2426,28 +3087,35 @@ public final class MainActivity extends Activity {
                     started,
                     new BluetoothWriteTransport(device),
                     writeReq,
+                    clearReq,
                     null,
                     (vin, part, bank, liveData) -> savePreWriteAutoBackup(appCtx, vin, part, bank, liveData),
                     timeoutMs,
                     writeListener);
             if (!launched) {
-                setStatusText("Another ETACS write is already running.");
+                setStatusText("Another ECU write or clear operation is already running.");
                 return;
             }
             // Clear stale diagnostic cards so the write/clear report is visible (#36) while keeping editor state.
             clearDiagnosticResults();
-            enterBusyUi(mode, mode == Mode.CLEAR_ETACS_DTCS
+            String busyMsg = mode == Mode.CLEAR_ETACS_DTCS
                     ? "Connecting to clear ETACS DTCs…"
+                    : (mode == Mode.CLEAR_MODULE_DTCS && clearReq != null
+                    ? "Connecting to clear " + clearReq.moduleName + " DTCs…"
                     : "Connecting for ETACS write…");
+            enterBusyUi(mode, busyMsg);
             return;
         }
 
         loadCaptureIntoEditor(null, false, true);
         clearDiagnosticResults();
-        activeLiveLog = isLiveMode(mode) ? new LiveSessionLog() : null;
+        if (isLiveMode(mode)) {
+            activeLiveLog = new LiveSessionLog();
+            activeLiveLog.setCustomPreset(mode == Mode.LIVE_CUSTOM);
+        }
         filterBox.setText("");
         modifiedOnlyBox.setChecked(false);
-        session = new Session(device, mode);
+        session = new Session(device, mode, mode == Mode.LIVE_CUSTOM ? selectedCustomPids : Collections.emptyList());
         enterBusyUi(mode, "Connecting over serial Bluetooth…");
         ui.postDelayed(session.timeout, timeoutMs);
         new Thread(session, "adapter-check").start();
@@ -2515,13 +3183,15 @@ public final class MainActivity extends Activity {
     private String interruption() {
         return session != null && isLiveMode(session.mode)
                 ? "Live stopped when the screen closed. Last complete reading shown. Start live to reconnect."
-                : "Check interrupted. Please retry.";
+                : (session != null && session.mode == Mode.BATTERY_TEST
+                ? "Battery test stopped when the screen closed. Readings captured so far are shown."
+                : "Check interrupted. Please retry.");
     }
 
     @Override protected void onStop() {
         resumed = false;
         libraryScanToken++;
-        if (session != null) session.stop(interruption(), null, null, null, null, null);
+        if (session != null) session.stop(interruption(), null, null, null, null, null, null, null);
         // Detach UI from any active write WITHOUT cancelling or closing the Bluetooth socket (#24).
         WriteSessionHost.shared().detach(writeListener);
         super.onStop();
@@ -2577,13 +3247,16 @@ public final class MainActivity extends Activity {
     private final class Session implements Runnable {
         final BluetoothDevice device;
         final Mode mode;
+        final List<Parameter> customPids;
         volatile BluetoothSocket socket;
         volatile boolean cancelled;
-        final Runnable timeout = () -> stop(Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice, null, null, null, null, null);
+        final Runnable timeout = () -> stop(Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice,
+                null, null, null, null, null, null, null);
 
-        Session(BluetoothDevice device, Mode mode) {
+        Session(BluetoothDevice device, Mode mode, List<Parameter> customPids) {
             this.device = device;
             this.mode = mode;
+            this.customPids = customPids == null ? Collections.emptyList() : new ArrayList<>(customPids);
         }
 
         void close() {
@@ -2593,7 +3266,8 @@ public final class MainActivity extends Activity {
 
         void stop(String message, Etacs.Capture cap, Etacs.WriteOutcome outcome,
                   MultiEcuScan.Report health, ObdReadiness.Report readiness,
-                  VehicleCheck.TelemetryFrame telemetry) {
+                  VehicleCheck.TelemetryFrame telemetry, ObdVehicleInfo.Report vehicleInfo,
+                  BatteryTest.Report battery) {
             if (session != this) return;
             session = null;
             cancelled = true;
@@ -2605,17 +3279,41 @@ public final class MainActivity extends Activity {
             if (health != null) {
                 activeHealthReport = health;
                 activeReadiness = null;
+                activeVehicleInfo = null;
+                activeBatteryReport = null;
                 activeTelemetry = null;
+                if (mode == Mode.HEALTH_SCAN && health.modules.size() > 1) {
+                    saveDiagnosticHistoryAsync(DiagnosticHistory.fromHealthReport(health, "", System.currentTimeMillis()));
+                }
             }
             if (readiness != null) {
                 activeReadiness = readiness;
                 activeHealthReport = null;
+                activeVehicleInfo = null;
+                activeBatteryReport = null;
+                activeTelemetry = null;
+                saveDiagnosticHistoryAsync(DiagnosticHistory.fromReadinessReport(readiness, "OBD " + readiness.source, System.currentTimeMillis()));
+            }
+            if (vehicleInfo != null) {
+                activeVehicleInfo = vehicleInfo;
+                activeHealthReport = null;
+                activeReadiness = null;
+                activeBatteryReport = null;
+                activeTelemetry = null;
+            }
+            if (battery != null) {
+                activeBatteryReport = battery;
+                activeHealthReport = null;
+                activeReadiness = null;
+                activeVehicleInfo = null;
                 activeTelemetry = null;
             }
             if (telemetry != null) {
                 activeTelemetry = telemetry;
                 activeHealthReport = null;
                 activeReadiness = null;
+                activeVehicleInfo = null;
+                activeBatteryReport = null;
             }
 
             editor.applySessionResult(mode, cap, outcome, false);
@@ -2632,14 +3330,25 @@ public final class MainActivity extends Activity {
             renderReportView();
         }
 
+        void onBatteryUpdate(BatteryTest.Report rep) {
+            if (session != this || rep == null) return;
+            activeBatteryReport = rep;
+            ui.removeCallbacks(timeout);
+            ui.postDelayed(timeout, 15000);
+            setStatusText(rep.headline());
+            renderReportView();
+        }
+
         void progress(String text) {
             if (session != this) return;
-            if (isLiveMode(mode) && (text.contains("\nLive ") || text.contains("\nLive Extended "))) {
+            if (isLiveMode(mode) && (text.contains("\nLive ") || text.contains("\nLive Extended ") || text.contains("\nLive Custom "))) {
                 ui.removeCallbacks(timeout);
                 ui.postDelayed(timeout, mode == Mode.LIVE_EXTENDED ? 25000 : 15000);
-                setStatusText(mode == Mode.LIVE_EXTENDED
+                setStatusText(mode == Mode.LIVE_CUSTOM
+                        ? "Live Custom · " + customPids.size() + " selected PIDs"
+                        : (mode == Mode.LIVE_EXTENDED
                         ? "Live Extended · engine & diesel sensors"
-                        : "Live · sequential readings");
+                        : "Live · sequential readings"));
             } else if (mode == Mode.HEALTH_SCAN && text.contains("Scanning ECU ")) {
                 ui.removeCallbacks(timeout);
                 ui.postDelayed(timeout, 25000);
@@ -2658,6 +3367,8 @@ public final class MainActivity extends Activity {
             Etacs.Capture cap = null;
             MultiEcuScan.Report health = null;
             ObdReadiness.Report readiness = null;
+            ObdVehicleInfo.Report vehicleInfo = null;
+            BatteryTest.Report battery = null;
             VehicleCheck.TelemetryFrame telemetry = null;
             boolean linked = false;
             try {
@@ -2678,13 +3389,19 @@ public final class MainActivity extends Activity {
                 } else {
                     message(mode == Mode.HEALTH_SCAN ? "Connecting for read-only multi-ECU scan…"
                             : (mode == Mode.READINESS ? "Reading emissions readiness & freeze frame…"
-                            : "Checking adapter and reading vehicle…"));
+                            : (mode == Mode.VEHICLE_INFO ? "Reading Mode 09 VIN, CALID, CVN & IPT…"
+                            : (mode == Mode.BATTERY_TEST ? "Starting battery & alternator voltage test…"
+                            : "Checking adapter and reading vehicle…"))));
                     VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled);
+                    if (!customPids.isEmpty()) check.setCustomLivePids(customPids);
                     check.setTelemetryListener(frame -> ui.post(() -> onTelemetry(frame)));
+                    check.setBatteryListener(rep -> ui.post(() -> onBatteryUpdate(rep)));
                     result = check.run(mode);
                     cap = check.lastCapture();
                     health = check.lastHealthReport();
                     readiness = check.lastReadiness();
+                    vehicleInfo = check.lastVehicleInfo();
+                    battery = check.lastBatteryReport();
                     telemetry = check.lastTelemetry();
                 }
             } catch (IOException | SecurityException e) {
@@ -2698,8 +3415,11 @@ public final class MainActivity extends Activity {
             final Etacs.Capture finalCap = cap;
             final MultiEcuScan.Report finalHealth = health;
             final ObdReadiness.Report finalReadiness = readiness;
+            final ObdVehicleInfo.Report finalVehicleInfo = vehicleInfo;
+            final BatteryTest.Report finalBattery = battery;
             final VehicleCheck.TelemetryFrame finalTelemetry = telemetry;
-            ui.post(() -> stop(message, finalCap, null, finalHealth, finalReadiness, finalTelemetry));
+            ui.post(() -> stop(message, finalCap, null, finalHealth, finalReadiness,
+                    finalTelemetry, finalVehicleInfo, finalBattery));
         }
     }
 }

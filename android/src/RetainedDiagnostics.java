@@ -20,14 +20,19 @@ final class RetainedDiagnostics {
         final ObdReadiness.Report readiness;
         final VehicleCheck.TelemetryFrame telemetry;
         final LiveSessionLog liveLog;
+        final ObdVehicleInfo.Report vehicleInfo;
+        final BatteryTest.Report battery;
 
         Snapshot(long token, MultiEcuScan.Report health, ObdReadiness.Report readiness,
-                 VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog) {
+                 VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
+                 ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery) {
             this.token = token;
             this.health = health;
             this.readiness = readiness;
             this.telemetry = telemetry;
             this.liveLog = liveLog;
+            this.vehicleInfo = vehicleInfo;
+            this.battery = battery;
         }
     }
 
@@ -40,12 +45,19 @@ final class RetainedDiagnostics {
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
                            VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog) {
-        if (health == null && readiness == null && telemetry == null && liveLog == null) {
+        return save(health, readiness, telemetry, liveLog, null, null);
+    }
+
+    synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
+                           VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
+                           ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery) {
+        if (health == null && readiness == null && telemetry == null && liveLog == null
+                && vehicleInfo == null && battery == null) {
             current = null;
             return 0L;
         }
         long token = nextToken++;
-        current = new Snapshot(token, health, readiness, telemetry, liveLog);
+        current = new Snapshot(token, health, readiness, telemetry, liveLog, vehicleInfo, battery);
         return token;
     }
 

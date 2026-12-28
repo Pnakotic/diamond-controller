@@ -67,6 +67,31 @@ final class MultiEcuScan {
             }
             return false;
         }
+
+        boolean isUds() {
+            return detail.startsWith("UDS");
+        }
+
+        boolean isEngineObd() {
+            return "7E0".equalsIgnoreCase(txId) || name.startsWith("Engine");
+        }
+    }
+
+    static final class ClearResult {
+        final boolean ok;
+        final boolean verified;
+        final String summary;
+        final String reportText;
+        final List<EtacsDtc.Entry> remaining;
+
+        ClearResult(boolean ok, boolean verified, String summary, String reportText, List<EtacsDtc.Entry> remaining) {
+            this.ok = ok;
+            this.verified = verified;
+            this.summary = summary == null ? "" : summary;
+            this.reportText = reportText == null ? "" : reportText;
+            this.remaining = remaining == null ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(remaining));
+        }
     }
 
     static final class Report {
@@ -458,6 +483,9 @@ final class MultiEcuScan {
             }
             for (EtacsDtc.Entry dtc : m.dtcs) {
                 sb.append("    ").append(dtc.formatLine()).append('\n');
+                if (!dtc.hint.isEmpty()) {
+                    sb.append("      Check: ").append(dtc.hint).append('\n');
+                }
             }
         }
 
@@ -484,5 +512,135 @@ final class MultiEcuScan {
             }
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * Clears trouble codes on a specific CAN module (KWP 14 FF 00 or UDS 14 FF FF FF),
+     * then immediately re-reads trouble codes to verify the post-clear state.
+     */
+    ClearResult clearModuleDtcs(String moduleName, String txId, String rxId, boolean preferUds) throws IOException {
+        String label = (moduleName == null || moduleName.isEmpty()) ? ("ECU " + txId) : moduleName;
+        display.update("Configuring CAN channel for " + label + " (" + txId + " → " + rxId + ")…");
+        link.query("ATAL");
+        if (!configureChannel(txId, rxId, false)) {
+            String msg = "Adapter rejected CAN header/filter setup for " + label + ". Nothing cleared.";
+            display.update(msg);
+            return new ClearResult(false, false, msg, msg, Collections.emptyList());
+        }
+
+        boolean openedKwp = false;
+        boolean openedUds = false;
+        String sessReply;
+        if (preferUds) {
+            sessReply = queryIsoTp(link, rxId, "1003");
+            if (sessReply != null && sessReply.startsWith("50")) {
+                openedUds = true;
+            } else {
+                String kwp = queryIsoTp(link, rxId, "1092");
+                if (kwp != null && kwp.startsWith("50")) openedKwp = true;
+            }
+        } else {
+            sessReply = queryIsoTp(link, rxId, "1092");
+            if (sessReply != null && sessReply.startsWith("50")) {
+                openedKwp = true;
+            } else if (sessReply != null && sessReply.startsWith("7F10")) {
+                String uds = queryIsoTp(link, rxId, "1003");
+                if (uds != null && uds.startsWith("50")) openedUds = true;
+            }
+        }
+
+        if (!openedKwp && !openedUds) {
+            String msg = label + " did not open a diagnostic session. Trouble codes were NOT cleared.";
+            display.update(msg);
+            return new ClearResult(false, false, msg, msg, Collections.emptyList());
+        }
+
+        try {
+            String protocol = openedUds ? "UDS" : "KWP2000";
+            String primaryCmd = openedUds ? "14FFFFFF" : "14FF00";
+            String fallbackCmd = openedUds ? "14FF00" : "14FFFFFF";
+            display.update("Sending " + protocol + " ClearDTC (" + primaryCmd + ") to " + label + "…");
+
+            String clearReply = queryIsoTp(link, rxId, primaryCmd);
+            String usedCmd = primaryCmd;
+            if (clearReply == null || clearReply.startsWith("7F14")) {
+                String altReply = queryIsoTp(link, rxId, fallbackCmd);
+                if (altReply != null && altReply.startsWith("54")) {
+                    clearReply = altReply;
+                    usedCmd = fallbackCmd;
+                    protocol = "14FFFFFF".equals(fallbackCmd) ? "UDS" : "KWP2000";
+                } else if (clearReply == null) {
+                    clearReply = altReply;
+                }
+            }
+
+            if (clearReply == null || !clearReply.startsWith("54")) {
+                String reason = clearReply == null ? "no response" : clearReply;
+                String msg = label + " declined ClearDTC (" + reason + "). Trouble codes were NOT cleared.";
+                display.update(msg);
+                return new ClearResult(false, false, msg, msg, Collections.emptyList());
+            }
+
+            display.update(label + " accepted ClearDTC (" + usedCmd + " → 54). Re-reading DTCs to verify…");
+            EtacsDtc.Result reread = null;
+            if ("UDS".equals(protocol)) {
+                String udsDtc = queryIsoTp(link, rxId, "1902FF");
+                if (udsDtc != null && udsDtc.startsWith("5902")) {
+                    reread = EtacsDtc.decodeUdsPayload(udsDtc, label);
+                } else {
+                    String kwpDtc = queryIsoTp(link, rxId, "1800FF00");
+                    if (kwpDtc != null && kwpDtc.startsWith("58")) {
+                        reread = EtacsDtc.decodePayload(kwpDtc, label);
+                    }
+                }
+            } else {
+                String kwpDtc = queryIsoTp(link, rxId, "1800FF00");
+                if (kwpDtc != null && kwpDtc.startsWith("58")) {
+                    reread = EtacsDtc.decodePayload(kwpDtc, label);
+                } else {
+                    String udsDtc = queryIsoTp(link, rxId, "1902FF");
+                    if (udsDtc != null && udsDtc.startsWith("5902")) {
+                        reread = EtacsDtc.decodeUdsPayload(udsDtc, label);
+                    }
+                }
+            }
+
+            StringBuilder report = new StringBuilder();
+            report.append("Clear Trouble Codes · ").append(label)
+                  .append(" (").append(txId).append(" → ").append(rxId).append(")\n")
+                  .append("Protocol · ").append(protocol).append(" · Command ").append(usedCmd).append(" → 54 (accepted)\n\n");
+
+            if (reread == null || !reread.ok) {
+                report.append("Post-clear verification · Re-read unavailable.");
+                String summary = label + " accepted ClearDTC, but post-clear verification could not read DTCs.";
+                display.update(report.toString());
+                return new ClearResult(true, false, summary, report.toString(), Collections.emptyList());
+            }
+
+            if (reread.entries.isEmpty()) {
+                report.append("Post-clear verification · 0 trouble codes remaining.");
+                String summary = label + " trouble codes cleared and verified (0 remaining).";
+                display.update(report.toString());
+                return new ClearResult(true, true, summary, report.toString(), Collections.emptyList());
+            }
+
+            report.append("Post-clear verification · ")
+                  .append(reread.entries.size())
+                  .append(reread.entries.size() == 1 ? " active fault remains:\n" : " active faults remain:\n");
+            for (EtacsDtc.Entry e : reread.entries) {
+                report.append("• ").append(e.formatLine()).append('\n');
+                if (!e.hint.isEmpty()) report.append("    Check: ").append(e.hint).append('\n');
+            }
+            String summary = label + " ClearDTC accepted, but " + reread.entries.size()
+                    + (reread.entries.size() == 1 ? " active fault remains." : " active faults remain.");
+            display.update(report.toString().trim());
+            return new ClearResult(true, true, summary, report.toString().trim(), reread.entries);
+        } finally {
+            if (openedKwp) {
+                closeSessionQuietly(rxId, "1081");
+            } else if (openedUds) {
+                closeSessionQuietly(rxId, "1001");
+            }
+        }
     }
 }

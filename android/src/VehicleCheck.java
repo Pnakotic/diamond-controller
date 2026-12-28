@@ -7,12 +7,33 @@ import java.util.*;
 
 final class VehicleCheck {
     enum Mode {
-        ADAPTER, SNAPSHOT, LIVE, LIVE_EXTENDED, CODES, READINESS, HEALTH_SCAN,
-        ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS
+        ADAPTER, SNAPSHOT, LIVE, LIVE_EXTENDED, LIVE_CUSTOM, CODES, READINESS,
+        VEHICLE_INFO, BATTERY_TEST, HEALTH_SCAN,
+        ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS, CLEAR_MODULE_DTCS
     }
 
     interface TelemetryListener {
         void onFrame(TelemetryFrame frame);
+    }
+
+    interface BatteryListener {
+        void onBatteryUpdate(BatteryTest.Report report);
+    }
+
+    static final class ClearRequest {
+        final String moduleName;
+        final String txId;
+        final String rxId;
+        final boolean engineObd;
+        final boolean preferUds;
+
+        ClearRequest(String moduleName, String txId, String rxId, boolean engineObd, boolean preferUds) {
+            this.moduleName = moduleName == null ? "" : moduleName;
+            this.txId = txId == null ? "" : txId.trim().toUpperCase(Locale.ROOT);
+            this.rxId = rxId == null ? "" : rxId.trim().toUpperCase(Locale.ROOT);
+            this.engineObd = engineObd;
+            this.preferUds = preferUds;
+        }
     }
 
     static final class TelemetryItem {
@@ -78,6 +99,11 @@ final class VehicleCheck {
         Parameter.LOAD, Parameter.INTAKE_PRESSURE, Parameter.BAROMETER, Parameter.INTAKE_TEMP,
         Parameter.RAIL, Parameter.EGR, Parameter.CATALYST
     };
+    static final Parameter[] LIVE_CUSTOM_POOL = {
+        Parameter.MODULE, Parameter.RPM, Parameter.COOLANT, Parameter.SPEED,
+        Parameter.LOAD, Parameter.INTAKE_PRESSURE, Parameter.BAROMETER, Parameter.INTAKE_TEMP,
+        Parameter.FLOW, Parameter.RAIL, Parameter.EGR, Parameter.CATALYST
+    };
     private final InputStream input;
     private final OutputStream output;
     private final Probe.Display display;
@@ -86,6 +112,9 @@ final class VehicleCheck {
     private final Etacs.Sleeper sleeper;
     private final Etacs.BackupSink backupSink;
     private TelemetryListener telemetryListener;
+    private BatteryListener batteryListener;
+    private List<Parameter> customLivePids = Collections.emptyList();
+    private ClearRequest clearRequest;
     private final BitSet supported = new BitSet();
     private String current, source, heading;
     private boolean changed, atPrompt, partial;
@@ -94,6 +123,8 @@ final class VehicleCheck {
     private Etacs.WriteOutcome writeOutcome;
     private MultiEcuScan.Report healthReport;
     private ObdReadiness.Report readinessReport;
+    private ObdVehicleInfo.Report vehicleInfoReport;
+    private BatteryTest.Report batteryReport;
     private TelemetryFrame lastTelemetry;
     private List<EtacsDtc.Entry> lastObdDtcs = Collections.emptyList();
 
@@ -122,11 +153,18 @@ final class VehicleCheck {
     }
 
     void setTelemetryListener(TelemetryListener listener) { this.telemetryListener = listener; }
+    void setBatteryListener(BatteryListener listener) { this.batteryListener = listener; }
+    void setCustomLivePids(List<Parameter> pids) {
+        this.customLivePids = pids == null ? Collections.emptyList() : new ArrayList<>(pids);
+    }
+    void setClearRequest(ClearRequest req) { this.clearRequest = req; }
 
     Etacs.Capture lastCapture() { return capture; }
     Etacs.WriteOutcome lastWriteOutcome() { return writeOutcome; }
     MultiEcuScan.Report lastHealthReport() { return healthReport; }
     ObdReadiness.Report lastReadiness() { return readinessReport; }
+    ObdVehicleInfo.Report lastVehicleInfo() { return vehicleInfoReport; }
+    BatteryTest.Report lastBatteryReport() { return batteryReport; }
     TelemetryFrame lastTelemetry() { return lastTelemetry; }
     List<EtacsDtc.Entry> lastObdDtcs() { return lastObdDtcs; }
 
@@ -173,7 +211,8 @@ final class VehicleCheck {
     }
 
     static boolean isWriteMode(Mode mode) {
-        return mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT || mode == Mode.CLEAR_ETACS_DTCS;
+        return mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT
+                || mode == Mode.CLEAR_ETACS_DTCS || mode == Mode.CLEAR_MODULE_DTCS;
     }
 
     String run(Mode mode) {
@@ -232,6 +271,9 @@ final class VehicleCheck {
         if (mode == Mode.HEALTH_SCAN) {
             return runHealthScan(bitmap(first.get(source)));
         }
+        if (mode == Mode.CLEAR_MODULE_DTCS) {
+            return clearModuleDtcs(bitmap(first.get(source)));
+        }
         if (mode == Mode.ETACS || mode == Mode.CUSTOM || mode == Mode.ETACS_FULL || isWriteMode(mode))
             return checkEtacs(bitmap(first.get(source)), mode);
         if (mode == Mode.CODES) {
@@ -239,6 +281,12 @@ final class VehicleCheck {
         }
         if (mode == Mode.READINESS) {
             return readReadinessAndFreeze(bitmap(first.get(source)));
+        }
+        if (mode == Mode.VEHICLE_INFO) {
+            return readVehicleInfo();
+        }
+        if (mode == Mode.BATTERY_TEST) {
+            return runBatteryTest(bitmap(first.get(source)));
         }
         discover(first.get(source));
         return readValues(mode);
@@ -596,20 +644,33 @@ final class VehicleCheck {
     }
 
     private String readValues(Mode mode) throws IOException {
-        boolean live = mode == Mode.LIVE || mode == Mode.LIVE_EXTENDED;
+        boolean live = mode == Mode.LIVE || mode == Mode.LIVE_EXTENDED || mode == Mode.LIVE_CUSTOM;
         boolean extended = mode == Mode.LIVE_EXTENDED;
-        Parameter[] pool = !live ? Parameter.values() : (extended ? LIVE_EXTENDED : LIVE_CORE);
+        boolean custom = mode == Mode.LIVE_CUSTOM;
+        List<Parameter> poolList;
+        if (!live) {
+            poolList = Arrays.asList(Parameter.values());
+        } else if (custom && !customLivePids.isEmpty()) {
+            poolList = customLivePids;
+        } else if (extended) {
+            poolList = Arrays.asList(LIVE_EXTENDED);
+        } else {
+            poolList = Arrays.asList(LIVE_CORE);
+        }
         List<Parameter> selected = new ArrayList<>();
-        for (Parameter p : pool) if (supported.get(p.pid)) selected.add(p);
+        for (Parameter p : poolList) if (supported.get(p.pid)) selected.add(p);
         if (selected.isEmpty()) {
             publish("No matching parameters advertised.\n" + pidList());
             return "OBD reply confirmed. No matching readings.";
         }
+        long pollDelayMs = custom ? (selected.size() <= 4 ? 350L : (selected.size() <= 7 ? 650L : 1000L)) : 1000L;
         int sample = 0;
         while (!cancel.cancelled()) {
             int currentSample = live ? ++sample : 0;
             String ts = timestamp();
-            String modeTitle = !live ? "Snapshot" : (extended ? "Live Extended " + currentSample : "Live " + currentSample);
+            String modeTitle = !live ? "Snapshot"
+                    : (custom ? "Live Custom " + currentSample
+                    : (extended ? "Live Extended " + currentSample : "Live " + currentSample));
             StringBuilder report = new StringBuilder(modeTitle).append(" · ").append(ts).append('\n');
             List<TelemetryItem> items = new ArrayList<>();
 
@@ -624,7 +685,7 @@ final class VehicleCheck {
             boolean warn = adapterWarn;
             items.add(new TelemetryItem("Adapter voltage", valid ? volts : "Unavailable", "Power", adapterWarn));
 
-            if (!supported.get(Parameter.MODULE.pid)) {
+            if (!custom && !supported.get(Parameter.MODULE.pid)) {
                 report.append("ECU voltage  Unavailable\n");
                 items.add(new TelemetryItem("ECU voltage", "Unavailable", "Power", false));
             }
@@ -677,15 +738,256 @@ final class VehicleCheck {
                 return "OBD reply confirmed. " + received + " of " + selected.size() + " readings received."
                     + (partial || received < selected.size() || !valid ? " Partial results." : "");
             if (cancel.cancelled()) break;
-            try { Thread.sleep(1000); }
+            try { sleepMs(pollDelayMs); }
             catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
         }
         return live ? "Live stopped." : "Check cancelled.";
+    }
+
+    private String queryIsoTpObd(String cmd) throws IOException {
+        String raw = query(cmd);
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            return IsoTp.assemble(raw, source, cmd);
+        } catch (IllegalArgumentException e) {
+            return IsoTp.parseRawReply(raw, source, cmd);
+        }
+    }
+
+    private String readVehicleInfo() throws IOException {
+        String ts = timestamp();
+        publish("Reading Mode 09 vehicle & calibration info (VIN, CALID, CVN, IPT)…");
+        String supRaw = queryIsoTpObd("0900");
+        Set<Integer> sup = ObdVehicleInfo.parseSupportedInfoTypes(supRaw);
+        boolean hasBitmap = !sup.isEmpty();
+
+        String vin = "";
+        ObdVehicleInfo.FieldState vinState;
+        if (hasBitmap && !sup.contains(0x02)) {
+            vinState = ObdVehicleInfo.FieldState.UNSUPPORTED;
+        } else {
+            String raw = queryIsoTpObd("0902");
+            if (raw == null) {
+                vinState = ObdVehicleInfo.FieldState.UNAVAILABLE;
+            } else if (ObdVehicleInfo.isNegativeResponse(raw)) {
+                vinState = ObdVehicleInfo.isUnsupportedNegative(raw)
+                        ? ObdVehicleInfo.FieldState.UNSUPPORTED : ObdVehicleInfo.FieldState.DECLINED;
+            } else {
+                String decoded = ObdVehicleInfo.decodeVinPayload(raw);
+                if (decoded != null) {
+                    vin = decoded;
+                    vinState = ObdVehicleInfo.FieldState.OK;
+                } else {
+                    vinState = ObdVehicleInfo.FieldState.INVALID;
+                }
+            }
+        }
+
+        List<String> calIds = Collections.emptyList();
+        ObdVehicleInfo.FieldState calState;
+        if (hasBitmap && !sup.contains(0x04)) {
+            calState = ObdVehicleInfo.FieldState.UNSUPPORTED;
+        } else {
+            String raw = queryIsoTpObd("0904");
+            if (raw == null) {
+                calState = ObdVehicleInfo.FieldState.UNAVAILABLE;
+            } else if (ObdVehicleInfo.isNegativeResponse(raw)) {
+                calState = ObdVehicleInfo.isUnsupportedNegative(raw)
+                        ? ObdVehicleInfo.FieldState.UNSUPPORTED : ObdVehicleInfo.FieldState.DECLINED;
+            } else {
+                List<String> decoded = ObdVehicleInfo.decodeCalIdsPayload(raw);
+                if (decoded != null) {
+                    calIds = decoded;
+                    calState = ObdVehicleInfo.FieldState.OK;
+                } else {
+                    calState = ObdVehicleInfo.FieldState.INVALID;
+                }
+            }
+        }
+
+        List<String> cvns = Collections.emptyList();
+        ObdVehicleInfo.FieldState cvnState;
+        if (hasBitmap && !sup.contains(0x06)) {
+            cvnState = ObdVehicleInfo.FieldState.UNSUPPORTED;
+        } else {
+            String raw = queryIsoTpObd("0906");
+            if (raw == null) {
+                cvnState = ObdVehicleInfo.FieldState.UNAVAILABLE;
+            } else if (ObdVehicleInfo.isNegativeResponse(raw)) {
+                cvnState = ObdVehicleInfo.isUnsupportedNegative(raw)
+                        ? ObdVehicleInfo.FieldState.UNSUPPORTED : ObdVehicleInfo.FieldState.DECLINED;
+            } else {
+                List<String> decoded = ObdVehicleInfo.decodeCvnsPayload(raw);
+                if (decoded != null) {
+                    cvns = decoded;
+                    cvnState = ObdVehicleInfo.FieldState.OK;
+                } else {
+                    cvnState = ObdVehicleInfo.FieldState.INVALID;
+                }
+            }
+        }
+
+        ObdVehicleInfo.IptData ipt = null;
+        ObdVehicleInfo.FieldState iptState = ObdVehicleInfo.FieldState.UNSUPPORTED;
+        boolean tryDieselIpt = !hasBitmap || sup.contains(0x0B);
+        boolean trySparkIpt = !hasBitmap || sup.contains(0x08);
+        if (tryDieselIpt) {
+            String raw = queryIsoTpObd("090B");
+            if (raw != null && !ObdVehicleInfo.isNegativeResponse(raw)) {
+                ObdVehicleInfo.IptData d = ObdVehicleInfo.decodeIptPayload(raw, true);
+                if (d != null) {
+                    ipt = d;
+                    iptState = ObdVehicleInfo.FieldState.OK;
+                } else {
+                    iptState = ObdVehicleInfo.FieldState.INVALID;
+                }
+            } else if (raw != null) {
+                iptState = ObdVehicleInfo.isUnsupportedNegative(raw)
+                        ? ObdVehicleInfo.FieldState.UNSUPPORTED : ObdVehicleInfo.FieldState.DECLINED;
+            } else {
+                iptState = ObdVehicleInfo.FieldState.UNAVAILABLE;
+            }
+        }
+        if (ipt == null && trySparkIpt) {
+            String raw = queryIsoTpObd("0908");
+            if (raw != null && !ObdVehicleInfo.isNegativeResponse(raw)) {
+                ObdVehicleInfo.IptData d = ObdVehicleInfo.decodeIptPayload(raw, false);
+                if (d != null) {
+                    ipt = d;
+                    iptState = ObdVehicleInfo.FieldState.OK;
+                } else {
+                    iptState = ObdVehicleInfo.FieldState.INVALID;
+                }
+            } else if (raw != null && iptState == ObdVehicleInfo.FieldState.UNSUPPORTED) {
+                iptState = ObdVehicleInfo.isUnsupportedNegative(raw)
+                        ? ObdVehicleInfo.FieldState.UNSUPPORTED : ObdVehicleInfo.FieldState.DECLINED;
+            } else if (raw == null && !tryDieselIpt) {
+                iptState = ObdVehicleInfo.FieldState.UNAVAILABLE;
+            }
+        }
+
+        vehicleInfoReport = new ObdVehicleInfo.Report(
+                ts, source, sup, vin, vinState, calIds, calState, cvns, cvnState, ipt, iptState);
+        publish(vehicleInfoReport.text);
+        if (!vehicleInfoReport.hasAnyData()) {
+            return "Mode 09 ECU info unavailable from " + source + ".";
+        }
+        return vehicleInfoReport.headline() + ". Read-only Mode 09 check complete.";
+    }
+
+    private String runBatteryTest(BitSet first) throws IOException {
+        String ts = timestamp();
+        boolean hasRpm = first != null && first.get(Parameter.RPM.pid);
+        BatteryTest test = new BatteryTest(ts);
+        long startMs = System.currentTimeMillis();
+        int maxSamples = 120; // ~30 s at 4 Hz (stops early when user taps Stop)
+        publish("Battery & Alternator Test started…\nKeep ignition ON for 3 s, then start engine to measure cranking dip & charging.");
+
+        for (int i = 0; i < maxSamples && !cancel.cancelled(); i++) {
+            String voltsRaw = query("ATRV");
+            double v = BatteryTest.parseVoltage(voltsRaw);
+            double rpm = -1.0;
+            if (hasRpm) {
+                try {
+                    String rpmHex = read("010C", 2).get(source);
+                    if (rpmHex != null && rpmHex.length() == 4) {
+                        rpm = Integer.parseInt(rpmHex, 16) / 4.0;
+                    }
+                } catch (Failure ignored) {
+                    // During starter cranking the Engine ECU may momentarily drop off CAN; keep logging ATRV!
+                }
+            }
+            long elapsed = sleeper != null ? (i * 250L) : (System.currentTimeMillis() - startMs);
+            if (!Double.isNaN(v)) {
+                test.record(elapsed, v, rpm);
+                BatteryTest.Report liveRep = test.buildReport(true);
+                emitBattery(liveRep);
+                publish(liveRep.text);
+            }
+            if (cancel.cancelled()) break;
+            if (i + 1 < maxSamples) {
+                try { sleepMs(250L); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
+            }
+        }
+
+        BatteryTest.Report finalRep = test.buildReport(false);
+        emitBattery(finalRep);
+        publish(finalRep.text);
+        return finalRep.summary;
+    }
+
+    private String clearModuleDtcs(BitSet first) throws IOException {
+        if (clearRequest == null) throw new Failure("No target module selected for DTC clear.");
+        String ts = timestamp();
+        heading = heading.replace("ECU " + source, "OBD " + source) + "\nClear DTCs · " + clearRequest.moduleName + " · " + ts;
+        publish("Checking engine and road speed…");
+        if (!"7E8".equals(source) || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid))
+            throw new Failure("Expected engine response missing. Clear DTCs skipped.");
+        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
+            throw new Failure("Zero RPM and zero speed required. Clear DTCs skipped.");
+
+        if (clearRequest.engineObd) {
+            publish("Sending OBD-II Mode 04 (Clear/Reset Emissions DTCs) to Engine ECU " + source + "…");
+            String raw = query("04");
+            String assembled = null;
+            try {
+                assembled = IsoTp.assemble(raw, source, "04");
+            } catch (IllegalArgumentException e) {
+                assembled = IsoTp.parseRawReply(raw, source, "04");
+            }
+            if (assembled == null || !assembled.startsWith("44")) {
+                String reason = assembled == null ? (raw.isEmpty() ? "no response" : raw) : assembled;
+                String msg = "Engine ECU declined Mode 04 clear (" + reason + "). Trouble codes were NOT cleared.";
+                publish(msg);
+                return msg;
+            }
+            publish("Engine ECU accepted Mode 04 (44). Re-reading Mode 03 / 07 / 0A to verify…");
+            MultiEcuScan.ModuleResult engineAfter = queryEngineModule(first);
+            StringBuilder rep = new StringBuilder();
+            rep.append("Clear Trouble Codes · Engine ECU (OBD-II ").append(source).append(")\n")
+               .append("Command · Mode 04 → 44 (accepted)\n")
+               .append("Note · MIL, freeze-frame data, and readiness monitors have been reset.\n\n")
+               .append("Post-clear verification · ").append(engineAfter.detail);
+            for (EtacsDtc.Entry e : engineAfter.dtcs) {
+                rep.append("\n• ").append(e.formatLine());
+                if (!e.hint.isEmpty()) rep.append("\n    Check: ").append(e.hint);
+            }
+            publish(rep.toString());
+            if (engineAfter.status == MultiEcuScan.Status.ERROR) {
+                return "Engine ECU accepted Mode 04, but post-clear verification had a read error.";
+            }
+            if (engineAfter.dtcs.isEmpty()) {
+                return "Engine OBD-II trouble codes cleared and verified (0 remaining).";
+            }
+            return "Engine ECU accepted Mode 04, but " + engineAfter.dtcs.size()
+                    + (engineAfter.dtcs.size() == 1 ? " code remains." : " codes remain.");
+        }
+
+        MultiEcuScan scanner = new MultiEcuScan(this::query, this::queryCleanup, this::publish);
+        MultiEcuScan.ClearResult res = scanner.clearModuleDtcs(
+                clearRequest.moduleName, clearRequest.txId, clearRequest.rxId, clearRequest.preferUds);
+        publish(res.reportText);
+        return res.summary;
+    }
+
+    private void sleepMs(long ms) throws InterruptedException {
+        if (sleeper != null) {
+            sleeper.pause(ms);
+        } else {
+            Thread.sleep(ms);
+        }
     }
 
     private void emitTelemetry(TelemetryFrame frame) {
         lastTelemetry = frame;
         TelemetryListener listener = telemetryListener;
         if (listener != null) listener.onFrame(frame);
+    }
+
+    private void emitBattery(BatteryTest.Report report) {
+        batteryReport = report;
+        BatteryListener listener = batteryListener;
+        if (listener != null) listener.onBatteryUpdate(report);
     }
 }
