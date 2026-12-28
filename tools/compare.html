@@ -3,72 +3,260 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
-<title>Decode &amp; Compare ETACS reads · Diamond Controller</title>
+<title>Decode &amp; Compare ETACS .kon / .cuf / reports · Diamond Controller</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0 auto;padding:clamp(16px,5vw,56px);max-width:980px;background:#f4f8f9;color:#102d3b;font:1rem/1.55 system-ui,sans-serif}
-h1{margin:.25rem 0;font-size:clamp(1.7rem,5vw,2.4rem)}
+body{margin:0 auto;padding:clamp(16px,5vw,48px);max-width:1040px;background:#f4f8f9;color:#102d3b;font:1rem/1.55 system-ui,sans-serif}
+h1{margin:.25rem 0;font-size:clamp(1.65rem,4.5vw,2.3rem)}
 strong{color:#006857}
-section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:1em}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:1em}
+.pane{display:flex;flex-direction:column;gap:.45em}
 label{font-weight:600}
-textarea,pre{font:.95rem/1.5 monospace;padding:1em;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:.6em}
-textarea{display:block;width:100%;margin-top:.4em;border:1px solid #728891;resize:vertical}
-button{margin:1rem .5rem 0 0;padding:.75em 1.25em;background:#006857;color:white;border:0;border-radius:.6em;font:inherit;cursor:pointer}
-button+button{background:#deefeb;color:#004b40}
-pre{background:#102d3b;color:#e0fff8}
+.drop{border:2px dashed #728891;border-radius:.6em;padding:.55em .8em;background:#eef5f6;font-size:.88rem;color:#314d5a;display:flex;align-items:center;justify-content:space-between;gap:.6em;flex-wrap:wrap}
+.drop.over{border-color:#006857;background:#dff3ee}
+textarea,pre{font:.9rem/1.5 monospace;padding:1em;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:.6em}
+textarea{display:block;width:100%;border:1px solid #728891;resize:vertical}
+.controls{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:1rem 0 .5rem}
+button{padding:.7em 1.15em;background:#006857;color:white;border:0;border-radius:.6em;font:inherit;font-weight:600;cursor:pointer}
+button.alt{background:#deefeb;color:#004b40}
+select,input[type=search]{padding:.62em .8em;border:1px solid #728891;border-radius:.55em;font:inherit;background:#fff;color:#102d3b}
+input[type=search]{flex:1 1 200px}
+pre{background:#102d3b;color:#e0fff8;margin-top:.6rem}
 </style>
-<strong>Diamond Controller · Offline decoder &amp; comparison</strong>
-<h1>Decode &amp; Compare ETACS reads</h1>
-<p>Paste a complete English Diamond Controller report (or a raw Custom hex payload) for a supported ETACS module (<code>8637A640</code>–<code>8637A647</code>, <code>8637A914</code>/<code>915</code>/<code>920</code>) to decode Custom settings locally, or paste two reports to see both setting-level and byte-level differences.</p>
+<strong>Diamond Controller v1.3 · Offline ETACS Decoder &amp; Backup Comparator</strong>
+<h1>Decode &amp; Compare .kon, .cuf &amp; Reports</h1>
+<p>Drop or paste standard Mitsubishi <code>.kon</code> (Variant · 172 fields), <code>.cuf</code> (Custom · 40 fields), Diamond Controller reports, or raw hex for supported ETACS modules (<code>8637A640</code>–<code>8637A647</code>, <code>8637A914</code>/<code>915</code>/<code>920</code>). Verifies CRC-16/X25 and primary/backup copy integrity completely offline.</p>
 <section>
-<label>Before (or single report to decode)<textarea id="before" rows="10" autocomplete="off" spellcheck="false"></textarea></label>
-<label>After<textarea id="after" rows="10" autocomplete="off" spellcheck="false"></textarea></label>
+<div class="pane">
+  <label for="before">Before (or single file / report to decode)</label>
+  <div class="drop" id="dropBefore"><span>Drop <code>.kon</code> / <code>.cuf</code> / <code>.txt</code> here</span><input id="fileBefore" type="file" accept=".kon,.cuf,.txt,text/plain,application/octet-stream"></div>
+  <textarea id="before" rows="10" autocomplete="off" spellcheck="false"></textarea>
+</div>
+<div class="pane">
+  <label for="after">After (optional, for diff)</label>
+  <div class="drop" id="dropAfter"><span>Drop <code>.kon</code> / <code>.cuf</code> / <code>.txt</code> here</span><input id="fileAfter" type="file" accept=".kon,.cuf,.txt,text/plain,application/octet-stream"></div>
+  <textarea id="after" rows="10" autocomplete="off" spellcheck="false"></textarea>
+</div>
 </section>
-<button id="decode">Decode Before (40 Custom settings)</button><button id="compare">Compare Custom bytes</button><button id="clear">Clear both</button>
-<pre id="result" role="status">Waiting for a report.</pre>
-<p>Offsets start at byte 0 after <code>61 B2</code> (Android 1-based byte = offset + 1). Bit 0 is the least significant bit. This page sends nothing and saves no reports.</p>
+<div class="controls">
+  <button id="decode">Decode Before</button>
+  <button id="compare" class="alt">Compare Before → After</button>
+  <button id="clear" class="alt">Clear both</button>
+  <select id="bank" aria-label="Coding bank">
+    <option value="AUTO">Bank: Auto-detect</option>
+    <option value="CUSTOM">Custom (40 fields)</option>
+    <option value="VARIANT">Variant (172 fields)</option>
+  </select>
+  <input id="filter" type="search" placeholder="Filter settings (e.g. mirror, drl, lock, wiper)…">
+</div>
+<pre id="result" role="status">Waiting for a file or report.</pre>
+<p>Offsets start at byte 0 after <code>61 B0</code> (Variant) or <code>61 B2</code> (Custom). Bit 0 is LSB. This page runs 100% locally, sends nothing over the network, and masks VINs automatically.</p>
 <script src="etacs.js"></script>
 <script>
 const byId = id => document.getElementById(id);
 const result = byId('result');
-function reset() { result.textContent = 'Waiting for a report.'; }
-for (const id of ['before', 'after']) byId(id).oninput = reset;
+const bankSel = byId('bank');
+const filterInput = byId('filter');
+const fileState = {before: null, after: null};
+
+function reset() { result.textContent = 'Waiting for a file or report.'; }
+for (const id of ['before', 'after']) {
+  const el = byId(id);
+  if (el) el.oninput = () => { fileState[id] = null; reset(); };
+}
+if (filterInput) filterInput.oninput = () => {
+  if (byId('before').value.trim() && !byId('after').value.trim()) byId('decode').onclick();
+};
+
+function bindFileInput(slot, inputId, dropId) {
+  const input = byId(inputId);
+  const drop = byId(dropId);
+  function loadFile(file) {
+    if (!file || typeof FileReader === 'undefined') return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const bytes = new Uint8Array(reader.result);
+      fileState[slot] = {bytes, name: file.name};
+      if (Etacs.looksLikeCodingFile(bytes)) {
+        const rec = Etacs.decodeCodingFile(bytes, file.name);
+        const integLabel = rec.integrityValid
+          ? 'CRC ' + rec.computedCrc + ' OK'
+          : rec.integrityIssues.join('; ');
+        byId(slot).value = '[Loaded ' + file.name + ' · ' + rec.bank + ' · '
+          + (rec.part || 'unknown part') + ' · ' + rec.bytes.length + ' bytes · ' + integLabel + ']';
+      } else {
+        byId(slot).value = new TextDecoder('utf-8').decode(bytes);
+      }
+      reset();
+    };
+    reader.readAsArrayBuffer(file);
+  }
+  if (input) input.onchange = () => loadFile(input.files && input.files[0]);
+  if (drop) {
+    drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+    drop.ondragleave = () => drop.classList.remove('over');
+    drop.ondrop = e => {
+      e.preventDefault();
+      drop.classList.remove('over');
+      loadFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]);
+    };
+  }
+}
+bindFileInput('before', 'fileBefore', 'dropBefore');
+bindFileInput('after', 'fileAfter', 'dropAfter');
+
+function resolveSlot(slot) {
+  const loaded = fileState[slot];
+  if (loaded) return Etacs.parseInput(loaded.bytes, loaded.name);
+  return Etacs.parseInput(byId(slot).value, '');
+}
+
+function chooseBank(parsed, forcedBank) {
+  const wanted = forcedBank || (bankSel ? bankSel.value : 'AUTO');
+  if (parsed.sourceType === 'raw_hex') {
+    if (wanted === 'VARIANT') {
+      if (parsed.bytes.length < 40 || parsed.bytes.length > 64) {
+        throw new Error('Raw hex length (' + parsed.bytes.length + ' bytes) is outside Variant range (40–64 bytes).');
+      }
+      return {bank: 'VARIANT', bytes: parsed.bytes};
+    }
+    if (wanted === 'CUSTOM') {
+      if (parsed.bytes.length < 8 || parsed.bytes.length > 64) {
+        throw new Error('Raw hex length (' + parsed.bytes.length + ' bytes) is outside Custom range (8–64 bytes).');
+      }
+      return {bank: 'CUSTOM', bytes: parsed.bytes};
+    }
+    return {bank: parsed.bank, bytes: parsed.bytes};
+  }
+  if (wanted === 'VARIANT') {
+    const bytes = parsed.variantBytes || (parsed.bank === 'VARIANT' ? parsed.bytes : null);
+    if (!bytes) throw new Error('No Variant coding payload found in input.');
+    return {bank: 'VARIANT', bytes};
+  }
+  if (wanted === 'CUSTOM') {
+    const bytes = parsed.customBytes || (parsed.bank === 'CUSTOM' ? parsed.bytes : null);
+    if (!bytes) throw new Error('No Custom coding payload found in input.');
+    return {bank: 'CUSTOM', bytes};
+  }
+  return {bank: parsed.bank, bytes: parsed.bytes};
+}
+
+function resolveCompareBanks(parsedA, parsedB) {
+  const wanted = bankSel ? bankSel.value : 'AUTO';
+  if (wanted !== 'AUTO') {
+    return {a: chooseBank(parsedA, wanted), b: chooseBank(parsedB, wanted)};
+  }
+  let a = chooseBank(parsedA, 'AUTO');
+  let b = chooseBank(parsedB, 'AUTO');
+  if (a.bank !== b.bank) {
+    // If one input contains both banks (e.g. full report) or is raw hex, align to the other side's bank.
+    if (b.bank === 'VARIANT' && (parsedA.variantBytes || (parsedA.sourceType === 'raw_hex' && parsedA.bytes.length >= 40))) {
+      a = chooseBank(parsedA, 'VARIANT');
+    } else if (a.bank === 'VARIANT' && (parsedB.variantBytes || (parsedB.sourceType === 'raw_hex' && parsedB.bytes.length >= 40))) {
+      b = chooseBank(parsedB, 'VARIANT');
+    } else if (b.bank === 'CUSTOM' && (parsedA.customBytes || parsedA.sourceType === 'raw_hex')) {
+      a = chooseBank(parsedA, 'CUSTOM');
+    } else if (a.bank === 'CUSTOM' && (parsedB.customBytes || parsedB.sourceType === 'raw_hex')) {
+      b = chooseBank(parsedB, 'CUSTOM');
+    }
+  }
+  if (a.bank !== b.bank) {
+    throw new Error('Cannot compare ' + a.bank + ' against ' + b.bank + '. Choose matching banks.');
+  }
+  return {a, b};
+}
+
+function formatPos(item) {
+  return item.mask === 0
+    ? '[B' + item.byte + '-' + (item.byte + 1) + ' u16]'
+    : '[B' + item.byte + ' &0x' + item.mask.toString(16).toUpperCase().padStart(2, '0') +
+      ' = 0x' + item.code.toString(16).toUpperCase() + ']';
+}
+
+function integrityLines(parsed, bank, prefix) {
+  const info = Etacs.integrityForBank(parsed, bank);
+  if (info.status === 'VERIFIED') return [];
+  const tag = info.status === 'FAILED' ? 'WARNING' : 'UNVERIFIED';
+  const label = prefix ? tag + ' (' + prefix + ')' : tag;
+  return info.issues.map(issue =>
+    label + ': ' + issue + (info.status === 'FAILED' ? ' — inspection only, do NOT restore!' : '.')
+  );
+}
+
+function headerFor(parsed, bank, bytes) {
+  const lines = [];
+  const hex = bytes.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+  lines.push('Bank: ' + bank + ' (' + bytes.length + ' bytes · CRC ' + Etacs.crc16(hex) + ')');
+  if (parsed.fileName) lines.push('File: ' + parsed.fileName);
+  if (parsed.sourceType === 'raw_hex') lines.push('Source: Raw hex (unverified)');
+  if (parsed.part) lines.push('ETACS part: ' + parsed.part + (parsed.supportedPart ? ' (supported)' : ' (UNSUPPORTED — inspection only)'));
+  if (parsed.maskedVin) lines.push('VIN (masked): ' + parsed.maskedVin);
+  for (const line of integrityLines(parsed, bank, '')) lines.push(line);
+  return lines.join('\n');
+}
+
 byId('clear').onclick = () => {
   byId('before').value = byId('after').value = '';
+  fileState.before = fileState.after = null;
+  if (byId('fileBefore')) byId('fileBefore').value = '';
+  if (byId('fileAfter')) byId('fileAfter').value = '';
+  if (filterInput) filterInput.value = '';
   reset();
   byId('before').focus();
 };
+
 byId('decode').onclick = () => {
   try {
-    const items = Etacs.decodeCustom(byId('before').value);
-    result.textContent = items.map(item =>
-      item.name + '  =  ' + item.label +
-      '  [B' + item.byte + ' &0x' + item.mask.toString(16).toUpperCase().padStart(2, '0') +
-      ' = 0x' + item.code.toString(16).toUpperCase() + ']'
+    const parsed = resolveSlot('before');
+    const {bank, bytes} = chooseBank(parsed);
+    const items = Etacs.decodeBank(bank, bytes);
+    const q = filterInput ? filterInput.value.trim().toLowerCase() : '';
+    const shown = q ? items.filter(it => (it.name + ' ' + it.label).toLowerCase().includes(q)) : items;
+    const body = shown.map(item =>
+      item.name + '  =  ' + item.label + '  ' + formatPos(item) +
+      (item.warning ? '\n   ! ' + item.warning : '')
     ).join('\n');
+    result.textContent = headerFor(parsed, bank, bytes) + '\n' +
+      'Showing ' + shown.length + ' of ' + items.length + ' decoded ' + bank + ' fields:\n\n' + body;
   } catch (error) {
     result.textContent = error.message;
   }
 };
+
 byId('compare').onclick = () => {
   try {
-    const beforeText = byId('before').value;
-    const afterText = byId('after').value;
-    const raw = Etacs.compare(beforeText, afterText);
-    if (!raw.length) {
-      const byteCount = Etacs.parse(beforeText).length;
-      result.textContent = 'All ' + byteCount + ' bytes match. No change observed.';
+    const parsedA = resolveSlot('before');
+    const parsedB = resolveSlot('after');
+    const {a, b} = resolveCompareBanks(parsedA, parsedB);
+    const cmp = Etacs.compareBank(a.bank, a.bytes, b.bytes);
+
+    // Always collect integrity & identity warnings before checking byte equality (#73).
+    const parts = [];
+    const warnings = [
+      ...integrityLines(parsedA, a.bank, 'Before'),
+      ...integrityLines(parsedB, b.bank, 'After'),
+    ];
+    if (parsedA.part && parsedB.part && parsedA.part !== parsedB.part) {
+      warnings.push('WARNING: Different ETACS part numbers (' + parsedA.part + ' vs ' + parsedB.part + ').');
+    }
+    if (warnings.length) {
+      parts.push(warnings.join('\n'));
+    }
+
+    if (!cmp.rawChanges.length) {
+      parts.push('All ' + cmp.byteCount + ' ' + a.bank + ' bytes match. No change observed.');
+      result.textContent = parts.join('\n\n');
       return;
     }
-    const decoded = Etacs.compareDecoded(beforeText, afterText);
-    const parts = [];
-    if (decoded.length) {
-      parts.push('Decoded setting changes (' + decoded.length + '):\n' + decoded.map(d =>
+
+    if (cmp.decodedChanges.length) {
+      parts.push('Decoded ' + a.bank + ' setting changes (' + cmp.decodedChanges.length + '):\n' + cmp.decodedChanges.map(d =>
         d.name + ' · ' + d.beforeLabel + ' → ' + d.afterLabel +
-        ' [B' + d.byte + ' &0x' + d.mask.toString(16).toUpperCase().padStart(2, '0') + ']'
+        (d.mask === 0 ? ' [B' + d.byte + '-' + (d.byte + 1) + ' u16]'
+          : ' [B' + d.byte + ' &0x' + d.mask.toString(16).toUpperCase().padStart(2, '0') + ']')
       ).join('\n'));
     }
-    parts.push('Raw byte changes (' + raw.length + '):\n' + raw.map(c =>
+    parts.push('Raw byte changes (' + cmp.rawChanges.length + '):\n' + cmp.rawChanges.map(c =>
       'Byte ' + c.offset + '   ' + c.before + ' → ' + c.after +
       '   XOR ' + c.xor + '   Changed bits ' + c.bits.join(', ')
     ).join('\n'));

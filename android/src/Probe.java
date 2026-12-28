@@ -37,6 +37,10 @@ final class Probe {
         }
     }
 
+    static boolean isRecognisedId(String value) {
+        return value != null && ID.matcher(value.trim()).matches();
+    }
+
     static final class Result {
         final List<Reading> readings = new ArrayList<>();
         Outcome outcome;
@@ -44,7 +48,7 @@ final class Probe {
 
         boolean recognised() {
             return !readings.isEmpty() && readings.get(0).note.isEmpty()
-                    && ID.matcher(readings.get(0).value).matches();
+                    && isRecognisedId(readings.get(0).value);
         }
 
         String summary() {

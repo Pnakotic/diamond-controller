@@ -93,7 +93,7 @@ final class Etacs {
 
     private static final String ASX_ID = "5A8704820013FF17013A020338363337413634342020";
     private static final String ASX_SOFTWARE = "5A9C0104820013FF3A020338363337413634342D42";
-    private static final String[] SETUP = {
+    static final String[] SETUP = {
         "ATSH620", "ATCRA504", "ATCFC1", "ATFCSH620", "ATFCSD30000A", "ATFCSM1"
     };
     private final Exchange link;

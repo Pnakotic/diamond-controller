@@ -8,12 +8,14 @@ import java.io.IOException;
 
 /**
  * Pure-JVM process-scoped holder for stopped diagnostic view models (live CSV log + peaks,
- * last telemetry frame, health scan report, readiness report) so theme switching / Activity
- * recreation preserves unsaved logs and peaks without leaking any Android Context (#37).
+ * last telemetry frame, health scan report, readiness report, Mode 09, battery test,
+ * adapter profile, inspection report, readiness assistant) so theme switching / Activity
+ * recreation preserves unsaved logs and reports without leaking any Android Context (#37).
  */
 final class RetainedDiagnostics {
     static final String PENDING_CSV_FILE = "pending_live_export.csv";
     static final String PENDING_UNAPPLIED_CUF_FILE = "pending_unapplied_custom.cuf";
+    static final String PENDING_HTML_FILE = "pending_inspection_report.html";
 
     static final class Snapshot {
         final long token;
@@ -23,10 +25,15 @@ final class RetainedDiagnostics {
         final LiveSessionLog liveLog;
         final ObdVehicleInfo.Report vehicleInfo;
         final BatteryTest.Report battery;
+        final AdapterProfiler.Report adapterProfile;
+        final InspectionReport.Report inspection;
+        final ReadinessAssistant.Report readinessAssist;
 
         Snapshot(long token, MultiEcuScan.Report health, ObdReadiness.Report readiness,
                  VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
-                 ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery) {
+                 ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
+                 AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
+                 ReadinessAssistant.Report readinessAssist) {
             this.token = token;
             this.health = health;
             this.readiness = readiness;
@@ -34,6 +41,9 @@ final class RetainedDiagnostics {
             this.liveLog = liveLog;
             this.vehicleInfo = vehicleInfo;
             this.battery = battery;
+            this.adapterProfile = adapterProfile;
+            this.inspection = inspection;
+            this.readinessAssist = readinessAssist;
         }
     }
 
@@ -46,19 +56,29 @@ final class RetainedDiagnostics {
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
                            VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog) {
-        return save(health, readiness, telemetry, liveLog, null, null);
+        return save(health, readiness, telemetry, liveLog, null, null, null, null, null);
     }
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
                            VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
                            ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery) {
+        return save(health, readiness, telemetry, liveLog, vehicleInfo, battery, null, null, null);
+    }
+
+    synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
+                           VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
+                           ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
+                           AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
+                           ReadinessAssistant.Report readinessAssist) {
         if (health == null && readiness == null && telemetry == null && liveLog == null
-                && vehicleInfo == null && battery == null) {
+                && vehicleInfo == null && battery == null && adapterProfile == null
+                && inspection == null && readinessAssist == null) {
             current = null;
             return 0L;
         }
         long token = nextToken++;
-        current = new Snapshot(token, health, readiness, telemetry, liveLog, vehicleInfo, battery);
+        current = new Snapshot(token, health, readiness, telemetry, liveLog, vehicleInfo, battery,
+                adapterProfile, inspection, readinessAssist);
         return token;
     }
 
@@ -72,47 +92,48 @@ final class RetainedDiagnostics {
     }
 
     static boolean writePendingCsv(File cacheDir, byte[] csvBytes) {
-        if (cacheDir == null || csvBytes == null || csvBytes.length == 0) return false;
-        try {
-            if (!cacheDir.exists() && !cacheDir.mkdirs()) return false;
-            File out = new File(cacheDir, PENDING_CSV_FILE);
-            try (FileOutputStream fos = new FileOutputStream(out)) {
-                fos.write(csvBytes);
-            }
-            return true;
-        } catch (IOException | RuntimeException e) {
-            return false;
-        }
+        return writeCacheFile(cacheDir, PENDING_CSV_FILE, csvBytes);
     }
 
     static byte[] readPendingCsv(File cacheDir) {
-        if (cacheDir == null) return null;
-        File f = new File(cacheDir, PENDING_CSV_FILE);
-        if (!f.isFile() || f.length() == 0 || f.length() > 8 * 1024 * 1024) return null;
-        try (FileInputStream in = new FileInputStream(f)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-            return out.toByteArray();
-        } catch (IOException | RuntimeException e) {
-            return null;
-        }
+        return readCacheFile(cacheDir, PENDING_CSV_FILE, 8 * 1024 * 1024);
     }
 
     static void clearPendingCsv(File cacheDir) {
-        if (cacheDir == null) return;
-        File f = new File(cacheDir, PENDING_CSV_FILE);
-        if (f.exists()) f.delete();
+        clearCacheFile(cacheDir, PENDING_CSV_FILE);
     }
 
     static boolean writePendingUnappliedCuf(File cacheDir, byte[] cufBytes) {
-        if (cacheDir == null || cufBytes == null || cufBytes.length == 0) return false;
+        return writeCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE, cufBytes);
+    }
+
+    static byte[] readPendingUnappliedCuf(File cacheDir) {
+        return readCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE, 1024 * 1024);
+    }
+
+    static void clearPendingUnappliedCuf(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
+    }
+
+    static boolean writePendingHtml(File cacheDir, byte[] htmlBytes) {
+        return writeCacheFile(cacheDir, PENDING_HTML_FILE, htmlBytes);
+    }
+
+    static byte[] readPendingHtml(File cacheDir) {
+        return readCacheFile(cacheDir, PENDING_HTML_FILE, 4 * 1024 * 1024);
+    }
+
+    static void clearPendingHtml(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_HTML_FILE);
+    }
+
+    private static boolean writeCacheFile(File cacheDir, String name, byte[] bytes) {
+        if (cacheDir == null || bytes == null || bytes.length == 0) return false;
         try {
             if (!cacheDir.exists() && !cacheDir.mkdirs()) return false;
-            File out = new File(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
+            File out = new File(cacheDir, name);
             try (FileOutputStream fos = new FileOutputStream(out)) {
-                fos.write(cufBytes);
+                fos.write(bytes);
             }
             return true;
         } catch (IOException | RuntimeException e) {
@@ -120,10 +141,10 @@ final class RetainedDiagnostics {
         }
     }
 
-    static byte[] readPendingUnappliedCuf(File cacheDir) {
+    private static byte[] readCacheFile(File cacheDir, String name, int maxBytes) {
         if (cacheDir == null) return null;
-        File f = new File(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
-        if (!f.isFile() || f.length() == 0 || f.length() > 1024 * 1024) return null;
+        File f = new File(cacheDir, name);
+        if (!f.isFile() || f.length() == 0 || f.length() > maxBytes) return null;
         try (FileInputStream in = new FileInputStream(f)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
@@ -135,9 +156,9 @@ final class RetainedDiagnostics {
         }
     }
 
-    static void clearPendingUnappliedCuf(File cacheDir) {
+    private static void clearCacheFile(File cacheDir, String name) {
         if (cacheDir == null) return;
-        File f = new File(cacheDir, PENDING_UNAPPLIED_CUF_FILE);
+        File f = new File(cacheDir, name);
         if (f.exists()) f.delete();
     }
 }
