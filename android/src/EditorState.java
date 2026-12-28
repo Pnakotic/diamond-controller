@@ -36,12 +36,18 @@ final class EditorState {
     boolean liveSessionCapture;
     boolean exportedKon;
     boolean exportedCuf;
+    String captureAdapterAddress = "";
     byte[] stagedCustom = new byte[0];
     byte[] stagedVariant = new byte[0];
 
     void loadCapture(Etacs.Capture cap, boolean isLive, boolean resetBackupFlags) {
+        loadCapture(cap, isLive, resetBackupFlags, "");
+    }
+
+    void loadCapture(Etacs.Capture cap, boolean isLive, boolean resetBackupFlags, String adapterAddress) {
         activeCapture = cap;
         liveSessionCapture = isLive && cap != null && cap.fromLive && cap.integrityValid;
+        captureAdapterAddress = liveSessionCapture && adapterAddress != null ? adapterAddress.trim() : "";
         if (resetBackupFlags) {
             exportedKon = false;
             exportedCuf = false;
@@ -50,6 +56,37 @@ final class EditorState {
                 ? Arrays.copyOf(cap.customData, cap.customData.length) : new byte[0];
         stagedVariant = (cap != null && cap.hasVariant())
                 ? Arrays.copyOf(cap.variantData, cap.variantData.length) : new byte[0];
+    }
+
+    void setCaptureAdapterAddress(String adapterAddress) {
+        this.captureAdapterAddress = (liveSessionCapture && adapterAddress != null) ? adapterAddress.trim() : "";
+    }
+
+    /**
+     * Invalidates direct-write eligibility and backup flags when the user switches to a different
+     * Bluetooth adapter (#125), preventing staged edits from one vehicle from targeting another.
+     */
+    boolean onAdapterSelected(String newAdapterAddress) {
+        if (!liveSessionCapture) return false;
+        String next = newAdapterAddress == null ? "" : newAdapterAddress.trim();
+        if (captureAdapterAddress.isEmpty()) {
+            // Live capture without recorded adapter address: conservatively invalidate on explicit adapter switch
+            if (!next.isEmpty()) {
+                liveSessionCapture = false;
+                exportedKon = false;
+                exportedCuf = false;
+                return true;
+            }
+            return false;
+        }
+        if (!captureAdapterAddress.equalsIgnoreCase(next)) {
+            liveSessionCapture = false;
+            captureAdapterAddress = "";
+            exportedKon = false;
+            exportedCuf = false;
+            return true;
+        }
+        return false;
     }
 
     void resetStaged() {
@@ -90,6 +127,15 @@ final class EditorState {
         return bank == EtacsCatalog.Bank.VARIANT ? activeCapture.hasVariant() : activeCapture.hasCustom();
     }
 
+    boolean canDirectWriteForAdapter(EtacsCatalog.Bank bank, String selectedAdapterAddress) {
+        if (!canDirectWrite(bank)) return false;
+        if (!captureAdapterAddress.isEmpty()) {
+            String sel = selectedAdapterAddress == null ? "" : selectedAdapterAddress.trim();
+            if (!captureAdapterAddress.equalsIgnoreCase(sel)) return false;
+        }
+        return true;
+    }
+
     static boolean canRestoreRecord(CodingFile.Record rec) {
         return rec != null && rec.crcValid && rec.copiesMatch
                 && !rec.part.isEmpty() && EtacsCatalog.supportsPart(rec.part);
@@ -108,8 +154,9 @@ final class EditorState {
     }
 
     /**
-     * Strict identity equivalence between two live captures from the same vehicle/ECU (#25).
-     * Offline captures, unknown/unsupported parts, differing parts, differing software, or differing/one-sided VINs never match.
+     * Strict identity equivalence between two live captures from the same vehicle/ECU (#25, #125).
+     * Offline captures, unknown/unsupported parts, differing parts, differing/vanished software,
+     * or differing/one-sided VINs never match.
      */
     static boolean sameLiveVehicle(Etacs.Capture prev, Etacs.Capture next) {
         if (prev == null || next == null) return false;
@@ -118,8 +165,7 @@ final class EditorState {
         if (!prev.hasKnownSupportedPart() || !next.hasKnownSupportedPart()) return false;
         if (!prev.part.equalsIgnoreCase(next.part)) return false;
         if (!prev.vin.equalsIgnoreCase(next.vin)) return false;
-        if (!prev.software.isEmpty() && !next.software.isEmpty()
-                && !prev.software.equalsIgnoreCase(next.software)) {
+        if (!prev.software.isEmpty() && !prev.software.equalsIgnoreCase(next.software)) {
             return false;
         }
         return true;
@@ -128,20 +174,25 @@ final class EditorState {
     /**
      * Applies the result of a live session (read or write) while enforcing:
      * - #17/#22: uncertain or failed-without-readback writes invalidate the live baseline
-     * - #25: Custom writes only preserve previous Variant bytes & backup flags for the same live vehicle
+     * - #25/#125: Custom writes only preserve previous Variant bytes & backup flags for the same live vehicle
      * - #26: writing one bank preserves staged edits in the other bank when still valid, or surfaces unapplied edits explicitly
      * - #65: confirmed preflight refusal before touching ETACS preserves baseline and staged edits
      */
     ApplyResult applySessionResult(Mode mode, Etacs.Capture cap, Etacs.WriteOutcome outcome, boolean transportConnected) {
-        return applySessionResult(mode, cap, outcome, transportConnected, false);
+        return applySessionResult(mode, cap, outcome, transportConnected, false, "");
     }
 
     ApplyResult applySessionResult(Mode mode, Etacs.Capture cap, Etacs.WriteOutcome outcome,
                                    boolean transportConnected, boolean preflightRefused) {
+        return applySessionResult(mode, cap, outcome, transportConnected, preflightRefused, "");
+    }
+
+    ApplyResult applySessionResult(Mode mode, Etacs.Capture cap, Etacs.WriteOutcome outcome,
+                                   boolean transportConnected, boolean preflightRefused, String adapterAddress) {
         boolean isCodingWrite = mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT;
         if (!isCodingWrite) {
             if (cap != null && cap.hasCoding()) {
-                loadCapture(cap, true, true);
+                loadCapture(cap, true, true, adapterAddress);
             }
             return new ApplyResult(false, false, false, null, null);
         }
@@ -169,6 +220,9 @@ final class EditorState {
 
         Etacs.Capture prev = activeCapture;
         boolean prevLive = liveSessionCapture;
+        String prevAdapter = captureAdapterAddress;
+        String nextAdapter = (adapterAddress != null && !adapterAddress.trim().isEmpty())
+                ? adapterAddress.trim() : (prevLive ? prevAdapter : "");
         byte[] prevStagedCus = Arrays.copyOf(stagedCustom, stagedCustom.length);
         byte[] prevStagedVar = Arrays.copyOf(stagedVariant, stagedVariant.length);
         boolean hadCusEdits = hasCustomEdits();
@@ -190,7 +244,7 @@ final class EditorState {
                     droppedVariant = true;
                 }
             }
-            loadCapture(merged, true, !sameVehicle);
+            loadCapture(merged, true, !sameVehicle, nextAdapter);
             if (sameVehicle && hadVarEdits && merged.hasVariant() && prevStagedVar.length == merged.variantData.length) {
                 stagedVariant = Arrays.copyOf(prevStagedVar, prevStagedVar.length);
                 preservedVariantEdits = true;
@@ -210,7 +264,7 @@ final class EditorState {
                     cap.integrityValid, true);
         }
 
-        loadCapture(merged, true, !sameVehicle);
+        loadCapture(merged, true, !sameVehicle, nextAdapter);
 
         if (sameVehicle && hadCusEdits && prev != null && prev.hasCustom()) {
             if (merged.hasCustom()

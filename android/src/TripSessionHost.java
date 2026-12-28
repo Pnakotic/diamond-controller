@@ -16,10 +16,53 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class TripSessionHost {
     static final long DEFAULT_EXCHANGE_TIMEOUT_MS = 8_000L;
 
+    enum ForegroundState {
+        STARTING,
+        ACTIVE_WITH_GPS,
+        ACTIVE_OBD_ONLY,
+        UNAVAILABLE,
+        SAVING
+    }
+
+    static String foregroundBannerText(ForegroundState state) {
+        if (state == null) state = ForegroundState.STARTING;
+        switch (state) {
+            case ACTIVE_WITH_GPS:
+                return "Background recording active (OBD + GPS) — safe to lock screen or open navigation. Auto-stops 10 s after ignition OFF.";
+            case ACTIVE_OBD_ONLY:
+                return "Background recording active (OBD-only; GPS unavailable) — safe to lock screen. Auto-stops 10 s after ignition OFF.";
+            case SAVING:
+                return "Stopping & saving trip to Trip Vault — keep app alive until save completes…";
+            case UNAVAILABLE:
+                return "Background service unavailable — keep Diamond Controller open on screen (locking screen may stop recording). Auto-stops 10 s after ignition OFF.";
+            case STARTING:
+            default:
+                return "Starting background recording service… Auto-stops 10 s after ignition OFF.";
+        }
+    }
+
+    /**
+     * Computes Android 12+ compliant runtime permissions for starting Trip Recorder (#109, #138).
+     * Both initial requests and approximate-to-precise upgrades MUST include COARSE alongside FINE.
+     */
+    static java.util.List<String> buildTripPermissionRequest(boolean hasFine, boolean hasCoarse,
+                                                             boolean upgradeToPrecise, boolean needNotifications) {
+        java.util.List<String> needed = new java.util.ArrayList<>();
+        if (!hasFine && (!hasCoarse || upgradeToPrecise)) {
+            needed.add("android.permission.ACCESS_FINE_LOCATION");
+            needed.add("android.permission.ACCESS_COARSE_LOCATION");
+        }
+        if (needNotifications) {
+            needed.add("android.permission.POST_NOTIFICATIONS");
+        }
+        return needed;
+    }
+
     interface Listener {
         void onTripStatus(String text);
         void onTripProgress(TripRecorder.LiveState state, String summary);
         void onTripCompleted(Completion completion);
+        default void onForegroundStateChanged(ForegroundState state) {}
     }
 
     interface ServiceBridge {
@@ -62,9 +105,15 @@ final class TripSessionHost {
     private String currentStatus = "";
     private String currentSummary = "";
     private TripRecorder.LiveState currentLiveState;
+    private ForegroundState foregroundState = ForegroundState.STARTING;
     private Listener listener;
     private ServiceBridge serviceBridge;
     private Completion deferredCompletion;
+    private volatile VehicleCheck.MonotonicClock monotonicClock = () -> System.nanoTime() / 1_000_000L;
+
+    void setMonotonicClock(VehicleCheck.MonotonicClock clock) {
+        this.monotonicClock = clock != null ? clock : (() -> System.nanoTime() / 1_000_000L);
+    }
 
     void setExchangeTimeoutMs(long timeoutMs) {
         synchronized (lock) {
@@ -76,6 +125,24 @@ final class TripSessionHost {
         synchronized (lock) {
             return running;
         }
+    }
+
+    ForegroundState foregroundState() {
+        synchronized (lock) {
+            return foregroundState;
+        }
+    }
+
+    void setForegroundState(ForegroundState state) {
+        Listener l;
+        ForegroundState next = state == null ? ForegroundState.UNAVAILABLE : state;
+        synchronized (lock) {
+            if (!running) return;
+            if (foregroundState == next) return;
+            foregroundState = next;
+            l = listener;
+        }
+        if (l != null) l.onForegroundStateChanged(next);
     }
 
     TripRecorder.LiveState latestLiveState() {
@@ -158,11 +225,24 @@ final class TripSessionHost {
 
     void requestStop() {
         final WriteSessionHost.Transport tr;
+        final Listener l;
+        final ServiceBridge sb;
         synchronized (lock) {
             if (!running) return;
             stopRequested = true;
+            foregroundState = ForegroundState.SAVING;
+            currentStatus = "Stopping & saving trip to Trip Vault…";
             tr = activeTransport;
+            l = listener;
+            sb = serviceBridge;
             lock.notifyAll();
+        }
+        if (l != null) {
+            l.onForegroundStateChanged(ForegroundState.SAVING);
+            l.onTripStatus("Stopping & saving trip to Trip Vault…");
+        }
+        if (sb != null) {
+            sb.onNotificationUpdate("Stopping & saving trip to Trip Vault…");
         }
         if (tr != null) {
             new Thread(tr::close, "trip-stop-close").start();
@@ -185,6 +265,7 @@ final class TripSessionHost {
             latestGps = null; // Always reset GPS fix at trip boundary (#104).
             deferredCompletion = null;
             currentLiveState = null;
+            foregroundState = ForegroundState.STARTING;
             currentStatus = "Connecting adapter for continuous trip recording…";
             currentSummary = "";
             if (initialListener != null) this.listener = initialListener;
@@ -316,6 +397,7 @@ final class TripSessionHost {
                     }
                 });
                 check.setTripProfile(profileKey, maskedVin);
+                check.setMonotonicClock(monotonicClock);
                 check.setGpsProvider(this::currentGpsFix);
                 check.setTripListener(state -> {
                     String line = state.notificationLine();
@@ -332,7 +414,9 @@ final class TripSessionHost {
                 message = check.run(VehicleCheck.Mode.TRIP_RECORD);
                 summary = check.lastTripSummary();
             }
-        } catch (IOException | SecurityException e) {
+        } catch (SecurityException e) {
+            message = "Trip stopped: Bluetooth permission denied or revoked.";
+        } catch (IOException e) {
             if (isTimedOut(mySeq)) {
                 message = "Trip stopped: communication timeout (adapter prompt missing).";
             } else if (isStopRequested(mySeq)) {
@@ -350,7 +434,10 @@ final class TripSessionHost {
         }
 
         // Persist ONLY after worker finished and announce "Trip saved" ONLY if write succeeded (#97).
+        // Foreground service stays alive (running == true) until save finishes (#127).
         if (summary != null && summary.totalSamples > 0) {
+            setForegroundState(ForegroundState.SAVING);
+            emitStatus(mySeq, "Saving trip to Trip Vault…");
             savedFile = TripRecorder.saveToDirectory(tripsDir, summary);
             if (savedFile != null) {
                 persisted = true;
@@ -358,6 +445,7 @@ final class TripSessionHost {
                 message = "Trip saved: " + summary.headline() + " (" + summary.stopReason + ")";
             } else {
                 saveFailed = true;
+                RetainedDiagnostics.shared().setUnsavedTripRecovery(summary);
                 message = "Trip UNSAVED (vault write failed): " + summary.headline()
                         + " (" + summary.stopReason + "). Use Export or Retry save now.";
             }

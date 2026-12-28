@@ -21,6 +21,7 @@ final class TripMapView extends View {
     private String metric = "Vehicle speed";
     private boolean darkTheme;
     private boolean showRoadMap;
+    private boolean hasTileFailures;
 
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint tilePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -44,6 +45,20 @@ final class TripMapView extends View {
         segPaint.setStyle(Paint.Style.STROKE);
         segPaint.setStrokeCap(Paint.Cap.ROUND);
         gridPaint.setStyle(Paint.Style.STROKE);
+        setOnClickListener(new OnClickListener() {
+            @Override public void onClick(View v) {
+                if (showRoadMap && hasTileFailures) {
+                    hasTileFailures = false;
+                    OsmTileCache.clearFailureBackoff();
+                    invalidate();
+                }
+            }
+        });
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        OsmTileCache.cancelListenersForOwner(this);
+        super.onDetachedFromWindow();
     }
 
     void setData(TripRecorder.TripSummary trip, String metric, boolean darkTheme) {
@@ -55,6 +70,10 @@ final class TripMapView extends View {
         this.metric = (metric == null || metric.isEmpty()) ? "Vehicle speed" : metric;
         this.darkTheme = darkTheme;
         this.showRoadMap = showRoadMap;
+        this.hasTileFailures = false;
+        if (!showRoadMap) {
+            OsmTileCache.cancelListenersForOwner(this);
+        }
         invalidate();
     }
 
@@ -79,18 +98,12 @@ final class TripMapView extends View {
         }
 
         List<double[]> pts = new ArrayList<>();
-        double minLat = Double.POSITIVE_INFINITY, maxLat = Double.NEGATIVE_INFINITY;
-        double minLon = Double.POSITIVE_INFINITY, maxLon = Double.NEGATIVE_INFINITY;
         double minV = Double.POSITIVE_INFINITY, maxV = Double.NEGATIVE_INFINITY;
         for (TripRecorder.Sample s : trip.samples) {
             if (s.gps == null || !s.gps.validCoords()) continue;
             Double mv = s.numeric(metric);
             double v = mv != null ? mv.doubleValue() : Double.NaN;
             pts.add(new double[]{s.gps.lat, s.gps.lon, v});
-            if (s.gps.lat < minLat) minLat = s.gps.lat;
-            if (s.gps.lat > maxLat) maxLat = s.gps.lat;
-            if (s.gps.lon < minLon) minLon = s.gps.lon;
-            if (s.gps.lon > maxLon) maxLon = s.gps.lon;
             if (mv != null && !Double.isNaN(v)) {
                 if (v < minV) minV = v;
                 if (v > maxV) maxV = v;
@@ -103,9 +116,8 @@ final class TripMapView extends View {
         float legendStripH = 30f * dp;
         float mapH = Math.max(60f * dp, h - legendStripH);
         float padPx = 22f * dp;
-        // Fit route into Web Mercator pixel viewport so OSM road tiles align pixel-for-pixel.
-        MapProjection.Viewport vp = MapProjection.Viewport.fit(
-                minLat, maxLat, minLon, maxLon, w, mapH, padPx, 20);
+        // Fit route independently of tile budget (#143) with date-line shortest-arc unwrapping (#150).
+        MapProjection.Viewport vp = MapProjection.Viewport.fitRoute(pts, w, mapH, padPx, 20);
 
         int saveCount = canvas.save();
         clipPath.reset();
@@ -113,19 +125,27 @@ final class TripMapView extends View {
         canvas.clipPath(clipPath);
 
         int tilesLoaded = 0;
+        int tilesPending = 0;
+        int tilesFailed = 0;
         int tilesTotal = 0;
         if (showRoadMap) {
-            // Draw cached OpenStreetMap tiles (fetching missing ones asynchronously).
+            float tileDrawPx = (float) vp.tileDrawSizePx();
             for (int tx = vp.tileX0; tx <= vp.tileX1; tx++) {
                 for (int ty = vp.tileY0; ty <= vp.tileY1; ty++) {
                     tilesTotal++;
-                    Bitmap tile = OsmTileCache.getTileOrFetch(getContext(), vp.zoom, tx, ty, invalidateSelf);
-                    if (tile != null && !tile.isRecycled()) {
+                    OsmTileCache.TileResult res = OsmTileCache.getTileOrFetch(
+                            getContext(), vp.tileZoom, tx, ty, this, invalidateSelf);
+                    if (res.status == TileCacheCore.RequestStatus.HIT
+                            && res.bitmap != null && !res.bitmap.isRecycled()) {
                         float left = (float) vp.tileLeftPx(tx);
                         float top = (float) vp.tileTopPx(ty);
-                        tileDst.set(left, top, left + MapProjection.TILE_SIZE, top + MapProjection.TILE_SIZE);
-                        canvas.drawBitmap(tile, null, tileDst, tilePaint);
+                        tileDst.set(left, top, left + tileDrawPx, top + tileDrawPx);
+                        canvas.drawBitmap(res.bitmap, null, tileDst, tilePaint);
                         tilesLoaded++;
+                    } else if (res.status == TileCacheCore.RequestStatus.LOADING) {
+                        tilesPending++;
+                    } else if (res.status == TileCacheCore.RequestStatus.FAILED) {
+                        tilesFailed++;
                     }
                 }
             }
@@ -135,6 +155,7 @@ final class TripMapView extends View {
                 canvas.drawRect(0f, 0f, w, mapH, bgPaint);
             }
         }
+        hasTileFailures = showRoadMap && tilesPending == 0 && tilesFailed > 0;
 
         if (!showRoadMap || tilesLoaded == 0) {
             // Subtle offline vector grid
@@ -195,18 +216,29 @@ final class TripMapView extends View {
         drawBadgePin(canvas, (float) vp.projectX(p0[1]), (float) vp.projectY(p0[0]), 0xFF0A6E4C, "A", dp);
         drawBadgePin(canvas, (float) vp.projectX(pN[1]), (float) vp.projectY(pN[0]), 0xFFB91C1C, "B", dp);
 
-        // Top-left attribution / loading badge when OSM road map is enabled
-        if (showRoadMap) {
-            String badge = (tilesLoaded < tilesTotal && tilesTotal > 0)
-                    ? (tilesLoaded == 0 ? "Loading OSM road map…" : "© OpenStreetMap (loading…)")
-                    : "© OpenStreetMap contributors";
+        // Top-left attribution / loading / retry badge when OSM road map is enabled (#145, #149)
+        if (showRoadMap && tilesTotal > 0) {
+            String badge;
+            if (tilesPending > 0) {
+                badge = tilesLoaded == 0
+                        ? "Loading OSM road map…"
+                        : "© OpenStreetMap contributors (ODbL) · loading…";
+            } else if (tilesFailed > 0) {
+                badge = tilesLoaded == 0
+                        ? "OSM tiles unavailable — tap to retry"
+                        : "© OpenStreetMap contributors (ODbL) · tap to retry";
+            } else {
+                badge = "© OpenStreetMap contributors (ODbL)";
+            }
             textPaint.setTextSize(9.5f * dp);
             textPaint.setTextAlign(Paint.Align.LEFT);
             float tw = textPaint.measureText(badge);
-            pillRect.set(8f * dp, 8f * dp, 18f * dp + tw, 24f * dp);
+            pillRect.set(8f * dp, 8f * dp, Math.min(w - 8f * dp, 18f * dp + tw), 24f * dp);
             bgPaint.setColor(darkTheme ? 0xCC0D2129 : 0xDDFFFFFF);
             canvas.drawRoundRect(pillRect, 6f * dp, 6f * dp, bgPaint);
-            textPaint.setColor(darkTheme ? 0xFFCDE1E8 : 0xFF28424D);
+            textPaint.setColor(hasTileFailures
+                    ? (darkTheme ? 0xFFFCD34D : 0xFF92400E)
+                    : (darkTheme ? 0xFFCDE1E8 : 0xFF28424D));
             canvas.drawText(badge, 13f * dp, 19.5f * dp, textPaint);
         }
 

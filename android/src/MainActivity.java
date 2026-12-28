@@ -57,7 +57,7 @@ public final class MainActivity extends Activity {
     private int themeMode = UiTheme.MODE_AUTO;
     private UiTheme theme = UiTheme.LIGHT;
 
-    private LinearLayout column, adapterCard, statusCard, tabRow, stagedBox, editorList, diagPanel;
+    private LinearLayout column, adapterCard, statusCard, tabRow, stagedBox, editorList, diagPanel, unsavedTripBanner;
     private LinearLayout secDiagRoot, secDiagBody, secEtacsRoot, secEtacsBody, secToolsRoot, secToolsBody;
     private LinearLayout exportBox, backupRow, reportRow;
     private TextView secDiagHeader, secEtacsHeader, secToolsHeader;
@@ -88,6 +88,7 @@ public final class MainActivity extends Activity {
     private TripRecorder.TripSummary activeTripSummary;
     private TripRecorder.LiveState activeTripLive;
     private String activeTripMetric = "Vehicle speed";
+    private String selectedTripProfileKey = "";
     private boolean pendingTripStartAfterPerm;
     private boolean activeTripUnsaved;
     private boolean tripRoadMapEnabled;
@@ -146,6 +147,14 @@ public final class MainActivity extends Activity {
                     activeTripLive = state;
                     if (summary != null && !summary.isEmpty()) summaryText = summary;
                     setStatusText("Trip recording · " + state.notificationLine());
+                    renderReportView();
+                }
+            });
+        }
+
+        @Override public void onForegroundStateChanged(TripSessionHost.ForegroundState state) {
+            ui.post(() -> {
+                if (resumed && TripSessionHost.shared().isRunning()) {
                     renderReportView();
                 }
             });
@@ -345,6 +354,7 @@ public final class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         themeMode = prefs.getInt(PREF_THEME, UiTheme.MODE_AUTO);
         tripRoadMapEnabled = prefs.getBoolean(PREF_TRIP_ROAD_MAP, false);
+        OsmTileCache.setRoadMapEnabled(tripRoadMapEnabled);
         theme = UiTheme.resolve(this, themeMode);
 
         scroll = new ScrollView(this);
@@ -415,11 +425,17 @@ public final class MainActivity extends Activity {
         picker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
                 if (suppressPickerSave) return;
+                String addr = "";
                 if (pos > 0 && pos - 1 < devices.size()) {
-                    String addr = devices.get(pos - 1).getAddress();
-                    if (addr != null && !addr.isEmpty()) {
+                    String a = devices.get(pos - 1).getAddress();
+                    if (a != null && !a.isEmpty()) {
+                        addr = a;
                         prefs.edit().putString(PREF_LAST_ADAPTER, addr).apply();
                     }
+                }
+                if (editor.onAdapterSelected(addr)) {
+                    setStatusText("Adapter changed — direct ETACS write disabled until you re-read ETACS on this adapter.");
+                    renderReportView();
                 }
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
@@ -624,6 +640,13 @@ public final class MainActivity extends Activity {
         toggleRawBtn.setMinHeight(dp(40));
         add(toggleRawBtn, 8);
 
+        unsavedTripBanner = new LinearLayout(this);
+        unsavedTripBanner.setOrientation(LinearLayout.VERTICAL);
+        unsavedTripBanner.setPadding(dp(12), dp(10), dp(12), dp(10));
+        unsavedTripBanner.setBackground(theme.borderedPanel(theme.rustBg, theme.rust, dp(13), dp(1)));
+        unsavedTripBanner.setVisibility(View.GONE);
+        add(unsavedTripBanner, 8);
+
         diagPanel = new LinearLayout(this);
         diagPanel.setOrientation(LinearLayout.VERTICAL);
         add(diagPanel, 6);
@@ -678,7 +701,8 @@ public final class MainActivity extends Activity {
             activeTab = saved.getInt("activeTab", TAB_SUMMARY);
             Etacs.Capture restored = restoreCapture(saved);
             boolean restoredLive = saved.getBoolean("liveCap", false);
-            editor.loadCapture(restored, restoredLive, true);
+            String restoredAdapter = saved.getString("cap_adapter", "");
+            editor.loadCapture(restored, restoredLive, true, restoredAdapter);
             editor.exportedKon = saved.getBoolean("expKon", false);
             editor.exportedCuf = saved.getBoolean("expCuf", false);
             pendingExportOriginal = saved.getBoolean("pendExpOrig", false);
@@ -721,8 +745,14 @@ public final class MainActivity extends Activity {
                 activeTripSummary = diagSnap.tripSummary;
             }
             activeTripMetric = saved.getString("tripMetric", "Vehicle speed");
+            selectedTripProfileKey = saved.getString("selTripProfile", "");
             pendingTripStartAfterPerm = saved.getBoolean("pendTripStart", false);
-            activeTripUnsaved = saved.getBoolean("tripUnsaved", false) && activeTripSummary != null;
+            TripRecorder.TripSummary rec = RetainedDiagnostics.shared().unsavedTripRecovery();
+            activeTripUnsaved = (activeTripSummary != null && activeTripSummary.savedFileName.isEmpty()
+                    && (activeTripSummary == rec || saved.getBoolean("tripUnsaved", false)));
+            if (activeTripUnsaved && rec == null && activeTripSummary != null) {
+                RetainedDiagnostics.shared().setUnsavedTripRecovery(activeTripSummary);
+            }
             activeStandaloneComparison = saved.getString("standaloneCmp", "");
             lastScanAdapterInfo = saved.getString("lastAdapterInfo", "");
             setStatusText(saved.getString("status", ""));
@@ -898,6 +928,7 @@ public final class MainActivity extends Activity {
             report.setText(summaryText);
             report.setVisibility(summaryText.isEmpty() ? View.GONE : View.VISIBLE);
         }
+        renderUnsavedTripBanner(idle, showEditor);
 
         boolean idleWithReport = idle && !summaryText.isEmpty();
         boolean canExport = idle && editor.canExportCoding();
@@ -936,6 +967,90 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void renderUnsavedTripBanner(boolean idle, boolean showEditor) {
+        if (unsavedTripBanner == null) return;
+        TripRecorder.TripSummary rec = RetainedDiagnostics.shared().unsavedTripRecovery();
+        boolean showingRecoveryCard = !showEditor && !showRawLog
+                && !TripSessionHost.shared().isRunning()
+                && activeTripSummary == rec && rec != null;
+        if (!idle || rec == null || showingRecoveryCard) {
+            unsavedTripBanner.setVisibility(View.GONE);
+            unsavedTripBanner.removeAllViews();
+            return;
+        }
+        unsavedTripBanner.removeAllViews();
+        unsavedTripBanner.setVisibility(View.VISIBLE);
+
+        TextView title = new TextView(this);
+        title.setText("UNSAVED TRIP IN MEMORY · " + rec.headline());
+        title.setTextSize(13);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(theme.rust);
+        unsavedTripBanner.addView(title);
+
+        TextView detail = new TextView(this);
+        detail.setText(rec.totalSamples + " samples · " + rec.gpsFixCount + " GPS fixes · Vault write failed earlier. Your recording is preserved until saved or discarded.");
+        detail.setTextSize(12);
+        detail.setTextColor(theme.textSecondary);
+        detail.setPadding(0, dp(3), 0, 0);
+        unsavedTripBanner.addView(detail);
+
+        Button openBtn = makeButton("Open unsaved trip", theme.rust, Color.WHITE, v -> {
+            clearDiagnosticResults();
+            loadCaptureIntoEditor(null, false, true);
+            activeTripSummary = rec;
+            activeTripUnsaved = true;
+            started = rec.startedIso;
+            reportStatus = "Viewing unsaved trip recovery copy.";
+            summaryText = formatTripPlainText(rec);
+            activeTab = TAB_SUMMARY;
+            showRawLog = false;
+            setStatusText("Recovered unsaved trip (" + rec.totalSamples + " samples). Tap Retry save or Export.");
+            renderReportView();
+        });
+        openBtn.setTextSize(12);
+        openBtn.setMinHeight(dp(38));
+
+        Button retryBtn = makeOutlinedButton("Retry save", theme.surface, theme.rust, theme.rust,
+                v -> retrySaveTripToVault(rec));
+        retryBtn.setTextSize(12);
+        retryBtn.setMinHeight(dp(38));
+        unsavedTripBanner.addView(twoColRow(openBtn, retryBtn, 8));
+
+        Button exportBtn = makeOutlinedButton("Export…", theme.surface, theme.border, theme.textPrimary,
+                v -> showTripExportPicker(rec));
+        exportBtn.setTextSize(12);
+        exportBtn.setMinHeight(dp(36));
+
+        Button discardBtn = makeOutlinedButton("Discard", theme.surface, theme.border, theme.textSecondary,
+                v -> confirmDiscardUnsavedTrip(rec));
+        discardBtn.setTextSize(12);
+        discardBtn.setMinHeight(dp(36));
+        unsavedTripBanner.addView(twoColRow(exportBtn, discardBtn, 6));
+    }
+
+    private void confirmDiscardUnsavedTrip(TripRecorder.TripSummary rec) {
+        if (rec == null || !canPresentDialog()) return;
+        dialog()
+                .setTitle("Discard unsaved trip?")
+                .setMessage("Permanently discard the unsaved trip (" + rec.headline() + ", " + rec.totalSamples
+                        + " samples)? It has not been saved to Trip Vault and cannot be recovered.")
+                .setNegativeButton("Keep", null)
+                .setPositiveButton("Discard", (d, w) -> {
+                    if (RetainedDiagnostics.shared().unsavedTripRecovery() == rec) {
+                        RetainedDiagnostics.shared().clearUnsavedTripRecovery();
+                    }
+                    if (activeTripSummary == rec) {
+                        activeTripSummary = null;
+                        activeTripUnsaved = false;
+                        summaryText = "";
+                    }
+                    setStatusText("Unsaved trip discarded.");
+                    renderReportView();
+                })
+                .show();
+    }
+
     private void renderDiagPanel() {
         diagPanel.removeAllViews();
         if (TripSessionHost.shared().isRunning() && activeTripLive != null) {
@@ -964,24 +1079,29 @@ public final class MainActivity extends Activity {
     }
 
     private void renderTripLiveCards(TripRecorder.LiveState live) {
+        TripSessionHost.ForegroundState fgState = TripSessionHost.shared().foregroundState();
+        boolean fgWarn = fgState == TripSessionHost.ForegroundState.UNAVAILABLE;
         LinearLayout banner = new LinearLayout(this);
         banner.setOrientation(LinearLayout.VERTICAL);
         banner.setPadding(dp(14), dp(12), dp(14), dp(12));
-        banner.setBackground(theme.borderedPanel(theme.accentSoft, theme.accent, dp(14), dp(1)));
+        banner.setBackground(theme.borderedPanel(
+                fgWarn ? theme.amberBg : theme.accentSoft,
+                fgWarn ? theme.amberText : theme.accent, dp(14), dp(1)));
 
         TextView head = new TextView(this);
         head.setText("● RECORDING TRIP · " + TripRecorder.formatDuration(live.elapsedMs)
                 + " · " + String.format(Locale.ROOT, "%.2f km", live.distanceKm));
         head.setTextSize(15);
         head.setTypeface(Typeface.DEFAULT_BOLD);
-        head.setTextColor(theme.accentSoftText);
+        head.setTextColor(fgWarn ? theme.amberText : theme.accentSoftText);
         banner.addView(head);
 
         TextView sub = new TextView(this);
         sub.setText(String.format(Locale.ROOT,
-                "Speed %.0f km/h · RPM %.0f · %s\n%d samples · %d GPS fixes · %d alerts\nBackground recording active — safe to lock screen or open navigation. Auto-stops 10 s after ignition OFF.",
-                live.currentSpeedKmh, live.currentRpm, live.gpsStatus,
-                live.totalSamples, live.gpsFixCount, live.alertCount));
+                "Speed %s · RPM %s · %s\n%d samples · %d GPS fixes · %d alerts\n%s",
+                live.formattedSpeed(), live.formattedRpm(), live.gpsStatus,
+                live.totalSamples, live.gpsFixCount, live.alertCount,
+                TripSessionHost.foregroundBannerText(fgState)));
         sub.setTextSize(12);
         sub.setTextColor(theme.textSecondary);
         sub.setPadding(0, dp(4), 0, 0);
@@ -1032,7 +1152,8 @@ public final class MainActivity extends Activity {
         LinearLayout banner = new LinearLayout(this);
         banner.setOrientation(LinearLayout.VERTICAL);
         banner.setPadding(dp(14), dp(12), dp(14), dp(12));
-        boolean unsaved = activeTripUnsaved && trip.savedFileName.isEmpty();
+        boolean unsaved = (activeTripUnsaved || trip == RetainedDiagnostics.shared().unsavedTripRecovery())
+                && trip.savedFileName.isEmpty();
         boolean hasAlerts = !trip.alertEvents.isEmpty() || trip.truncated;
         banner.setBackground(theme.borderedPanel(
                 unsaved ? theme.rustBg : (hasAlerts ? theme.amberBg : theme.accentSoft),
@@ -1046,11 +1167,15 @@ public final class MainActivity extends Activity {
         banner.addView(head);
 
         StringBuilder subSb = new StringBuilder();
-        subSb.append(trip.vehicleHeaderLabel());
+        subSb.append(TripRecorder.formatVehicleDisplayLabel(
+                trip.profileKey, trip.maskedVin, vehicleNickname(trip.profileKey)));
         subSb.append('\n').append(trip.startedIso).append(" → ").append(trip.endedIso);
         subSb.append('\n').append("Stopped: ").append(trip.stopReason);
         subSb.append(String.format(Locale.ROOT, "\n%d samples (%.2f Hz) · %d unique GPS fixes · %d alerts",
-                trip.totalSamples, trip.sampleRateHz, trip.gpsFixCount, trip.alertEvents.size()));
+                trip.totalSamples, trip.sampleRateHz, trip.gpsFixCount, trip.totalObservedAlerts));
+        if (trip.totalObservedAlerts > trip.alertEvents.size()) {
+            subSb.append(" (").append(trip.alertEvents.size()).append(" retained)");
+        }
         if (!trip.distanceSource.isEmpty()) {
             subSb.append("\nDistance source: ").append(trip.distanceSource);
         }
@@ -1070,9 +1195,10 @@ public final class MainActivity extends Activity {
             Button retrySaveBtn = makeButton(
                     "Retry save to Trip Vault",
                     theme.rust, Color.WHITE, v -> retrySaveTripToVault(trip));
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-            rlp.topMargin = dp(10);
-            banner.addView(retrySaveBtn, rlp);
+            Button discardBtn = makeOutlinedButton(
+                    "Discard unsaved",
+                    theme.surface, theme.rust, theme.rust, v -> confirmDiscardUnsavedTrip(trip));
+            banner.addView(twoColRow(retrySaveBtn, discardBtn, 10));
         }
 
         Button exportTripBtn = makeButton(
@@ -1128,6 +1254,7 @@ public final class MainActivity extends Activity {
                     tripRoadMapEnabled ? theme.accentText : theme.textPrimary,
                     v -> {
                         tripRoadMapEnabled = !tripRoadMapEnabled;
+                        OsmTileCache.setRoadMapEnabled(tripRoadMapEnabled);
                         if (prefs != null) {
                             prefs.edit().putBoolean(PREF_TRIP_ROAD_MAP, tripRoadMapEnabled).apply();
                         }
@@ -1177,12 +1304,30 @@ public final class MainActivity extends Activity {
 
             TextView mapHint = new TextView(this);
             mapHint.setText(tripRoadMapEnabled
-                    ? "OpenStreetMap road tiles enabled (cached locally & embedded in PDF exports). Tap Road map: On to switch back to 100% offline vector."
-                    : "Offline vector map (zero external requests). Tap Road map: Off to load OpenStreetMap streets behind the route (also embedded in PDF exports).");
+                    ? "OpenStreetMap road tiles enabled for this and future trips (sends route-area requests to tile.openstreetmap.org; cached locally). Tap Road map: On to cancel pending downloads and return to 100% offline vector."
+                    : "Offline vector map (zero external requests). Tap Road map: Off to enable OpenStreetMap streets for this and future trips (sends route-area tile requests to tile.openstreetmap.org).");
             mapHint.setTextSize(11);
             mapHint.setTextColor(theme.textSecondary);
             mapHint.setPadding(0, dp(6), 0, 0);
             mapCard.addView(mapHint);
+
+            if (tripRoadMapEnabled) {
+                TextView osmLink = new TextView(this);
+                osmLink.setText("Map data © OpenStreetMap contributors (ODbL) · https://www.openstreetmap.org/copyright");
+                osmLink.setTextSize(11);
+                osmLink.setTextColor(theme.accent);
+                osmLink.setPaintFlags(osmLink.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+                osmLink.setPadding(0, dp(4), 0, 0);
+                osmLink.setOnClickListener(v -> {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW,
+                                Uri.parse("https://www.openstreetmap.org/copyright")));
+                    } catch (ActivityNotFoundException ignored) {
+                        setStatusText("Open https://www.openstreetmap.org/copyright in a browser for OpenStreetMap license details.");
+                    }
+                });
+                mapCard.addView(osmLink);
+            }
 
             diagPanel.addView(mapCard);
         }
@@ -1252,9 +1397,13 @@ public final class MainActivity extends Activity {
                             trip.rpmBandMs[2] * 100.0 / rpmTot,
                             trip.rpmBandMs[3] * 100.0 / rpmTot), false);
         }
+        String boostRangeNote = trip.boostMeasurementNote();
+        if (!boostRangeNote.isEmpty()) {
+            addKeyValueRow(kpiCard, "Boost range note", boostRangeNote, false);
+        }
         diagPanel.addView(kpiCard);
 
-        // Alert Events Card
+        // Alert Events Card (#133: prioritize CRITICAL events and disclose observed vs displayed/omitted counts)
         if (!trip.alertEvents.isEmpty()) {
             LinearLayout alertCard = new LinearLayout(this);
             alertCard.setOrientation(LinearLayout.VERTICAL);
@@ -1264,16 +1413,22 @@ public final class MainActivity extends Activity {
             alp.topMargin = dp(8);
             alertCard.setLayoutParams(alp);
 
+            List<TripRecorder.AlertEvent> shownAlerts = trip.prioritizedAlerts(25);
+            int critCount = trip.criticalAlertCount();
+            int omitted = Math.max(0, trip.totalObservedAlerts - shownAlerts.size());
+            StringBuilder hdr = new StringBuilder("Sensor Alerts (").append(trip.totalObservedAlerts).append(" observed");
+            if (critCount > 0) hdr.append(", ").append(critCount).append(" critical");
+            if (omitted > 0) hdr.append(" · showing ").append(shownAlerts.size()).append(", ").append(omitted).append(" omitted");
+            hdr.append(")");
+
             TextView at = new TextView(this);
-            at.setText("Sensor Alerts (" + trip.alertEvents.size() + ")");
+            at.setText(hdr.toString());
             at.setTextSize(13);
             at.setTypeface(Typeface.DEFAULT_BOLD);
             at.setTextColor(theme.amberText);
             alertCard.addView(at);
 
-            int showMax = Math.min(trip.alertEvents.size(), 25);
-            for (int i = 0; i < showMax; i++) {
-                TripRecorder.AlertEvent ae = trip.alertEvents.get(i);
+            for (TripRecorder.AlertEvent ae : shownAlerts) {
                 addKeyValueRow(alertCard,
                         TripRecorder.formatDuration(ae.elapsedMs) + " · " + ae.sensor,
                         ae.level.name() + " · " + ae.value + " — " + ae.message, false);
@@ -2696,31 +2851,33 @@ public final class MainActivity extends Activity {
         return prefs.getString(PREF_NICK_PREFIX + profileKey, "");
     }
 
-    private String resolveTripProfileKey(String adapterAddr) {
-        String key = rememberedProfileForAdapter(adapterAddr);
-        if (key.isEmpty() && editor.activeCapture != null) {
-            String part = editor.activeCapture.part == null ? "" : editor.activeCapture.part.trim();
-            String vin = editor.activeCapture.vin == null ? "" : BackupLibrary.maskVin(editor.activeCapture.vin);
-            if (!part.isEmpty() && !vin.isEmpty()) key = part + " · " + vin;
-            else if (!part.isEmpty()) key = part;
-            else if (!vin.isEmpty()) key = vin;
-        }
-        if (key.isEmpty() && prefs != null) {
-            Set<String> known = new LinkedHashSet<>();
+    private String selectedAdapterAddress() {
+        int index = picker != null ? picker.getSelectedItemPosition() - 1 : -1;
+        if (index < 0 || index >= devices.size()) return "";
+        String addr = devices.get(index).getAddress();
+        return addr == null ? "" : addr.trim();
+    }
+
+    /**
+     * Collects previously known stable vehicle profile keys for optional explicit selection when
+     * starting a trip (#135). Never returns nicknames and never auto-selects unverified profiles.
+     */
+    private List<String> knownStableProfileKeys() {
+        Set<String> keys = new LinkedHashSet<>();
+        if (prefs != null) {
             for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
                 String k = e.getKey();
-                if (k != null && k.startsWith(PREF_LAST_PROFILE_PREFIX) && e.getValue() instanceof String) {
-                    String v = ((String) e.getValue()).trim();
-                    if (!v.isEmpty() && !"OBD Vehicle".equals(v)) known.add(v);
+                if (k == null) continue;
+                if (k.startsWith(PREF_LAST_PROFILE_PREFIX) && e.getValue() instanceof String) {
+                    String stable = TripRecorder.sanitizeStableProfileKey((String) e.getValue());
+                    if (!stable.isEmpty()) keys.add(stable);
+                } else if (k.startsWith(PREF_NICK_PREFIX)) {
+                    String stable = TripRecorder.sanitizeStableProfileKey(k.substring(PREF_NICK_PREFIX.length()));
+                    if (!stable.isEmpty()) keys.add(stable);
                 }
             }
-            if (known.size() == 1) {
-                key = known.iterator().next();
-            }
         }
-        if (key.isEmpty()) return "OBD Vehicle";
-        String nick = vehicleNickname(key);
-        return nick.isEmpty() ? key : (nick + " · " + key);
+        return new ArrayList<>(keys);
     }
 
     private void saveDiagnosticHistoryAsync(DiagnosticHistory.Record record) {
@@ -3090,13 +3247,13 @@ public final class MainActivity extends Activity {
         boolean isVariant = bank == EtacsCatalog.Bank.VARIANT;
 
         if (!isRestore) {
-            // Block damaged, unknown-part, or offline-loaded files from direct staged writes (#20, #21).
-            if (!editor.canDirectWrite(bank)) {
+            // Block damaged, unknown-part, offline-loaded, or wrong-adapter files from direct staged writes (#20, #21, #125).
+            if (!editor.canDirectWriteForAdapter(bank, selectedAdapterAddress())) {
                 String reason = editor.isDamagedCapture()
                         ? "Damaged coding files are inspection-only and cannot be written to ETACS."
                         : (editor.activeCapture != null && !editor.activeCapture.hasKnownSupportedPart()
                         ? "Cannot write without a verified, supported ETACS part number."
-                        : "Direct staged writes require a live ETACS read baseline. Read ETACS live or export and use Restore backup.");
+                        : "Direct staged writes require a live ETACS read from the currently selected adapter. Read ETACS live or export and use Restore backup.");
                 setStatusText(reason);
                 Toast.makeText(this, reason, Toast.LENGTH_LONG).show();
                 return;
@@ -3139,10 +3296,15 @@ public final class MainActivity extends Activity {
         Etacs.Capture cap = editor.activeCapture;
         byte[] expectedBaseline = isRestore ? null
                 : (isVariant ? cap.variantData : cap.customData);
+        String expectedVin = isRestore ? null : (cap.vin == null ? "" : cap.vin);
+        String expectedSw = isRestore ? null : (cap.software == null ? "" : cap.software);
 
         StringBuilder msg = new StringBuilder();
         msg.append("Park with parking brake ON, ignition ON, engine OFF (0 RPM / 0 km/h), and battery 11.5–15.5 V.\n\n");
         msg.append("Target ETACS: ").append(part).append('\n');
+        if (!isRestore && expectedVin != null && !expectedVin.isEmpty()) {
+            msg.append("Vehicle VIN: ").append(BackupLibrary.maskVin(expectedVin)).append('\n');
+        }
         msg.append("Bank: ").append(isVariant ? "Variant (3B B0)" : "Custom (3B B2)")
            .append(" · ").append(targetBytes.length).append(" bytes (CRC ")
            .append(CodingFile.crc16(EtacsCatalog.toHex(targetBytes))).append(")\n\n");
@@ -3178,7 +3340,8 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton(isVariant ? "Write Variant" : "Write Custom", (d, w) -> {
                     startSession(isVariant ? Mode.WRITE_VARIANT : Mode.WRITE_CUSTOM,
-                            new VehicleCheck.WriteRequest(part, targetBytes, expectedBaseline, isRestore));
+                            new VehicleCheck.WriteRequest(part, targetBytes, expectedBaseline, isRestore,
+                                    expectedVin, expectedSw));
                 })
                 .show();
     }
@@ -3286,10 +3449,12 @@ public final class MainActivity extends Activity {
         b.putString("standaloneCmp", activeStandaloneComparison);
         b.putString("lastAdapterInfo", lastScanAdapterInfo);
         b.putString("tripMetric", activeTripMetric);
+        b.putString("selTripProfile", selectedTripProfileKey);
         b.putBoolean("pendTripStart", pendingTripStartAfterPerm);
         b.putBoolean("tripUnsaved", activeTripUnsaved);
         b.putInt("activeTab", activeTab);
         b.putBoolean("liveCap", editor.liveSessionCapture);
+        b.putString("cap_adapter", editor.captureAdapterAddress);
         b.putBoolean("expKon", editor.exportedKon);
         b.putBoolean("expCuf", editor.exportedCuf);
         b.putBoolean("pendExpOrig", pendingExportOriginal);
@@ -3357,6 +3522,9 @@ public final class MainActivity extends Activity {
             return;
         }
         if (session == null) refresh();
+        if (!isSessionActive()) {
+            launchPendingPdfExportIfReady();
+        }
     }
 
     private void refresh() {
@@ -3586,22 +3754,31 @@ public final class MainActivity extends Activity {
 
     private void showTripExportPicker(TripRecorder.TripSummary trip) {
         if (trip == null || !canPresentDialog() || isSessionActive()) return;
-        List<String> options = new ArrayList<>();
+        final List<String> options = new ArrayList<>();
+        final List<Runnable> actions = new ArrayList<>();
         options.add("Interactive HTML5 Trip Report (.html) — map, heatmaps, charts & scrubber");
-        options.add("Vector PDF Trip Report (.pdf) — route heatmaps, charts & sensor table");
+        actions.add(() -> exportTripHtml(trip));
+        if (tripRoadMapEnabled && trip.hasGpsTrack()) {
+            options.add("PDF Trip Report with Road Map (.pdf) — OSM streets, charts & sensor table");
+            actions.add(() -> exportTripPdf(trip, true));
+            options.add("Vector-Only PDF Trip Report (.pdf) — instant offline (no network)");
+            actions.add(() -> exportTripPdf(trip, false));
+        } else {
+            options.add("Vector PDF Trip Report (.pdf) — route heatmaps, charts & sensor table");
+            actions.add(() -> exportTripPdf(trip, false));
+        }
         options.add("Markdown Trip Report (.md) — GitHub, Obsidian & notes");
+        actions.add(() -> exportTripMarkdown(trip));
         options.add("Merged OBD + GPS CSV (.csv) — spreadsheet & analysis");
+        actions.add(() -> exportTripCsv(trip));
         if (trip.hasGpsTrack()) {
             options.add("Standard GPX 1.1 Track (.gpx) — GPS route with OBD extensions");
+            actions.add(() -> exportTripGpx(trip));
         }
         dialog().setTitle("Export Trip Report")
                 .setItems(options.toArray(new String[0]), (d, which) -> {
-                    if (isSessionActive()) return;
-                    if (which == 0) exportTripHtml(trip);
-                    else if (which == 1) exportTripPdf(trip);
-                    else if (which == 2) exportTripMarkdown(trip);
-                    else if (which == 3) exportTripCsv(trip);
-                    else if (which == 4) exportTripGpx(trip);
+                    if (isSessionActive() || which < 0 || which >= actions.size()) return;
+                    actions.get(which).run();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -3618,22 +3795,20 @@ public final class MainActivity extends Activity {
         createDocument(REQ_SAVE_HTML, "text/html", pendingExportFileName);
     }
 
-    private void exportTripPdf(TripRecorder.TripSummary trip) {
+    private void exportTripPdf(TripRecorder.TripSummary trip, boolean includeRoadMap) {
         if (trip == null) return;
-        if (tripRoadMapEnabled && trip.hasGpsTrack()) {
+        final String fileName = trip.suggestedFileName(".pdf");
+        if (includeRoadMap && tripRoadMapEnabled && trip.hasGpsTrack()) {
             setStatusText("Preparing PDF Trip Report with OpenStreetMap road map…");
-            final int token = ++libraryScanToken;
+            final long exportId = RetainedDiagnostics.shared().beginPendingPdfExport(trip.tripId, fileName);
+            final Context appCtx = getApplicationContext();
             new Thread(() -> {
-                PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(this, trip, true);
+                PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(appCtx, trip, true);
                 byte[] bytes = TripReport.pdfBytes(trip, bgMap);
+                if (!RetainedDiagnostics.shared().completePendingPdfExport(exportId, bytes)) return;
                 ui.post(() -> {
-                    if (token != libraryScanToken || isFinishing() || isDestroyed() || isSessionActive()) return;
-                    pendingBytes = bytes;
-                    RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes, REQ_SAVE_PDF);
-                    pendingExportOriginal = false;
-                    pendingExportReq = REQ_SAVE_PDF;
-                    pendingExportFileName = trip.suggestedFileName(".pdf");
-                    createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
+                    if (isFinishing() || isDestroyed() || !resumed || isSessionActive()) return;
+                    launchPendingPdfExportIfReady();
                 });
             }, "trip-pdf-map").start();
             return;
@@ -3643,7 +3818,18 @@ public final class MainActivity extends Activity {
         RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes, REQ_SAVE_PDF);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_PDF;
-        pendingExportFileName = trip.suggestedFileName(".pdf");
+        pendingExportFileName = fileName;
+        createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
+    }
+
+    private void launchPendingPdfExportIfReady() {
+        RetainedDiagnostics.PendingPdfExport ready = RetainedDiagnostics.shared().consumeReadyPendingPdfExport();
+        if (ready == null || ready.pdfBytes == null || ready.pdfBytes.length == 0) return;
+        pendingBytes = ready.pdfBytes;
+        RetainedDiagnostics.writePendingPdf(getCacheDir(), ready.pdfBytes, REQ_SAVE_PDF);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_PDF;
+        pendingExportFileName = ready.fileName;
         createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
     }
 
@@ -4304,36 +4490,91 @@ public final class MainActivity extends Activity {
             setStatusText("Choose your OBD adapter first.");
             return;
         }
-        dialog()
+        TripRecorder.TripSummary pendingUnsaved = RetainedDiagnostics.shared().unsavedTripRecovery();
+        if (pendingUnsaved != null) {
+            dialog()
+                    .setTitle("Unsaved trip still in memory")
+                    .setMessage("Your previous trip (" + pendingUnsaved.headline() + ", " + pendingUnsaved.totalSamples
+                            + " samples) has not been saved to Trip Vault yet.\n\nRetry saving or export it first, or continue recording (your unsaved copy remains available in the recovery banner until saved or discarded).")
+                    .setNegativeButton("Cancel", null)
+                    .setNeutralButton("Retry save now", (d, w) -> retrySaveTripToVault(pendingUnsaved))
+                    .setPositiveButton("Continue anyway", (d, w) -> showTripStartDialog())
+                    .show();
+            return;
+        }
+        showTripStartDialog();
+    }
+
+    private void showTripStartDialog() {
+        if (isSessionActive() || !canPresentDialog()) return;
+        selectedTripProfileKey = "";
+        final List<String> knownProfiles = knownStableProfileKeys();
+        String msg = "Start after turning ignition ON (or engine running).\n\n"
+                + "• Auto-discovers & records all supported OBD-II Mode 01 sensors continuously.\n"
+                + "• Fuses phone GPS route, altitude & speed for heatmaps and speedometer offset.\n"
+                + "• Runs in a background service when permitted so you can lock the screen or use navigation.\n"
+                + "• Auto-stops & saves 10 seconds after ignition OFF (safe through Auto Stop & Go at traffic lights), or whenever you tap Stop & Save.\n"
+                + "• Vehicle label defaults to neutral \"OBD Vehicle\" unless you explicitly tag a profile below (nicknames stay local and are not exported).";
+        AlertDialog.Builder dlg = dialog()
                 .setTitle("Continuous Trip Recorder (OBD + GPS)")
-                .setMessage("Start after turning ignition ON (or engine running).\n\n"
-                        + "• Auto-discovers & records all supported OBD-II Mode 01 sensors continuously.\n"
-                        + "• Fuses phone GPS route, altitude & speed for heatmaps and speedometer offset.\n"
-                        + "• Runs in a background service so you can lock the screen or use navigation.\n"
-                        + "• Auto-stops & saves 10 seconds after ignition OFF (safe through Auto Stop & Go at traffic lights), or whenever you tap Stop & Save.")
+                .setMessage(msg)
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Start recording", (d, w) -> requestTripPermissionsAndLaunch())
+                .setPositiveButton("Start (OBD Vehicle)", (d, w) -> {
+                    selectedTripProfileKey = "";
+                    requestTripPermissionsAndLaunch();
+                });
+        if (!knownProfiles.isEmpty()) {
+            dlg.setNeutralButton("Tag vehicle profile…", (d, w) -> pickTripProfileAndLaunch(knownProfiles));
+        }
+        dlg.show();
+    }
+
+    private void pickTripProfileAndLaunch(List<String> knownProfiles) {
+        if (isSessionActive() || !canPresentDialog()) return;
+        String[] labels = new String[knownProfiles.size() + 1];
+        labels[0] = "Unassigned (OBD Vehicle)";
+        for (int i = 0; i < knownProfiles.size(); i++) {
+            String key = knownProfiles.get(i);
+            labels[i + 1] = TripRecorder.formatVehicleDisplayLabel(key, "", vehicleNickname(key));
+        }
+        dialog()
+                .setTitle("Tag vehicle profile for this trip")
+                .setItems(labels, (d, which) -> {
+                    selectedTripProfileKey = (which <= 0 || which - 1 >= knownProfiles.size())
+                            ? "" : knownProfiles.get(which - 1);
+                    requestTripPermissionsAndLaunch();
+                })
+                .setNegativeButton("Cancel", null)
                 .show();
     }
 
     private void requestTripPermissionsAndLaunch() {
         if (isSessionActive()) return;
-        List<String> needed = new ArrayList<>();
         boolean hasFine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
         boolean hasCoarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
-        // Android 12+ requires requesting ACCESS_COARSE_LOCATION alongside ACCESS_FINE_LOCATION (#109).
-        if (!hasFine) {
-            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
-            if (!hasCoarse) {
-                needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
-            }
+        boolean needNotif = Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
+
+        // When upgrading from approximate-only access on Android 12+, ask whether to upgrade and request
+        // BOTH COARSE and FINE together per Android runtime location guidance (#138).
+        if (!hasFine && hasCoarse && canPresentDialog()) {
+            dialog()
+                    .setTitle("Location precision")
+                    .setMessage("Diamond Controller currently has Approximate location access.\n\nUpgrade to Precise GPS for street-level route heatmaps, or keep Approximate location for this trip.")
+                    .setNegativeButton("Cancel", null)
+                    .setNeutralButton("Keep Approximate", (d, w) -> requestTripPerms(hasFine, hasCoarse, false, needNotif))
+                    .setPositiveButton("Upgrade to Precise", (d, w) -> requestTripPerms(hasFine, hasCoarse, true, needNotif))
+                    .show();
+            return;
         }
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.POST_NOTIFICATIONS);
-        }
+        requestTripPerms(hasFine, hasCoarse, false, needNotif);
+    }
+
+    private void requestTripPerms(boolean hasFine, boolean hasCoarse, boolean upgradeToPrecise, boolean needNotif) {
+        List<String> needed = TripSessionHost.buildTripPermissionRequest(
+                hasFine, hasCoarse, upgradeToPrecise, needNotif);
         if (!needed.isEmpty()) {
             pendingTripStartAfterPerm = true;
             requestPermissions(needed.toArray(new String[0]), REQ_TRIP_PERMS);
@@ -4357,7 +4598,8 @@ public final class MainActivity extends Activity {
             return;
         }
         BluetoothDevice device = devices.get(index);
-        String profileKey = resolveTripProfileKey(device.getAddress());
+        String profileKey = TripRecorder.resolveTripProfile(selectedTripProfileKey, "");
+        selectedTripProfileKey = "";
 
         started = VehicleCheck.timestamp();
         reportStatus = "";
@@ -4369,6 +4611,7 @@ public final class MainActivity extends Activity {
         filterBox.setText("");
         modifiedOnlyBox.setChecked(false);
 
+        TripSessionHost.shared().setMonotonicClock(SystemClock::elapsedRealtime);
         boolean launched = TripSessionHost.shared().start(
                 new BluetoothWriteTransport(device),
                 tripsDir(),
@@ -4382,7 +4625,8 @@ public final class MainActivity extends Activity {
         try {
             TripRecorderService.startRecordingService(this);
         } catch (RuntimeException ignored) {
-            // In-app recording still proceeds even if OEM restricts FGS launch.
+            // Report honest foreground service status so UI never promises safe screen lock (#127).
+            TripSessionHost.shared().setForegroundState(TripSessionHost.ForegroundState.UNAVAILABLE);
         }
         enterBusyUi(Mode.TRIP_RECORD, "Connecting Bluetooth adapter for continuous trip recording…");
     }
@@ -4393,6 +4637,9 @@ public final class MainActivity extends Activity {
         clearDiagnosticResults();
         activeTripSummary = c.summary;
         activeTripUnsaved = c.saveFailed;
+        if (c.saveFailed && c.summary != null) {
+            RetainedDiagnostics.shared().setUnsavedTripRecovery(c.summary);
+        }
         reportStatus = c.message;
         if (c.summary != null) {
             summaryText = formatTripPlainText(c.summary);
@@ -4416,16 +4663,24 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             File saved = TripRecorder.saveToDirectory(dir, trip);
             ui.post(() -> {
-                if (isFinishing() || isDestroyed() || activeTripSummary != trip) return;
+                if (isFinishing() || isDestroyed()) return;
+                boolean isRecovery = (trip == RetainedDiagnostics.shared().unsavedTripRecovery());
+                boolean isDisplayed = (activeTripSummary == trip);
+                if (!isRecovery && !isDisplayed) return;
                 if (saved != null) {
-                    activeTripSummary = trip.withSavedFileName(saved.getName());
-                    activeTripUnsaved = false;
-                    reportStatus = "Trip saved to Trip Vault: " + saved.getName();
-                    summaryText = formatTripPlainText(activeTripSummary);
+                    if (isRecovery) {
+                        RetainedDiagnostics.shared().clearUnsavedTripRecovery();
+                    }
+                    if (isDisplayed) {
+                        activeTripSummary = trip.withSavedFileName(saved.getName());
+                        activeTripUnsaved = false;
+                        reportStatus = "Trip saved to Trip Vault: " + saved.getName();
+                        summaryText = formatTripPlainText(activeTripSummary);
+                    }
                     setStatusText("Trip saved to Trip Vault (" + saved.getName() + ").");
                     renderReportView();
                 } else {
-                    activeTripUnsaved = true;
+                    if (isDisplayed) activeTripUnsaved = true;
                     setStatusText("Trip Vault save failed again. Export the trip report to keep your data.");
                     Toast.makeText(this,
                             "Still unable to write to Trip Vault. Use Export Trip Report to save.",
@@ -4566,8 +4821,16 @@ public final class MainActivity extends Activity {
             if (!t.fuelSource.isEmpty()) sb.append(" · ").append(t.fuelSource);
             sb.append('\n');
         }
-        sb.append(String.format(Locale.ROOT, "Capture · %d samples (%.2f Hz) · %d GPS fixes · %d alerts\n",
-                t.totalSamples, t.sampleRateHz, t.gpsFixCount, t.alertEvents.size()));
+        String boostRangeNote = t.boostMeasurementNote();
+        if (!boostRangeNote.isEmpty()) {
+            sb.append("Boost range · ").append(boostRangeNote).append('\n');
+        }
+        sb.append(String.format(Locale.ROOT, "Capture · %d samples (%.2f Hz) · %d GPS fixes · %d alerts",
+                t.totalSamples, t.sampleRateHz, t.gpsFixCount, t.totalObservedAlerts));
+        if (t.totalObservedAlerts > t.alertEvents.size()) {
+            sb.append(" (").append(t.alertEvents.size()).append(" retained)");
+        }
+        sb.append('\n');
         if (!t.channels.isEmpty()) {
             sb.append("\nRecorded Channels (Min / Avg / Max)\n");
             for (TripRecorder.ChannelStats cs : t.channels.values()) {
@@ -4688,7 +4951,8 @@ public final class MainActivity extends Activity {
                     null,
                     (vin, part, bank, liveData) -> savePreWriteAutoBackup(appCtx, vin, part, bank, liveData),
                     timeoutMs,
-                    writeListener);
+                    writeListener,
+                    device.getAddress());
             if (!launched) {
                 setStatusText("Another ECU write or clear operation is already running.");
                 return;
@@ -4728,7 +4992,7 @@ public final class MainActivity extends Activity {
         clearDiagnosticResults();
 
         EditorState.ApplyResult applied = editor.applySessionResult(
-                c.mode, c.capture, c.outcome, c.transportConnected, c.preflightRefused);
+                c.mode, c.capture, c.outcome, c.transportConnected, c.preflightRefused, c.adapterAddress);
 
         renderReportView();
         String finalStatus = applied.invalidatedBaseline
@@ -5004,7 +5268,7 @@ public final class MainActivity extends Activity {
                 rememberProfileForAdapter(device.getAddress(), "ETACS " + cap.part);
             }
 
-            editor.applySessionResult(mode, cap, outcome, false);
+            editor.applySessionResult(mode, cap, outcome, false, false, device.getAddress());
             renderReportView();
             setStatusText(message);
         }

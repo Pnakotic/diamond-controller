@@ -364,14 +364,10 @@ final class PdfReportWriter {
 
         fillRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.965f, 0.980f, 0.985f);
 
-        double minLat = Double.POSITIVE_INFINITY, maxLat = Double.NEGATIVE_INFINITY;
-        double minLon = Double.POSITIVE_INFINITY, maxLon = Double.NEGATIVE_INFINITY;
-        for (double[] p : pts) {
-            if (p[0] < minLat) minLat = p[0];
-            if (p[0] > maxLat) maxLat = p[0];
-            if (p[1] < minLon) minLon = p[1];
-            if (p[1] > maxLon) maxLon = p[1];
-        }
+        MapProjection.Bounds bounds = MapProjection.computeBounds(pts);
+        double minLat = bounds.minLat, maxLat = bounds.maxLat;
+        double minLon = bounds.minLon, maxLon = bounds.maxLon;
+        double centerLon = bounds.centerLon;
         double midLat = (minLat + maxLat) * 0.5;
         double cosLat = Math.max(0.2, Math.cos(Math.toRadians(midLat)));
         double spanLat = Math.max(0.0005, maxLat - minLat);
@@ -409,9 +405,10 @@ final class PdfReportWriter {
         boolean hasPrev = false;
         for (int i = 0; i < pts.size(); i += step) {
             double[] p = pts.get(i);
+            double uLon = MapProjection.nearestLon(p[1], centerLon);
             float px = hasBgMap
                     ? projectBgX(bgMap.viewport, p[1])
-                    : offX + (float) (((p[1] - minLon) * cosLat) * scale);
+                    : offX + (float) (((uLon - minLon) * cosLat) * scale);
             float py = hasBgMap
                     ? projectBgY(bgMap.viewport, p[0], bottomY + padB, mapAreaH)
                     : offY + (float) ((p[0] - minLat) * scale);
@@ -431,9 +428,10 @@ final class PdfReportWriter {
         }
         // Ensure last point connects
         double[] lastPt = pts.get(pts.size() - 1);
+        double lastULon = MapProjection.nearestLon(lastPt[1], centerLon);
         float lastX = hasBgMap
                 ? projectBgX(bgMap.viewport, lastPt[1])
-                : offX + (float) (((lastPt[1] - minLon) * cosLat) * scale);
+                : offX + (float) (((lastULon - minLon) * cosLat) * scale);
         float lastY = hasBgMap
                 ? projectBgY(bgMap.viewport, lastPt[0], bottomY + padB, mapAreaH)
                 : offY + (float) ((lastPt[0] - minLat) * scale);
@@ -453,9 +451,10 @@ final class PdfReportWriter {
             int maxPins = Math.min(alertPins.size(), 30);
             for (int i = 0; i < maxPins; i++) {
                 double[] ap = alertPins.get(i);
+                double apULon = MapProjection.nearestLon(ap[1], centerLon);
                 float ax = hasBgMap
                         ? projectBgX(bgMap.viewport, ap[1])
-                        : offX + (float) (((ap[1] - minLon) * cosLat) * scale);
+                        : offX + (float) (((apULon - minLon) * cosLat) * scale);
                 float ay = hasBgMap
                         ? projectBgY(bgMap.viewport, ap[0], bottomY + padB, mapAreaH)
                         : offY + (float) ((ap[0] - minLat) * scale);
@@ -467,9 +466,10 @@ final class PdfReportWriter {
 
         // Start (A, green) & End (B, crimson) markers
         double[] firstPt = pts.get(0);
+        double firstULon = MapProjection.nearestLon(firstPt[1], centerLon);
         float startX = hasBgMap
                 ? projectBgX(bgMap.viewport, firstPt[1])
-                : offX + (float) (((firstPt[1] - minLon) * cosLat) * scale);
+                : offX + (float) (((firstULon - minLon) * cosLat) * scale);
         float startY = hasBgMap
                 ? projectBgY(bgMap.viewport, firstPt[0], bottomY + padB, mapAreaH)
                 : offY + (float) ((firstPt[0] - minLat) * scale);
@@ -478,13 +478,15 @@ final class PdfReportWriter {
         fillRect(lastX - 5f, lastY - 5f, 10f, 10f, 0.68f, 0.12f, 0.12f);
         drawText(lastX - 2.6f, lastY - 2.6f, "F2", 7.2f, 1f, 1f, 1f, "B");
 
-        // North indicator (top-right inside frame)
+        // North indicator (top-right inside frame) & OSM license attribution (#149)
         float nx = MARGIN_X + CONTENT_W - 18f;
         float ny = y - 16f;
         if (hasBgMap) {
             fillRect(nx - 8f, ny - 12f, 16f, 22f, 0.98f, 0.99f, 0.99f);
-            fillRect(MARGIN_X + 6f, y - 16f, 106f, 11f, 0.98f, 0.99f, 0.99f);
-            drawText(MARGIN_X + 9f, y - 13f, "F1", 6.8f, 0.22f, 0.32f, 0.38f, "Map (c) OpenStreetMap");
+            String attr = "Map (c) OpenStreetMap contributors (ODbL) - https://www.openstreetmap.org/copyright";
+            float attrW = Math.min(CONTENT_W - 38f, measureTextPt(attr, 6.8f, "F1") + 8f);
+            fillRect(MARGIN_X + 6f, y - 17f, attrW, 12f, 0.98f, 0.99f, 0.99f);
+            drawText(MARGIN_X + 9f, y - 13.5f, "F1", 6.8f, 0.18f, 0.28f, 0.34f, attr);
         }
         drawText(nx - 2.5f, ny, "F2", 8f, 0.25f, 0.35f, 0.40f, "N");
         drawLine(nx, ny - 10f, nx, ny - 2f, 0.25f, 0.35f, 0.40f, 0.9f);
