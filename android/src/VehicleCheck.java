@@ -6,7 +6,47 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 
 final class VehicleCheck {
-    enum Mode { ADAPTER, SNAPSHOT, LIVE, CODES, ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS }
+    enum Mode {
+        ADAPTER, SNAPSHOT, LIVE, LIVE_EXTENDED, CODES, HEALTH_SCAN,
+        ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS
+    }
+
+    interface TelemetryListener {
+        void onFrame(TelemetryFrame frame);
+    }
+
+    static final class TelemetryItem {
+        final String label;
+        final String value;
+        final String group;
+        final boolean warn;
+
+        TelemetryItem(String label, String value, String group, boolean warn) {
+            this.label = label;
+            this.value = value;
+            this.group = group == null ? "" : group;
+            this.warn = warn;
+        }
+    }
+
+    static final class TelemetryFrame {
+        final int sampleNumber;
+        final String timestamp;
+        final boolean live;
+        final boolean extended;
+        final boolean voltageWarn;
+        final List<TelemetryItem> items;
+
+        TelemetryFrame(int sampleNumber, String timestamp, boolean live, boolean extended,
+                       boolean voltageWarn, List<TelemetryItem> items) {
+            this.sampleNumber = sampleNumber;
+            this.timestamp = timestamp;
+            this.live = live;
+            this.extended = extended;
+            this.voltageWarn = voltageWarn;
+            this.items = Collections.unmodifiableList(new ArrayList<>(items));
+        }
+    }
 
     static final class WriteRequest {
         final String expectedPart;
@@ -22,7 +62,14 @@ final class VehicleCheck {
     private static final double MAX_WRITE_VOLTS = 15.5;
     private static final String[] SETUP = {"ATD", "ATE0", "ATM0", "ATTP6", "ATCAF1", "ATH1"};
     private static final String[] PAGES = {"0100","0120","0140","0160","0180","01A0","01C0","01E0"};
-    private static final Parameter[] LIVE = {Parameter.MODULE, Parameter.RPM, Parameter.COOLANT, Parameter.SPEED};
+    private static final Parameter[] LIVE_CORE = {
+        Parameter.MODULE, Parameter.RPM, Parameter.COOLANT, Parameter.SPEED
+    };
+    private static final Parameter[] LIVE_EXTENDED = {
+        Parameter.MODULE, Parameter.RPM, Parameter.COOLANT, Parameter.SPEED,
+        Parameter.LOAD, Parameter.INTAKE_PRESSURE, Parameter.BAROMETER, Parameter.INTAKE_TEMP,
+        Parameter.RAIL, Parameter.EGR, Parameter.CATALYST
+    };
     private final InputStream input;
     private final OutputStream output;
     private final Probe.Display display;
@@ -30,12 +77,16 @@ final class VehicleCheck {
     private final WriteRequest writeRequest;
     private final Etacs.Sleeper sleeper;
     private final Etacs.BackupSink backupSink;
+    private TelemetryListener telemetryListener;
     private final BitSet supported = new BitSet();
     private String current, source, heading;
     private boolean changed, atPrompt, partial;
     private double adapterVolts = -1;
     private Etacs.Capture capture;
     private Etacs.WriteOutcome writeOutcome;
+    private MultiEcuScan.Report healthReport;
+    private TelemetryFrame lastTelemetry;
+    private List<EtacsDtc.Entry> lastObdDtcs = Collections.emptyList();
 
     private static final class Failure extends IOException {
         Failure(String message) { super(message); }
@@ -61,11 +112,21 @@ final class VehicleCheck {
         this.backupSink = backupSink;
     }
 
+    void setTelemetryListener(TelemetryListener listener) { this.telemetryListener = listener; }
+
     Etacs.Capture lastCapture() { return capture; }
     Etacs.WriteOutcome lastWriteOutcome() { return writeOutcome; }
+    MultiEcuScan.Report lastHealthReport() { return healthReport; }
+    TelemetryFrame lastTelemetry() { return lastTelemetry; }
+    List<EtacsDtc.Entry> lastObdDtcs() { return lastObdDtcs; }
 
     static String timestamp() {
         return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).format(new Date());
+    }
+
+    static String formatBoost(int kpa) {
+        String sign = kpa > 0 ? "+" : "";
+        return String.format(Locale.ROOT, "%s%d kPa (%s%.2f bar)", sign, kpa, sign, kpa / 100.0);
     }
 
     private void publish(String body) { display.update(heading + "\n" + body); }
@@ -158,15 +219,123 @@ final class VehicleCheck {
         }
         heading += "  ·  CAN 11/500  ·  ECU " + source;
         if (first.size() > 1) heading += "\nResponders " + first.keySet();
+        if (mode == Mode.HEALTH_SCAN) {
+            return runHealthScan(bitmap(first.get(source)));
+        }
         if (mode == Mode.ETACS || mode == Mode.CUSTOM || mode == Mode.ETACS_FULL || isWriteMode(mode))
             return checkEtacs(bitmap(first.get(source)), mode);
         if (mode == Mode.CODES) {
-            String codes = StoredCodes.decode(query("03"), source);
-            publish("Stored codes · " + timestamp() + "\n" + codes);
-            return codes.contains("unknown") ? "Stored codes unavailable." : "Code check complete. Nothing cleared.";
+            return readObdCodes(bitmap(first.get(source)));
         }
         discover(first.get(source));
         return readValues(mode);
+    }
+
+    private MultiEcuScan.ModuleResult queryEngineModule(BitSet first) throws IOException {
+        String monitorDetail = "";
+        if (first != null && first.get(Parameter.MONITORS.pid)) {
+            try {
+                String monRaw = read(Parameter.MONITORS.query, Parameter.MONITORS.size).get(source);
+                if (monRaw != null) monitorDetail = Parameter.MONITORS.decode(monRaw);
+            } catch (Failure ignored) {
+                // Non-fatal: continue reading trouble codes even if 0101 is declined.
+            }
+        }
+        StoredCodes.Result stored = StoredCodes.decodeMode(query("03"), source, "03");
+        StoredCodes.Result pending = StoredCodes.decodeMode(query("07"), source, "07");
+        StoredCodes.Result permanent = StoredCodes.decodeMode(query("0A"), source, "0A");
+
+        List<EtacsDtc.Entry> all = new ArrayList<>();
+        all.addAll(stored.entries);
+        all.addAll(pending.entries);
+        all.addAll(permanent.entries);
+        lastObdDtcs = Collections.unmodifiableList(all);
+
+        MultiEcuScan.Status status;
+        if (!stored.ok) {
+            status = MultiEcuScan.Status.ERROR;
+        } else if (!all.isEmpty()) {
+            status = MultiEcuScan.Status.FAULT;
+        } else {
+            status = MultiEcuScan.Status.OK;
+        }
+
+        StringBuilder detail = new StringBuilder();
+        if (!monitorDetail.isEmpty()) detail.append(monitorDetail);
+        if (!stored.ok) {
+            if (detail.length() > 0) detail.append(" · ");
+            detail.append(stored.summary);
+        } else if (all.isEmpty()) {
+            if (detail.length() > 0) detail.append(" · ");
+            detail.append("No stored, pending, or permanent codes");
+        } else {
+            if (detail.length() > 0) detail.append(" · ");
+            detail.append(stored.entries.size()).append(" stored, ")
+                  .append(pending.entries.size()).append(" pending, ")
+                  .append(permanent.entries.size()).append(" permanent");
+        }
+        return new MultiEcuScan.ModuleResult(
+                "Engine ECU (OBD-II)", "7E0", source, status, "", detail.toString(), all);
+    }
+
+    private String readObdCodes(BitSet first) throws IOException {
+        String ts = timestamp();
+        publish("Reading OBD-II trouble codes (Mode 03 / 07 / 0A)…");
+        String monitorLine = "";
+        if (first != null && first.get(Parameter.MONITORS.pid)) {
+            try {
+                String monRaw = read(Parameter.MONITORS.query, Parameter.MONITORS.size).get(source);
+                if (monRaw != null) monitorLine = "Engine monitor  " + Parameter.MONITORS.decode(monRaw);
+            } catch (Failure ignored) {
+            }
+        }
+        StoredCodes.Result stored = StoredCodes.decodeMode(query("03"), source, "03");
+        StoredCodes.Result pending = StoredCodes.decodeMode(query("07"), source, "07");
+        StoredCodes.Result permanent = StoredCodes.decodeMode(query("0A"), source, "0A");
+
+        List<EtacsDtc.Entry> all = new ArrayList<>();
+        all.addAll(stored.entries);
+        all.addAll(pending.entries);
+        all.addAll(permanent.entries);
+        lastObdDtcs = Collections.unmodifiableList(all);
+
+        MultiEcuScan.Status status = !stored.ok
+                ? MultiEcuScan.Status.ERROR
+                : (all.isEmpty() ? MultiEcuScan.Status.OK : MultiEcuScan.Status.FAULT);
+        String detail = monitorLine.isEmpty()
+                ? (stored.ok ? "OBD-II Mode 03 / 07 / 0A" : stored.summary)
+                : monitorLine.replace("Engine monitor  ", "");
+        MultiEcuScan.ModuleResult engine = new MultiEcuScan.ModuleResult(
+                "Engine ECU (OBD-II)", "7E0", source, status, "", detail, all);
+        healthReport = new MultiEcuScan.Report(ts, Collections.singletonList(engine));
+
+        StringBuilder report = new StringBuilder("OBD-II trouble codes · ").append(ts);
+        if (!monitorLine.isEmpty()) report.append('\n').append(monitorLine);
+        report.append("\n\n").append(stored.summary);
+        report.append("\n\n").append(pending.summary);
+        report.append("\n\n").append(permanent.summary);
+        publish(report.toString());
+
+        if (!stored.ok) return "Stored codes unavailable.";
+        if (all.isEmpty()) return "Code check complete. No trouble codes reported. Nothing cleared.";
+        return "Code check complete. " + all.size()
+                + (all.size() == 1 ? " trouble code" : " trouble codes") + " found. Nothing cleared.";
+    }
+
+    private String runHealthScan(BitSet first) throws IOException {
+        String ts = timestamp();
+        heading = heading.replace("ECU " + source, "OBD " + source) + "\nMulti-ECU Health Scan · " + ts;
+        publish("Checking engine and road speed…");
+        if (!"7E8".equals(source) || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid))
+            throw new Failure("Expected ASX engine response missing. Health scan skipped.");
+        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source)))
+            throw new Failure("Zero RPM and zero speed required. Health scan skipped.");
+
+        publish("Reading Engine ECU (OBD-II Mode 03 / 07 / 0A)…");
+        MultiEcuScan.ModuleResult engine = queryEngineModule(first);
+        MultiEcuScan scanner = new MultiEcuScan(this::query, this::queryCleanup, this::publish);
+        healthReport = scanner.run(engine, ts);
+        return healthReport.headline() + ". Read-only scan complete.";
     }
 
     private String checkEtacs(BitSet first, Mode mode) throws IOException {
@@ -258,43 +427,110 @@ final class VehicleCheck {
         return "Supported PIDs · " + supported.cardinality() + "\n" + list.toString().trim();
     }
 
+    private static String cardLabel(Parameter p) {
+        switch (p) {
+            case INTAKE_PRESSURE: return "MAP (manifold)";
+            case BAROMETER: return "Barometer";
+            case RAIL: return "Fuel rail";
+            case CATALYST: return "Catalyst / DPF temp";
+            case DISTANCE_MIL: return "Dist. w/ MIL";
+            case TIME_MIL: return "Time w/ MIL";
+            case DISTANCE: return "Dist. since clear";
+            case TIME_CLEAR: return "Time since clear";
+            case WARMUPS: return "Warm-ups";
+            default: return p.label;
+        }
+    }
+
+    private static String cardGroup(Parameter p) {
+        switch (p) {
+            case MODULE: return "Power";
+            case RPM: case COOLANT: case SPEED: case LOAD: case RUNTIME: return "Engine";
+            case INTAKE_PRESSURE: case BAROMETER: case INTAKE_TEMP: case FLOW:
+            case THROTTLE: case RELATIVE: case ACTUATOR: return "Air & Turbo";
+            case RAIL: case EGR: case EGR_ERROR: case CATALYST: return "Fuel & Emissions";
+            default: return "Status";
+        }
+    }
+
     private String readValues(Mode mode) throws IOException {
-        boolean live = mode == Mode.LIVE;
+        boolean live = mode == Mode.LIVE || mode == Mode.LIVE_EXTENDED;
+        boolean extended = mode == Mode.LIVE_EXTENDED;
+        Parameter[] pool = !live ? Parameter.values() : (extended ? LIVE_EXTENDED : LIVE_CORE);
         List<Parameter> selected = new ArrayList<>();
-        for (Parameter p : (live ? LIVE : Parameter.values())) if (supported.get(p.pid)) selected.add(p);
+        for (Parameter p : pool) if (supported.get(p.pid)) selected.add(p);
         if (selected.isEmpty()) {
             publish("No matching parameters advertised.\n" + pidList());
             return "OBD reply confirmed. No matching readings.";
         }
         int sample = 0;
         while (!cancel.cancelled()) {
-            StringBuilder report = new StringBuilder(live ? "Live " + (++sample) : "Snapshot");
-            report.append(" · ").append(timestamp()).append('\n');
+            int currentSample = live ? ++sample : 0;
+            String ts = timestamp();
+            String modeTitle = !live ? "Snapshot" : (extended ? "Live Extended " + currentSample : "Live " + currentSample);
+            StringBuilder report = new StringBuilder(modeTitle).append(" · ").append(ts).append('\n');
+            List<TelemetryItem> items = new ArrayList<>();
+
             String volts = query("ATRV");
             boolean valid = Probe.VOLTS.matcher(volts).matches();
             report.append("Adapter voltage  ").append(valid ? volts : "Unavailable").append('\n');
-            boolean warn = false;
+            boolean adapterWarn = false;
             if (valid) {
                 double v = Double.parseDouble(volts.substring(0, volts.length() - 1).trim());
-                warn = v < 12 || v > 15;
+                adapterWarn = v < 12 || v > 15;
             }
-            if (!supported.get(Parameter.MODULE.pid)) report.append("ECU voltage  Unavailable\n");
+            boolean warn = adapterWarn;
+            items.add(new TelemetryItem("Adapter voltage", valid ? volts : "Unavailable", "Power", adapterWarn));
+
+            if (!supported.get(Parameter.MODULE.pid)) {
+                report.append("ECU voltage  Unavailable\n");
+                items.add(new TelemetryItem("ECU voltage", "Unavailable", "Power", false));
+            }
             int received = 0;
+            Integer mapKpa = null;
+            Integer baroKpa = null;
+            boolean boostAdded = false;
+
             for (Parameter p : selected) {
                 String raw = read(p.query, p.size).get(source);
+                boolean itemWarn = false;
+                String decoded = raw == null ? "No data" : p.decode(raw);
                 if (raw != null) {
                     received++;
+                    int rawVal = (int) Long.parseLong(raw, 16);
                     if (p == Parameter.MODULE) {
-                        int mv = Integer.parseInt(raw, 16);
-                        warn |= mv < 12000 || mv > 15000;
+                        itemWarn = rawVal < 12000 || rawVal > 15000;
+                        warn |= itemWarn;
+                    } else if (p == Parameter.COOLANT) {
+                        itemWarn = (rawVal - 40) >= 105;
+                    } else if (p == Parameter.MONITORS) {
+                        itemWarn = ((rawVal >>> 24) & 128) != 0;
+                    } else if (p == Parameter.INTAKE_PRESSURE) {
+                        mapKpa = rawVal;
+                    } else if (p == Parameter.BAROMETER) {
+                        baroKpa = rawVal;
                     }
                 }
-                report.append(p.label).append("  ").append(raw == null ? "No data" : p.decode(raw)).append('\n');
-                if (!live) publish(report.toString().trim());
+                report.append(p.label).append("  ").append(decoded).append('\n');
+                items.add(new TelemetryItem(cardLabel(p), decoded, cardGroup(p), itemWarn));
+
+                if (!boostAdded && mapKpa != null && baroKpa != null) {
+                    boostAdded = true;
+                    String boostText = formatBoost(mapKpa - baroKpa);
+                    report.append("Boost (gauge)  ").append(boostText).append('\n');
+                    items.add(new TelemetryItem("Boost (gauge)", boostText, "Air & Turbo", false));
+                }
+
+                if (!live) {
+                    publish(report.toString().trim());
+                    emitTelemetry(new TelemetryFrame(0, ts, false, false, warn, items));
+                }
             }
             if (warn) report.append("Voltage outside 12–15 V. Verify with a meter.\n");
             if (!live) report.append('\n').append(pidList());
             publish(report.toString().trim());
+            emitTelemetry(new TelemetryFrame(currentSample, ts, live, extended, warn, items));
+
             if (!live || received == 0)
                 return "OBD reply confirmed. " + received + " of " + selected.size() + " readings received."
                     + (partial || received < selected.size() || !valid ? " Partial results." : "");
@@ -303,5 +539,11 @@ final class VehicleCheck {
             catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
         }
         return live ? "Live stopped." : "Check cancelled.";
+    }
+
+    private void emitTelemetry(TelemetryFrame frame) {
+        lastTelemetry = frame;
+        TelemetryListener listener = telemetryListener;
+        if (listener != null) listener.onFrame(frame);
     }
 }

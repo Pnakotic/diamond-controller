@@ -20,7 +20,8 @@ final class IsoTp {
             if (frame.startsWith("SEARCHING...")) frame = frame.substring(12);
             if (frame.isEmpty()) continue;
             if (frame.equals("NODATA") && expected == 0) return null;
-            String header = request.equals("03") ? "7E[89A-F]" : source;
+            boolean obdDtc = request.equals("03") || request.equals("07") || request.equals("0A");
+            String header = obdDtc ? "7E[89A-F]" : source;
             if (!frame.matches(header + "[0-9A-F]+")) throw new IllegalArgumentException();
             if (!frame.startsWith(source)) continue;
             String hex = frame.substring(3);

@@ -546,6 +546,197 @@ public final class VehicleTest {
                 && backupEvents.get(1).equals("8637A644:VARIANT:" + VARIANT_DATA + ":JMBXNGA2WCZ000001") : backupEvents;
         assert sinkReport.toString().contains("Auto-backup saved · Downloads/DiamondController/auto-8637A644.kon") : sinkReport;
 
-        System.out.println("All Phase 1, Phase 2 & v1.1.1 audit/backup checks passed");
+        // 19. v1.2.0 Deeper Diagnostics tests
+        // 19a. DtcCatalog exact lookups, coding-related advisories, and SAE J2012 fallback
+        assert DtcCatalog.isKnown("B222C") && DtcCatalog.isCodingRelated("B222C");
+        assert DtcCatalog.isKnown("U1417") && DtcCatalog.isCodingRelated("U1417");
+        assert DtcCatalog.isKnown("P2002") && !DtcCatalog.isCodingRelated("P2002");
+        assert DtcCatalog.describe("P2002").toLowerCase(Locale.ROOT).contains("dpf");
+        assert !DtcCatalog.isKnown("P0999") && DtcCatalog.describe("P0999").contains("Transmission");
+        assert !DtcCatalog.isKnown("U1199") && DtcCatalog.describe("U1199").contains("CAN timeout");
+        assert !DtcCatalog.isKnown("B2999") && DtcCatalog.describe("B2999").contains("Body");
+        assert !DtcCatalog.isKnown("C1999") && DtcCatalog.describe("C1999").contains("Chassis");
+
+        // 19b. Enriched KWP2000 & UDS EtacsDtc decoding
+        EtacsDtc.Result codingDtcs = EtacsDtc.decodePayload("5803A22C80D41780000000", "ETACS");
+        assert codingDtcs.ok && codingDtcs.entries.size() == 2 : codingDtcs.summary;
+        assert codingDtcs.entries.get(0).codingRelated && codingDtcs.entries.get(1).code.equals("U1417")
+                && codingDtcs.entries.get(1).codingRelated;
+        assert codingDtcs.summary.contains("[coding]") && codingDtcs.summary.contains("Variant compatibility") : codingDtcs.summary;
+
+        EtacsDtc.Result udsOk = EtacsDtc.decodeUdsPayload("5902FF521C0001C100000400000000", "ABS / ASC");
+        assert udsOk.ok && udsOk.entries.size() == 2 : udsOk.summary;
+        assert udsOk.entries.get(0).code.equals("C121C") && udsOk.entries.get(0).active
+                && udsOk.entries.get(0).stateLabel.equals("active");
+        assert udsOk.entries.get(1).code.equals("U0100") && !udsOk.entries.get(1).active
+                && udsOk.entries.get(1).stateLabel.equals("pending");
+        assert !EtacsDtc.decodeUdsPayload("7F1911", "ABS / ASC").ok;
+        assert !EtacsDtc.decodeUdsPayload("5902FF1234", "ABS / ASC").ok;
+
+        // 19c. StoredCodes Mode 03 / 07 / 0A decoding & graceful optional handling
+        StoredCodes.Result m03 = StoredCodes.decodeMode("7E80443010401", "7E8", "03");
+        assert m03.ok && m03.entries.size() == 1 && m03.entries.get(0).code.equals("P0401")
+                && m03.entries.get(0).stateLabel.equals("stored")
+                && m03.summary.toLowerCase(Locale.ROOT).contains("egr") : m03.summary;
+        StoredCodes.Result m07 = StoredCodes.decodeMode("7E80447012002", "7E8", "07");
+        assert m07.ok && m07.entries.size() == 1 && m07.entries.get(0).code.equals("P2002")
+                && m07.entries.get(0).stateLabel.equals("pending") : m07.summary;
+        StoredCodes.Result m0aNoData = StoredCodes.decodeMode("NO DATA", "7E8", "0A");
+        assert m0aNoData.ok && m0aNoData.unsupported && m0aNoData.entries.isEmpty();
+        StoredCodes.Result m0aPerm = StoredCodes.decodeMode("7E8044A010133", "7E8", "0A");
+        assert m0aPerm.ok && !m0aPerm.unsupported && m0aPerm.entries.size() == 1
+                && m0aPerm.entries.get(0).stateLabel.equals("permanent");
+
+        // 19d. Mode.CODES end-to-end (0101 monitor + 03 + 07 + 0A)
+        String initWithMon = INIT.replace("00180000", "80180000"); // PID 01 + 0C + 0D supported
+        String codesInput = initWithMon
+                + "7E806410181080000>" // 0101: MIL on, 1 stored code, compression ignition
+                + "7E80443010401>"     // Mode 03: P0401
+                + "7E80447012002>"     // Mode 07: P2002 pending
+                + "NO DATA>"           // Mode 0A: unsupported/empty
+                + "OK>";               // ATD
+        ByteArrayOutputStream codesOut = new ByteArrayOutputStream();
+        StringBuilder codesRep = new StringBuilder();
+        VehicleCheck codesCheck = new VehicleCheck(
+                new ByteArrayInputStream(codesInput.getBytes(StandardCharsets.US_ASCII)),
+                codesOut, text -> { codesRep.setLength(0); codesRep.append(text); }, () -> false);
+        String codesSummary = codesCheck.run(Mode.CODES);
+        assert codesSummary.contains("2 trouble codes found") : codesSummary;
+        assert codesCheck.lastObdDtcs().size() == 2;
+        assert codesCheck.lastHealthReport() != null && codesCheck.lastHealthReport().totalDtcs == 2;
+        assert codesRep.toString().contains("P0401") && codesRep.toString().contains("P2002")
+                && codesRep.toString().contains("MIL on") : codesRep;
+
+        // 19e. Mode.HEALTH_SCAN stationary gate blocks non-zero RPM / speed
+        for (String bad : new String[]{PARK.replace("0C0000", "0C0001"), PARK.replace("0D00>", "0D01>")}) {
+            VehicleTest blockedHealth = new VehicleTest(Mode.HEALTH_SCAN, bad + "OK>");
+            assert blockedHealth.summary.contains("Zero RPM and zero speed required") : blockedHealth.summary;
+            assert !blockedHealth.commands.contains("ATSH620");
+        }
+
+        // 19f. Mode.HEALTH_SCAN full read-only multi-ECU run:
+        // Engine clean + ETACS (1 coding DTC U1417) + Meter fallback (6A0 silent -> 782/783 replies)
+        // + ABS/ASC (7F1811 -> UDS 1902FF fallback with C121C) + 7 absent modules
+        String meterId = "5A8704820001FF17013A020338313030423336312020"; // 8100B361
+        String absId = "5A8704820001FF17013A020334363730413537392020";   // 4670A579
+        String cfgOk = repeatOk(7); // ATSH, ATCRA, ATCFC1, ATFCSH, ATFCSD, ATFCSM1, ATST32
+        StringBuilder healthIn = new StringBuilder();
+        healthIn.append(PARK.replace("00180000", "80180000")); // 0100 + 010C=0 + 010D=0
+        healthIn.append("7E806410100080000>");                 // 0101 MIL off
+        healthIn.append("7E8024300>7E8024700>NO DATA>");       // 03 clean, 07 clean, 0A no data
+        healthIn.append("OK>");                                // ATAL
+        // 1. ETACS (620 -> 504): responds with 1 coding DTC U1417
+        healthIn.append(cfgOk)
+                .append(singleFrameFor("504", "5092")).append(">")
+                .append("OK>") // ATSTFF
+                .append(framesFor("504", ID)).append(">")
+                .append(singleFrameFor("504", "5801D41780")).append(">")
+                .append(singleFrameFor("504", "5081")).append(">");
+        // 2. Combination Meter: primary 6A0->514 NO DATA, alt 782->783 responds clean
+        healthIn.append(cfgOk).append("NO DATA>")
+                .append(cfgOk)
+                .append(singleFrameFor("783", "5092")).append(">")
+                .append("OK>") // ATSTFF
+                .append(framesFor("783", meterId)).append(">")
+                .append(singleFrameFor("783", "5800")).append(">")
+                .append(singleFrameFor("783", "5081")).append(">");
+        // 3. ABS / ASC (784 -> 785): KWP 1800FF00 -> 7F1811, UDS 1902FF -> C121C active
+        healthIn.append(cfgOk)
+                .append(singleFrameFor("785", "5092")).append(">")
+                .append("OK>") // ATSTFF
+                .append(framesFor("785", absId)).append(">")
+                .append(singleFrameFor("785", "7F1811")).append(">")
+                .append(singleFrameFor("785", "5902FF521C0001")).append(">")
+                .append(singleFrameFor("785", "5081")).append(">");
+        // 4..10. Remaining 7 modules: NO DATA
+        for (int m = 3; m < MultiEcuScan.MODULES.size(); m++) {
+            healthIn.append(cfgOk).append("NO DATA>");
+        }
+        healthIn.append("OK>"); // final ATD
+
+        ByteArrayOutputStream healthOut = new ByteArrayOutputStream();
+        VehicleCheck healthCheck = new VehicleCheck(
+                new ByteArrayInputStream(healthIn.toString().getBytes(StandardCharsets.US_ASCII)),
+                healthOut, text -> {}, () -> false);
+        String healthSummary = healthCheck.run(Mode.HEALTH_SCAN);
+        String healthCmds = new String(healthOut.toByteArray(), StandardCharsets.US_ASCII);
+        MultiEcuScan.Report hr = healthCheck.lastHealthReport();
+        assert hr != null : healthSummary;
+        assert hr.respondedCount == 4 : "Expected 4 responding ECUs, got " + hr.respondedCount + "\n" + hr.text;
+        assert hr.totalDtcs == 2 : "Expected 2 total DTCs, got " + hr.totalDtcs + "\n" + hr.text;
+        assert hr.hasCodingDtcs : hr.text;
+        assert hr.modules.get(1).partNumber.equals("8637A644") : hr.modules.get(1).partNumber;
+        assert hr.modules.get(2).partNumber.equals("8100B361") && hr.modules.get(2).txId.equals("782") : hr.modules.get(2).partNumber;
+        assert hr.modules.get(3).partNumber.equals("4670A579") && hr.modules.get(3).dtcs.get(0).code.equals("C121C");
+        assert healthSummary.contains("4 ECUs responded · 2 trouble codes") : healthSummary;
+        assert healthCmds.contains("ATST32\r") && healthCmds.contains("1902FF\r") && healthCmds.endsWith("ATD\r");
+        // Strictly read-only: zero write/clear/reboot/DTC-disable commands ever sent
+        assert !healthCmds.contains("3BB0") && !healthCmds.contains("3BB2")
+                && !healthCmds.contains("14FF00") && !healthCmds.contains("1101") && !healthCmds.contains("8502");
+
+        // 19g. Snapshot & Live Extended TelemetryFrame + computed Boost (MAP - Baro) + warning flags
+        // Page 0100: PIDs 05 (Coolant), 0B (MAP), 0C (RPM), 0D (Speed), 20 (next page) -> 0x08380001
+        // Page 0120: PID 33 (Baro, bit 19 of page 2 -> 1<<(32-19) = 0x00002000) -> 0x00002000
+        String boostInit = "ELM327 v1.5>OBDII>AUTO>11.8V>OK>OK>OK>OK>OK>OK>6>"
+                + "7E806410008380001>"
+                + "7E806412000002000>";
+        String boostReadings = "11.8V>" // ATRV (< 12V -> warn)
+                + "7E804410C0D4B>"      // RPM 850.75
+                + "7E803410596>"        // Coolant 0x96 = 150 - 40 = 110 °C (>= 105 °C -> warn)
+                + "7E803410D00>"        // Speed 0 km/h
+                + "7E803410B78>"        // MAP 0x78 = 120 kPa
+                + "7E803413365>"        // Baro 0x65 = 101 kPa -> Boost = +19 kPa (+0.19 bar)
+                + "OK>";                // ATD
+        List<VehicleCheck.TelemetryFrame> framesSeen = new ArrayList<>();
+        StringBuilder boostReport = new StringBuilder();
+        VehicleCheck boostCheck = new VehicleCheck(
+                new ByteArrayInputStream((boostInit + boostReadings).getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> { boostReport.setLength(0); boostReport.append(text); }, () -> false);
+        boostCheck.setTelemetryListener(framesSeen::add);
+        String boostSummary = boostCheck.run(Mode.SNAPSHOT);
+        assert boostSummary.contains("5 of 5") : boostSummary;
+        assert boostReport.toString().contains("Boost (gauge)  +19 kPa (+0.19 bar)") : boostReport;
+        VehicleCheck.TelemetryFrame tf = boostCheck.lastTelemetry();
+        assert tf != null && !framesSeen.isEmpty() && tf.voltageWarn;
+        boolean foundBoost = false, foundCoolantWarn = false;
+        for (VehicleCheck.TelemetryItem item : tf.items) {
+            if (item.label.equals("Boost (gauge)") && item.value.equals("+19 kPa (+0.19 bar)")) foundBoost = true;
+            if (item.label.equals("Coolant") && item.warn) foundCoolantWarn = true;
+        }
+        assert foundBoost : "Boost card missing from TelemetryFrame";
+        assert foundCoolantWarn : "Coolant overheat warning missing from TelemetryFrame";
+
+        // Live Extended single sample cancelled cleanly after 1st frame
+        final boolean[] stopLive = {false};
+        List<VehicleCheck.TelemetryFrame> liveFrames = new ArrayList<>();
+        VehicleCheck liveExt = new VehicleCheck(
+                new ByteArrayInputStream((boostInit + boostReadings).getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> stopLive[0]);
+        liveExt.setTelemetryListener(f -> {
+            liveFrames.add(f);
+            stopLive[0] = true;
+        });
+        String liveSummary = liveExt.run(Mode.LIVE_EXTENDED);
+        assert liveSummary.equals("Live stopped.") : liveSummary;
+        assert liveFrames.size() == 1 && liveFrames.get(0).live && liveFrames.get(0).extended
+                && liveFrames.get(0).sampleNumber == 1;
+
+        System.out.println("All Phase 1, Phase 2, v1.1.1 & v1.2.0 diagnostic checks passed");
+    }
+
+    private static String singleFrameFor(String rxId, String payload) {
+        return String.format(Locale.ROOT, "%s%02X%s", rxId, payload.length() / 2, payload);
+    }
+
+    private static String framesFor(String rxId, String payload) {
+        if (payload.length() / 2 <= 7) return singleFrameFor(rxId, payload);
+        StringBuilder s = new StringBuilder(String.format(Locale.ROOT, "%s1%03X", rxId, payload.length() / 2));
+        s.append(payload, 0, 12);
+        int sequence = 1;
+        for (int i = 12; i < payload.length(); i += 14) {
+            s.append(String.format(Locale.ROOT, "\r%s2%X", rxId, sequence++ % 16))
+             .append(payload, i, Math.min(i + 14, payload.length()));
+        }
+        return s.toString();
     }
 }

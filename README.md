@@ -10,9 +10,9 @@ Verified end-to-end on a 2012 EUR LHD 4WD 1.8L DI-DC 6MT Mitsubishi ASX (`8637A6
 
 ## Download & Requirements
 
-Download the latest CI-built APK and SHA-256 checksum from **[Releases (`v1.1.1`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
+Download the latest CI-built APK and SHA-256 checksum from **[Releases (`v1.2.0`)](https://github.com/Pnakotic/diamond-controller/releases/latest)**, or build from source in seconds with `./android/build.sh`.
 
-- **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, ~82 KB native Java APK).
+- **Android**: Android 6.0+ (`minSdk 23`, `targetSdk 35`, lightweight zero-dependency native Java APK).
 - **Adapter**: Paired **Bluetooth Classic (SPP)** ELM327 v1.5 adapter supporting ISO 15765-4 CAN 11-bit / 500 kbit/s (`ATTP6`). *(BLE-only adapters are not supported.)*
 - **Vehicle state**: Parked safely, parking brake ON, **ignition ON**, **engine OFF** (`0 RPM`, `0 km/h`), and battery voltage between **11.5 V and 15.5 V**.
 
@@ -41,7 +41,11 @@ Unsupported ETACS part numbers can still be identified (`Identify ETACS`) and ch
 - **Standard `.kon` & `.cuf` Backups + Offline Mode**:
   - Exports and imports standard 1,233-byte UTF-8 BOM Mitsubishi `.kon` (Variant) and `.cuf` (Custom) files with CRC-16/X25 (`0x8408`) verification, interoperable with MMCodingWriter / MUT Coding Mitsubishi.
   - Inspect, edit, and compare saved `.kon`, `.cuf`, and `.txt` reports completely **offline** without Bluetooth.
-- **Engine OBD-II & DTC Tools**: Adapter verification (`Check adapter only`), 26-PID engine snapshot, sequential live data, Mode `03` stored emissions codes, and ETACS DTC read/clear (`18 00 FF 00` / `14 FF 00`).
+- **Deeper Diagnostics (`v1.2.0`, strictly read-only)**:
+  - **Multi-ECU Health Scan**: Stationary read-only scan across Engine OBD-II (`7E0 → 7E8`) plus up to 10 verified Mitsubishi ASX / GS-platform CAN modules (ETACS, Combination Meter, ABS/ASC, 4WD/AWC, KOS/WCM/Immo, EPS, OSS, AS&G, SAS, Transmission) with fast probing (`ATST32`), part-number read (`1A 87` / `22 F1 87`), KWP2000 `18 00 FF 00` + UDS `19 02 FF` fallback, and guaranteed session close (`10 81` / `10 01`).
+  - **Offline Mitsubishi & OBD-II DTC Descriptions**: Built-in `DtcCatalog` translates ETACS (`B1xxx`/`B2xxx`), CAN (`U0xxx`/`U1xxx`), chassis/ABS/4WD/EPS (`C1xxx`/`C2xxx`), and OBD-II / 1.8L DI-DC diesel (`P0xxx`/`P1xxx`/`P2xxx`) codes into plain English, highlights `[coding]`-related faults (`B222C`, `U1415`–`U1419`), and falls back to SAE J2012 subsystem decoding for unlisted codes.
+  - **OBD-II Mode `03` / `07` / `0A` + Monitor Status**: Reads Stored, Pending, and Permanent emissions trouble codes alongside `01 01` MIL/monitor status without clearing anything.
+  - **Card-Based Live & Snapshot Sensor Dashboard**: Displays live readings and 26-PID snapshots in a 2-column sensor card grid with **Core (4 PIDs · fast)** and **Extended Engine / Diesel (11 PIDs + computed Boost gauge `MAP - Baro`)** presets, voltage/coolant warning highlights, and a one-tap **Show raw log** toggle.
 
 ---
 
