@@ -52,12 +52,15 @@ byId('decode').onclick = () => {
 };
 byId('compare').onclick = () => {
   try {
-    const raw = Etacs.compare(byId('before').value, byId('after').value);
+    const beforeText = byId('before').value;
+    const afterText = byId('after').value;
+    const raw = Etacs.compare(beforeText, afterText);
     if (!raw.length) {
-      result.textContent = 'All 25 bytes match. No change observed.';
+      const byteCount = Etacs.parse(beforeText).length;
+      result.textContent = 'All ' + byteCount + ' bytes match. No change observed.';
       return;
     }
-    const decoded = Etacs.compareDecoded(byId('before').value, byId('after').value);
+    const decoded = Etacs.compareDecoded(beforeText, afterText);
     const parts = [];
     if (decoded.length) {
       parts.push('Decoded setting changes (' + decoded.length + '):\n' + decoded.map(d =>

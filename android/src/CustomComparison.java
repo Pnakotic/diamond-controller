@@ -30,7 +30,8 @@ final class CustomComparison {
             "1A9C  504 · 5A9C0104820013FF3A020338363337413634342D42\n" +
             "?21B2  504 · 61B2 · 25 bytes\n" +
             "21B2  504 · 61B2 · matched$");
-    private static final Pattern FLEX_PART = Pattern.compile("(?m)^ETACS profile matched · (8637[A-Z][0-9]{3})$");
+    private static final Pattern FLEX_PART = Pattern.compile(
+            "(?m)^(?:ETACS profile matched|ETACS part|ETACS candidate|ETACS unsupported) · (8637[A-Z][0-9]{3})$");
     private static final Pattern FLEX_SW = Pattern.compile("(?m)^Software part · (8637[A-Z][0-9]{3}(?:-[A-Z0-9]+)?)$");
     private static final Pattern FLEX_DIAG = Pattern.compile("(?m)^Diagnostic version · ([0-9]{1,5})$");
     private static final Pattern FLEX_VARIANT = Pattern.compile("(?m)^Variant data · [0-9]+ bytes[^\n]*\n([0-9A-F]{80,256})$");
@@ -79,6 +80,7 @@ final class CustomComparison {
 
     /**
      * Loads a saved .kon (Variant), .cuf (Custom), or Diamond Controller text report into an offline Capture.
+     * Preserves integrity status and original module identity without fabricating a default part number.
      */
     static Etacs.Capture loadSavedFile(byte[] rawBytes, String fileName) {
         if (rawBytes == null || rawBytes.length == 0) {
@@ -89,9 +91,11 @@ final class CustomComparison {
             CodingFile.Record rec = CodingFile.decode(rawBytes);
             boolean isVariant = lower.endsWith(".kon")
                     || (!lower.endsWith(".cuf") && rec.coding.length >= EtacsCatalog.MIN_VARIANT_BYTES);
+            boolean integrityOk = rec.crcValid && rec.copiesMatch;
             String note = "Loaded " + (isVariant ? "Variant (.kon)" : "Custom (.cuf)")
                     + (rec.crcValid ? " · CRC OK" : " · CRC mismatch (" + rec.declaredCrc + " vs " + rec.computedCrc + ")")
-                    + (rec.copiesMatch ? "" : " · primary/backup copies differ");
+                    + (rec.copiesMatch ? "" : " · primary/backup copies differ")
+                    + (integrityOk ? "" : " · inspection only");
             return new Etacs.Capture(
                     rec.part,
                     "",
@@ -101,10 +105,12 @@ final class CustomComparison {
                     null,
                     isVariant ? null : rec.coding,
                     null,
-                    note);
+                    note,
+                    integrityOk,
+                    false);
         }
         String text = new String(rawBytes, StandardCharsets.UTF_8).replace("\r\n", "\n");
-        String part = matchGroup(FLEX_PART, text);
+        String part = resolveUniquePart(text);
         String sw = matchGroup(FLEX_SW, text);
         String diagStr = matchGroup(FLEX_DIAG, text);
         int diag = diagStr.isEmpty() ? -1 : Integer.parseInt(diagStr);
@@ -115,7 +121,7 @@ final class CustomComparison {
             throw new IllegalArgumentException("File is neither a valid .kon/.cuf backup nor an ETACS report.");
         }
         return new Etacs.Capture(
-                part.isEmpty() ? "8637A644" : part,
+                part,
                 sw,
                 diag,
                 "",
@@ -123,7 +129,29 @@ final class CustomComparison {
                 trailerHex.isEmpty() ? null : EtacsCatalog.parseHex(trailerHex),
                 cusHex.isEmpty() ? null : EtacsCatalog.parseHex(cusHex),
                 null,
-                "Loaded text report");
+                part.isEmpty() ? "Loaded text report (unknown ETACS part)" : "Loaded text report",
+                true,
+                false);
+    }
+
+    /**
+     * Extracts a single unambiguous ETACS part from a report. Returns "" if absent or conflicting.
+     */
+    private static String resolveUniquePart(String text) {
+        String found = "";
+        Matcher m = FLEX_PART.matcher(text);
+        while (m.find()) {
+            String candidate = m.group(1).toUpperCase(Locale.ROOT);
+            if (found.isEmpty()) found = candidate;
+            else if (!found.equals(candidate)) return "";
+        }
+        String sw = matchGroup(FLEX_SW, text);
+        if (!sw.isEmpty()) {
+            String swBase = sw.substring(0, 8).toUpperCase(Locale.ROOT);
+            if (found.isEmpty()) found = swBase;
+            else if (!found.equals(swBase)) return "";
+        }
+        return found;
     }
 
     private static String matchGroup(Pattern p, String text) {

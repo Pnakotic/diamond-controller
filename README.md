@@ -38,9 +38,9 @@ Unsupported ETACS part numbers can still be identified (`Identify ETACS`) and ch
   - Highlights `GEN2` hardware/module advisories inline before you stage a change.
 - **Safe Custom (`3B B2`) & Variant (`3B B0`) Writes**:
   - Manual 8-byte ISO-TP multi-frame TX over ELM327 (with `ATCAF1` fallback on Custom and `7F xx 78` ResponsePending / `3E 02` handling).
-  - Variant writes pause CAN DTC storage (`85 02`), unlock KWP2000 SecurityAccess (`27 01`/`27 02`), preserve the live 4-byte trailer, re-enable DTC storage in `finally`, reboot ETACS (`11 01`), verify post-reboot read-back, and prompt to restore your `.cuf` Custom backup afterward.
+  - Variant writes pause CAN DTC storage (`85 02`), unlock KWP2000 SecurityAccess (`27 01`/`27 02`), preserve the live 4-byte trailer, re-enable DTC storage with cleanup retry, verify ETACS reboot (`11 01`) and post-reboot read-back, and prompt to restore your `.cuf` Custom backup afterward.
 - **Standard `.kon` & `.cuf` Backups, Backup Library & Offline Mode**:
-  - Exports and imports standard 1,233-byte UTF-8 BOM Mitsubishi `.kon` (Variant) and `.cuf` (Custom) files with CRC-16/X25 (`0x8408`) verification, interoperable with MMCodingWriter / MUT Coding Mitsubishi.
+  - Exports and imports standard 1,233-byte UTF-8 BOM Mitsubishi `.kon` (Variant) and `.cuf` (Custom) files with CRC-16/X25 (`0x8408`) verification, interoperable with MMCodingWriter / MUT Coding Mitsubishi (damaged or unknown-part files are strictly inspection-only).
   - Built-in **Backup Library** automatically indexes saved and pre-write `.kon`/`.cuf` vehicle profiles (part number, masked VIN, timestamp, CRC status) for one-tap offline inspect, diff against your current capture, or restore.
 - **Deeper Diagnostics (`v1.2.0`, strictly read-only)**:
   - **Multi-ECU Health Scan**: Stationary read-only scan across Engine OBD-II (`7E0 → 7E8`) plus up to 10 verified Mitsubishi ASX / GS-platform CAN modules (ETACS, Combination Meter, ABS/ASC, 4WD/AWC, KOS/WCM/Immo, EPS, OSS, AS&G, SAS, Transmission) with fast probing (`ATST32`), part-number read (`1A 87` / `22 F1 87`), KWP2000 `18 00 FF 00` + UDS `19 02 FF` fallback, and guaranteed session close (`10 81` / `10 01`).
@@ -58,14 +58,14 @@ Every write path is guarded by multiple independent checks (verified by virtual-
 | Safeguard | How it protects your vehicle |
 | --- | --- |
 | **Stationary & voltage gate** | Blocks all writes if engine `RPM != 0`, speed `!= 0`, ECU `7E8` missing, or battery `< 11.5 V` / `> 15.5 V`. |
-| **Mandatory backup gate** | Requires exporting an **unedited original** `.cuf` before Custom writes and **both original `.kon` and `.cuf`** before Variant writes, and automatically saves the live pre-write ECU coding to **`Downloads/DiamondController/`** (Android 10+; `Android/data/.../files/backups/` on Android 6–9) before every write or restore. |
-| **Live identity & length check** | Re-reads `1A 87` and `21 B2`/`21 B0` immediately before writing; aborts on any part or payload-length mismatch. |
-| **Validated framing & echo control** | Disables adapter echo (`ATE0`), strips echoed frames, and verifies `OK` on `ATCAF0`/`ATR0`/`ATSH*`/`ATCRA*` before transmitting raw segmented ISO-TP write frames. |
+| **Fail-closed pre-write backups** | Requires exporting an **unedited original** `.cuf` before Custom writes and **both original `.kon` and `.cuf`** before Variant writes; automatically reads and saves the connected ECU's live coding (both live Variant **and** live Custom before Variant writes) to **`Downloads/DiamondController/`** (Android 10+; `Android/data/.../files/backups/` on Android 6–9) and **aborts before writing** if backup storage fails. |
+| **Strict identity & baseline drift check** | Requires a verified, supported part number (never wildcards or fabricates a default part), re-reads `1A 87` and `21 B2`/`21 B0` immediately before writing, and aborts staged edits if live ECU bytes drifted since your reviewed read. |
+| **Validated framing & recovery** | Disables adapter echo (`ATE0`), strips echoed frames, verifies `OK` on `ATCAF0`/`ATR0`/`ATSH*`/`ATCRA*` before transmitting, and refuses fallback retries if `ATCAF1`/`ATR1` recovery fails. |
 | **Trailer preservation** | Slices and re-attaches the live 4-byte ETACS trailer untouched on every Variant (`3B B0`) write. |
-| **Staged diff confirmation** | Displays every modified setting (`Old → New`), raw byte changes, CRC-16, and `GEN2` warnings before transmitting. |
-| **Rotation-safe & write-cancel guard** | Keeps active sessions alive across screen rotation, confirms before force-cancelling a write, and redacts `27 02` SecurityAccess keys from error reports. |
-| **Guaranteed DTC re-enable** | Variant write DTC suppression (`85 02 FF 00 02`) is paired with cleanup-channel re-enable (`85 02 FF 00 01`) in a `finally` block. |
-| **Read-back verification & restore** | Verifies written bytes via live read-back and validates CRC-16, dual-copy integrity, and backup part number on every `.kon`/`.cuf` restore. |
+| **Staged diff confirmation & offline guard** | Displays every modified setting (`Old → New`), raw byte changes, CRC-16, and `GEN2` warnings before transmitting; damaged files are inspection-only and offline files cannot bypass live baseline / backup gates. |
+| **Background-safe writes & cancel guard** | Decouples active writes and DTC cleanup from Activity backgrounding/rotation, confirms before force-cancelling a write, and redacts `27 02` SecurityAccess keys from error reports. |
+| **Verified DTC re-enable & reboot** | Skips `85 02` on unconfirmed CAN routes, retries failed DTC storage re-enable on the cleanup channel (warning loudly if unresolved), and checks explicit `11 01` reboot rejection (`7F 11 xx`) and reconnect before claiming reboot. |
+| **Honest read-back verification** | Marks writes successful only when live read-back matches target bytes, never substitutes staged bytes as live state, invalidates uncertain baselines, and preserves pending edits in the other coding bank. |
 
 ---
 

@@ -51,10 +51,18 @@ final class VehicleCheck {
     static final class WriteRequest {
         final String expectedPart;
         final byte[] targetData;
+        final byte[] expectedBaseline;
+        final boolean fullRestore;
 
         WriteRequest(String expectedPart, byte[] targetData) {
-            this.expectedPart = expectedPart == null ? "" : expectedPart;
+            this(expectedPart, targetData, null, true);
+        }
+
+        WriteRequest(String expectedPart, byte[] targetData, byte[] expectedBaseline, boolean fullRestore) {
+            this.expectedPart = expectedPart == null ? "" : expectedPart.trim().toUpperCase(Locale.ROOT);
             this.targetData = targetData == null ? new byte[0] : Arrays.copyOf(targetData, targetData.length);
+            this.expectedBaseline = expectedBaseline == null ? null : Arrays.copyOf(expectedBaseline, expectedBaseline.length);
+            this.fullRestore = fullRestore;
         }
     }
 
@@ -164,7 +172,7 @@ final class VehicleCheck {
         return -1;
     }
 
-    private static boolean isWriteMode(Mode mode) {
+    static boolean isWriteMode(Mode mode) {
         return mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT || mode == Mode.CLEAR_ETACS_DTCS;
     }
 
@@ -396,11 +404,13 @@ final class VehicleCheck {
             summary = etacs.runFull();
         } else if (mode == Mode.WRITE_CUSTOM) {
             if (writeRequest == null) throw new Failure("No Custom coding staged.");
-            writeOutcome = etacs.writeCustom(writeRequest.expectedPart, writeRequest.targetData);
+            writeOutcome = etacs.writeCustom(writeRequest.expectedPart, writeRequest.targetData,
+                    writeRequest.expectedBaseline, writeRequest.fullRestore);
             summary = writeOutcome.summary;
         } else if (mode == Mode.WRITE_VARIANT) {
             if (writeRequest == null) throw new Failure("No Variant coding staged.");
-            writeOutcome = etacs.writeVariant(writeRequest.expectedPart, writeRequest.targetData);
+            writeOutcome = etacs.writeVariant(writeRequest.expectedPart, writeRequest.targetData,
+                    writeRequest.expectedBaseline, writeRequest.fullRestore);
             summary = writeOutcome.summary;
         } else if (mode == Mode.CLEAR_ETACS_DTCS) {
             summary = etacs.clearDtcs();
