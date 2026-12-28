@@ -115,6 +115,7 @@ final class MultiEcuScan {
         final boolean hasCodingDtcs;
         final boolean interrupted;
         final String interruptedReason;
+        final String partialCoverageNote;
         final boolean incomplete;
         final String text;
 
@@ -134,12 +135,17 @@ final class MultiEcuScan {
             int total = 0;
             boolean coding = false;
             boolean anyPartial = false;
+            List<String> partialNotes = new ArrayList<>();
             for (ModuleResult m : this.modules) {
                 if (m.responded()) responded++;
                 if (m.status == Status.FAULT) faultMods++;
                 if (m.status == Status.SETUP_ERROR) unscanned++;
                 if (m.status == Status.ERROR) errors++;
-                if (m.partialCoverage) anyPartial = true;
+                if (m.partialCoverage) {
+                    anyPartial = true;
+                    String note = describePartialModes(m.modeCoverage);
+                    if (!note.isEmpty()) partialNotes.add(note);
+                }
                 total += m.dtcs.size();
                 if (m.hasCodingDtcs()) coding = true;
             }
@@ -149,9 +155,10 @@ final class MultiEcuScan {
             this.errorCount = errors;
             this.totalDtcs = total;
             this.hasCodingDtcs = coding;
+            this.partialCoverageNote = joinCommaList(partialNotes);
             this.incomplete = interrupted || unscanned > 0 || errors > 0 || anyPartial;
             this.text = formatReportText(this.timestamp, this.modules, responded, unscanned, errors,
-                    total, coding, interrupted, this.interruptedReason);
+                    total, coding, interrupted, this.interruptedReason, this.partialCoverageNote);
         }
 
         String headline() {
@@ -164,8 +171,48 @@ final class MultiEcuScan {
             if (errorCount > 0) {
                 sb.append(" · ").append(errorCount).append(errorCount == 1 ? " read error" : " read errors");
             }
+            if (!partialCoverageNote.isEmpty()) {
+                sb.append(" · ").append(partialCoverageNote);
+            }
             if (interrupted) {
                 sb.append(" · scan incomplete");
+            }
+            return sb.toString();
+        }
+
+        private static String describePartialModes(String modeCoverage) {
+            if (modeCoverage == null || modeCoverage.isEmpty()) return "";
+            List<String> unavail = new ArrayList<>();
+            List<String> invalid = new ArrayList<>();
+            for (String token : modeCoverage.split(",")) {
+                String t = token.trim();
+                int eq = t.indexOf('=');
+                if (eq <= 0) continue;
+                String mode = t.substring(0, eq).trim();
+                String state = t.substring(eq + 1).trim();
+                if ("UNAVAILABLE".equals(state)) unavail.add(mode);
+                else if ("INVALID".equals(state)) invalid.add(mode);
+            }
+            List<String> parts = new ArrayList<>();
+            if (!invalid.isEmpty()) parts.add("OBD " + joinSlashList(invalid) + " invalid");
+            if (!unavail.isEmpty()) parts.add("OBD " + joinSlashList(unavail) + " unavailable");
+            return joinCommaList(parts);
+        }
+
+        private static String joinSlashList(List<String> items) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < items.size(); i++) {
+                if (i > 0) sb.append('/');
+                sb.append(items.get(i));
+            }
+            return sb.toString();
+        }
+
+        private static String joinCommaList(List<String> items) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < items.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(items.get(i));
             }
             return sb.toString();
         }
@@ -470,13 +517,17 @@ final class MultiEcuScan {
 
     private static String formatReportText(String timestamp, List<ModuleResult> modules,
                                            int responded, int unscanned, int errors, int totalDtcs,
-                                           boolean hasCodingDtcs, boolean interrupted, String interruptedReason) {
+                                           boolean hasCodingDtcs, boolean interrupted, String interruptedReason,
+                                           String partialCoverageNote) {
         StringBuilder sb = new StringBuilder();
         sb.append("Multi-ECU Health Scan (read-only) · ").append(timestamp).append('\n');
         sb.append(responded).append(responded == 1 ? " ECU" : " ECUs").append(" responded · ")
           .append(totalDtcs).append(totalDtcs == 1 ? " trouble code" : " trouble codes");
         if (unscanned > 0) sb.append(" · ").append(unscanned).append(" unscanned");
         if (errors > 0) sb.append(" · ").append(errors).append(errors == 1 ? " read error" : " read errors");
+        if (partialCoverageNote != null && !partialCoverageNote.isEmpty()) {
+            sb.append(" · ").append(partialCoverageNote);
+        }
         if (interrupted) sb.append(" · INCOMPLETE");
         sb.append('\n');
         if (interrupted && !interruptedReason.isEmpty()) {
@@ -492,6 +543,9 @@ final class MultiEcuScan {
             sb.append("• ").append(formatModuleLine(m)).append('\n');
             if (!m.detail.isEmpty()) {
                 sb.append("    ").append(m.detail).append('\n');
+            }
+            if (!m.modeCoverage.isEmpty() && !m.detail.contains(m.modeCoverage)) {
+                sb.append("    Coverage: ").append(m.modeCoverage).append('\n');
             }
             for (EtacsDtc.Entry dtc : m.dtcs) {
                 sb.append("    ").append(dtc.formatLine()).append('\n');

@@ -25,7 +25,7 @@ import app.asx.adaptercheck.VehicleCheck.Mode;
 import java.util.*;
 
 public final class MainActivity extends Activity {
-    private static final String VERSION = "1.3.0";
+    static final String VERSION = InspectionReport.APP_VERSION;
     private static final UUID SPP = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
     private static final String PREFS = "diamond_prefs";
     private static final String PREF_THEME = "theme_mode";
@@ -43,6 +43,8 @@ public final class MainActivity extends Activity {
     private static final int REQ_SAVE_CSV = 8;
     private static final int REQ_SAVE_STAGED_CUF = 9;
     private static final int REQ_SAVE_HTML = 10;
+    private static final int REQ_SAVE_PDF = 11;
+    private static final int REQ_SAVE_MD = 12;
     private static final int TAB_SUMMARY = 0, TAB_CUSTOM = 1, TAB_VARIANT = 2;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -68,7 +70,7 @@ public final class MainActivity extends Activity {
     private boolean btReady;
     private boolean suppressPickerSave;
 
-    private String started = "", reportStatus = "", summaryText = "", activeStandaloneComparison = "";
+    private String started = "", reportStatus = "", summaryText = "", activeStandaloneComparison = "", lastScanAdapterInfo = "";
     private byte[] pendingBytes;
     private boolean pendingExportOriginal;
     private int pendingExportReq;
@@ -425,7 +427,7 @@ public final class MainActivity extends Activity {
         secDiagBody = (LinearLayout) diagParts[1];
         secDiagBody.addView(twoColRow(
                 buildActionTile("Scan all ECUs", "10 CAN modules + OBD", true, v -> confirmHealthScan()),
-                buildActionTile("Inspection report", "4-step HTML / TXT", true, v -> confirmInspectionReport()),
+                buildActionTile("Inspection report", "4-step PDF / HTML / MD", true, v -> confirmInspectionReport()),
                 6));
         secDiagBody.addView(twoColRow(
                 buildActionTile("Live sensors", "Core / Diesel / Ext / Custom", false, v -> chooseLivePreset()),
@@ -665,6 +667,7 @@ public final class MainActivity extends Activity {
                 activeLiveLog = diagSnap.liveLog;
             }
             activeStandaloneComparison = saved.getString("standaloneCmp", "");
+            lastScanAdapterInfo = saved.getString("lastAdapterInfo", "");
             setStatusText(saved.getString("status", ""));
         } else {
             setStatusText("");
@@ -683,10 +686,13 @@ public final class MainActivity extends Activity {
         activeTelemetry = null;
         activeLiveLog = null;
         activeStandaloneComparison = "";
+        lastScanAdapterInfo = "";
         showRawLog = false;
         RetainedDiagnostics.shared().clear();
         RetainedDiagnostics.clearPendingCsv(getCacheDir());
         RetainedDiagnostics.clearPendingHtml(getCacheDir());
+        RetainedDiagnostics.clearPendingPdf(getCacheDir());
+        RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
     }
 
     private boolean canPresentDialog() {
@@ -983,13 +989,13 @@ public final class MainActivity extends Activity {
         banner.addView(sub);
 
         if (!isSessionActive()) {
-            Button htmlBtn = makeButton("Export printable HTML report (.html)",
-                    theme.accent, theme.accentText, v -> exportInspectionHtml(r));
-            htmlBtn.setTextSize(13);
-            htmlBtn.setMinHeight(dp(40));
+            Button exportBtn = makeButton("Export report (PDF / HTML / Markdown)…",
+                    theme.accent, theme.accentText, v -> showReportExportPicker(r));
+            exportBtn.setTextSize(13);
+            exportBtn.setMinHeight(dp(40));
             LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
             hlp.topMargin = dp(8);
-            banner.addView(htmlBtn, hlp);
+            banner.addView(exportBtn, hlp);
 
             if (r.health != null && r.health.modules.size() > 1) {
                 Button cmpBtn = makeOutlinedButton("Compare health scan with history…",
@@ -1715,6 +1721,21 @@ public final class MainActivity extends Activity {
         sub.setPadding(0, dp(3), 0, 0);
         banner.addView(sub);
 
+        if (!isSessionActive() && activeInspection == null) {
+            String btnLabel = health.modules.size() > 1
+                    ? "Export health report (PDF / HTML / Markdown)…"
+                    : "Export engine codes report (PDF / HTML / Markdown)…";
+            Button exportBtn = makeButton(btnLabel,
+                    theme.accent, theme.accentText,
+                    v -> showReportExportPicker(InspectionReport.Report.forHealthScan(
+                            VERSION, health, maskedVin, vehicleId, lastScanAdapterInfo)));
+            exportBtn.setTextSize(13);
+            exportBtn.setMinHeight(dp(40));
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
+            elp.topMargin = dp(8);
+            banner.addView(exportBtn, elp);
+        }
+
         if (!isSessionActive() && health.modules.size() > 1) {
             Button cmpHist = makeOutlinedButton("Compare with previous scan…",
                     theme.surface, theme.border, theme.textPrimary,
@@ -1722,7 +1743,7 @@ public final class MainActivity extends Activity {
             cmpHist.setTextSize(12);
             cmpHist.setMinHeight(dp(36));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
-            clp.topMargin = dp(8);
+            clp.topMargin = dp(activeInspection == null ? 6 : 8);
             banner.addView(cmpHist, clp);
         }
         diagPanel.addView(banner, new LinearLayout.LayoutParams(-1, -2));
@@ -2821,6 +2842,7 @@ public final class MainActivity extends Activity {
                 : (session == null ? reportStatus : interruption()));
         b.putString("summaryText", summaryText);
         b.putString("standaloneCmp", activeStandaloneComparison);
+        b.putString("lastAdapterInfo", lastScanAdapterInfo);
         b.putInt("activeTab", activeTab);
         b.putBoolean("liveCap", editor.liveSessionCapture);
         b.putBoolean("expKon", editor.exportedKon);
@@ -3026,6 +3048,38 @@ public final class MainActivity extends Activity {
         return BackupLibrary.mirrorToDirectory(new File(getFilesDir(), "backups"), fileName, data);
     }
 
+    private void showReportExportPicker(InspectionReport.Report insp) {
+        if (insp == null || !canPresentDialog() || isSessionActive()) return;
+        String title = insp.engineCodesOnly ? "Export Engine Codes Report"
+                : (insp.healthOnly ? "Export Health Report" : "Export Inspection Report");
+        String[] options = new String[]{
+                "PDF document (.pdf) — standalone printable report",
+                "HTML document (.html) — offline web & print view",
+                "Markdown (.md) — GitHub, Obsidian & notes"
+        };
+        dialog().setTitle(title)
+                .setItems(options, (d, which) -> {
+                    if (isSessionActive()) return;
+                    if (which == 0) exportInspectionPdf(insp);
+                    else if (which == 1) exportInspectionHtml(insp);
+                    else if (which == 2) exportInspectionMarkdown(insp);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void exportInspectionPdf(InspectionReport.Report insp) {
+        if (insp == null) return;
+        byte[] pdfBytes = insp.pdfBytes();
+        pendingBytes = pdfBytes;
+        RetainedDiagnostics.writePendingPdf(getCacheDir(), pdfBytes);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_PDF;
+        String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        pendingExportFileName = insp.suggestedFileName(date, ".pdf");
+        createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
+    }
+
     private void exportInspectionHtml(InspectionReport.Report insp) {
         if (insp == null) return;
         byte[] htmlBytes = insp.htmlBytes();
@@ -3036,6 +3090,18 @@ public final class MainActivity extends Activity {
         String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
         pendingExportFileName = insp.suggestedFileName(date, ".html");
         createDocument(REQ_SAVE_HTML, "text/html", pendingExportFileName);
+    }
+
+    private void exportInspectionMarkdown(InspectionReport.Report insp) {
+        if (insp == null) return;
+        byte[] mdBytes = insp.markdownBytes();
+        pendingBytes = mdBytes;
+        RetainedDiagnostics.writePendingMarkdown(getCacheDir(), mdBytes);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_MD;
+        String date = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        pendingExportFileName = insp.suggestedFileName(date, ".md");
+        createDocument(REQ_SAVE_MD, "text/markdown", pendingExportFileName);
     }
 
     private void exportUnappliedCustomEdits(String vin, String part, byte[] customBytes) {
@@ -3062,7 +3128,27 @@ public final class MainActivity extends Activity {
         }
         if (request == REQ_SAVE_HTML) {
             if (activeInspection != null) return activeInspection.htmlBytes();
+            if (activeHealthReport != null) {
+                return InspectionReport.Report.forHealthScan(
+                        VERSION, activeHealthReport, "", "", lastScanAdapterInfo).htmlBytes();
+            }
             return RetainedDiagnostics.readPendingHtml(getCacheDir());
+        }
+        if (request == REQ_SAVE_PDF) {
+            if (activeInspection != null) return activeInspection.pdfBytes();
+            if (activeHealthReport != null) {
+                return InspectionReport.Report.forHealthScan(
+                        VERSION, activeHealthReport, "", "", lastScanAdapterInfo).pdfBytes();
+            }
+            return RetainedDiagnostics.readPendingPdf(getCacheDir());
+        }
+        if (request == REQ_SAVE_MD) {
+            if (activeInspection != null) return activeInspection.markdownBytes();
+            if (activeHealthReport != null) {
+                return InspectionReport.Report.forHealthScan(
+                        VERSION, activeHealthReport, "", "", lastScanAdapterInfo).markdownBytes();
+            }
+            return RetainedDiagnostics.readPendingMarkdown(getCacheDir());
         }
         if (request == REQ_SAVE_STAGED_CUF) {
             return RetainedDiagnostics.readPendingUnappliedCuf(getCacheDir());
@@ -3094,6 +3180,8 @@ public final class MainActivity extends Activity {
             if (reqCode == REQ_SAVE_CSV) RetainedDiagnostics.clearPendingCsv(getCacheDir());
             if (reqCode == REQ_SAVE_STAGED_CUF) RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
             if (reqCode == REQ_SAVE_HTML) RetainedDiagnostics.clearPendingHtml(getCacheDir());
+            if (reqCode == REQ_SAVE_PDF) RetainedDiagnostics.clearPendingPdf(getCacheDir());
+            if (reqCode == REQ_SAVE_MD) RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
             Toast.makeText(this, "No file picker available. Use Copy results.", Toast.LENGTH_LONG).show();
         }
     }
@@ -3150,11 +3238,14 @@ public final class MainActivity extends Activity {
             if (request == REQ_SAVE_CSV) RetainedDiagnostics.clearPendingCsv(getCacheDir());
             if (request == REQ_SAVE_STAGED_CUF) RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
             if (request == REQ_SAVE_HTML) RetainedDiagnostics.clearPendingHtml(getCacheDir());
+            if (request == REQ_SAVE_PDF) RetainedDiagnostics.clearPendingPdf(getCacheDir());
+            if (request == REQ_SAVE_MD) RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
             return;
         }
         boolean isSaveReq = request == REQ_SAVE_REPORT || request == REQ_SAVE_KON
                 || request == REQ_SAVE_CUF || request == REQ_SAVE_STAGED_CUF
-                || request == REQ_SAVE_CSV || request == REQ_SAVE_HTML;
+                || request == REQ_SAVE_CSV || request == REQ_SAVE_HTML
+                || request == REQ_SAVE_PDF || request == REQ_SAVE_MD;
         if (isSaveReq && exportData == null) {
             exportData = rebuildExportBytes(request, wasOriginal);
             if (exportData == null) {
@@ -3187,6 +3278,10 @@ public final class MainActivity extends Activity {
                         RetainedDiagnostics.clearPendingCsv(getCacheDir());
                     } else if (request == REQ_SAVE_HTML) {
                         RetainedDiagnostics.clearPendingHtml(getCacheDir());
+                    } else if (request == REQ_SAVE_PDF) {
+                        RetainedDiagnostics.clearPendingPdf(getCacheDir());
+                    } else if (request == REQ_SAVE_MD) {
+                        RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
                     }
                     ui.post(() -> {
                         if (editor.activeCapture == currentCap) {
@@ -3212,8 +3307,12 @@ public final class MainActivity extends Activity {
                                     : "Staged Custom edits (.cuf) exported (library indexing failed)")
                             : request == REQ_SAVE_CSV
                             ? "Live CSV log saved"
+                            : request == REQ_SAVE_PDF
+                            ? "PDF report saved"
                             : request == REQ_SAVE_HTML
-                            ? "HTML inspection report saved"
+                            ? "HTML report saved"
+                            : request == REQ_SAVE_MD
+                            ? "Markdown report saved"
                             : "Report saved";
                     notifyUser(what);
                 } else if (request == REQ_LOAD_FILE) {
@@ -3290,6 +3389,12 @@ public final class MainActivity extends Activity {
                 } else {
                     notifyUser("Choose a valid .kon, .cuf, or Diamond Controller report file.");
                 }
+            } finally {
+                if (request == REQ_SAVE_STAGED_CUF) RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
+                else if (request == REQ_SAVE_CSV) RetainedDiagnostics.clearPendingCsv(getCacheDir());
+                else if (request == REQ_SAVE_HTML) RetainedDiagnostics.clearPendingHtml(getCacheDir());
+                else if (request == REQ_SAVE_PDF) RetainedDiagnostics.clearPendingPdf(getCacheDir());
+                else if (request == REQ_SAVE_MD) RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
             }
         }, "report-file").start();
     }
@@ -3407,7 +3512,7 @@ public final class MainActivity extends Activity {
                         + "2. Emissions Readiness & Freeze Frame\n"
                         + "3. Mode 09 ECU Info (masked VIN, CALID, CVN, IPT)\n"
                         + "4. Multi-ECU Health Scan (Engine + 10 CAN modules)\n\n"
-                        + "Compiles a printable offline HTML workshop report and plain-text summary.")
+                        + "Compiles a complete offline workshop report exportable as PDF, HTML, Markdown, or plain text.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Run inspection", (d, w) -> startSession(Mode.INSPECTION_REPORT, null))
                 .show();
@@ -3800,6 +3905,8 @@ public final class MainActivity extends Activity {
             RetainedDiagnostics.clearPendingCsv(getCacheDir());
             RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
             RetainedDiagnostics.clearPendingHtml(getCacheDir());
+            RetainedDiagnostics.clearPendingPdf(getCacheDir());
+            RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
         }
         super.onDestroy();
     }
@@ -3848,6 +3955,7 @@ public final class MainActivity extends Activity {
         final List<Parameter> customPids;
         volatile BluetoothSocket socket;
         volatile boolean cancelled;
+        volatile String adapterInfo = "";
         final Runnable timeout = () -> stop(Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice,
                 null, null, null, null, null, null, null, null, null, null);
 
@@ -3874,6 +3982,9 @@ public final class MainActivity extends Activity {
             new Thread(this::close).start();
             exitBusyUi();
             reportStatus = message;
+            if (adapterInfo != null && !adapterInfo.isEmpty()) {
+                lastScanAdapterInfo = adapterInfo;
+            }
 
             if (inspection != null) {
                 activeInspection = inspection;
@@ -4098,6 +4209,7 @@ public final class MainActivity extends Activity {
                     check.setBatteryListener(rep -> ui.post(() -> onBatteryUpdate(rep)));
                     check.setReadinessAssistListener(rep -> ui.post(() -> onReadinessAssistUpdate(rep)));
                     result = check.run(mode);
+                    adapterInfo = check.lastAdapterInfo();
                     cap = check.lastCapture();
                     health = check.lastHealthReport();
                     readiness = check.lastReadiness();
