@@ -32,17 +32,22 @@ final class SensorAlerts {
 
     private SensorAlerts() {}
 
+    static double parseLeadingNumber(String value) {
+        if (value == null) return Double.NaN;
+        Matcher m = LEADING_NUMBER.matcher(value);
+        if (!m.matches()) return Double.NaN;
+        try {
+            double num = Double.parseDouble(m.group(1));
+            return (Double.isNaN(num) || Double.isInfinite(num)) ? Double.NaN : num;
+        } catch (NumberFormatException e) {
+            return Double.NaN;
+        }
+    }
+
     static Alert evaluate(String label, String value) {
         if (label == null || value == null) return Alert.NONE;
-        Matcher m = LEADING_NUMBER.matcher(value);
-        if (!m.matches()) return Alert.NONE;
-        double num;
-        try {
-            num = Double.parseDouble(m.group(1));
-        } catch (NumberFormatException e) {
-            return Alert.NONE;
-        }
-        if (Double.isNaN(num) || Double.isInfinite(num)) return Alert.NONE;
+        double num = parseLeadingNumber(value);
+        if (Double.isNaN(num)) return Alert.NONE;
 
         String lower = label.toLowerCase(Locale.ROOT);
         if (lower.equals("battery") || lower.contains("ecu voltage") || lower.contains("voltage")) {

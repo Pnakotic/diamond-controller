@@ -18,6 +18,7 @@ final class RetainedDiagnostics {
     static final String PENDING_HTML_FILE = "pending_inspection_report.html";
     static final String PENDING_PDF_FILE = "pending_inspection_report.pdf";
     static final String PENDING_MD_FILE = "pending_inspection_report.md";
+    static final String PENDING_GPX_FILE = "pending_trip_track.gpx";
 
     static final class Snapshot {
         final long token;
@@ -30,12 +31,13 @@ final class RetainedDiagnostics {
         final AdapterProfiler.Report adapterProfile;
         final InspectionReport.Report inspection;
         final ReadinessAssistant.Report readinessAssist;
+        final TripRecorder.TripSummary tripSummary;
 
         Snapshot(long token, MultiEcuScan.Report health, ObdReadiness.Report readiness,
                  VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
                  ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
                  AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
-                 ReadinessAssistant.Report readinessAssist) {
+                 ReadinessAssistant.Report readinessAssist, TripRecorder.TripSummary tripSummary) {
             this.token = token;
             this.health = health;
             this.readiness = readiness;
@@ -46,6 +48,7 @@ final class RetainedDiagnostics {
             this.adapterProfile = adapterProfile;
             this.inspection = inspection;
             this.readinessAssist = readinessAssist;
+            this.tripSummary = tripSummary;
         }
     }
 
@@ -58,13 +61,13 @@ final class RetainedDiagnostics {
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
                            VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog) {
-        return save(health, readiness, telemetry, liveLog, null, null, null, null, null);
+        return save(health, readiness, telemetry, liveLog, null, null, null, null, null, null);
     }
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
                            VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
                            ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery) {
-        return save(health, readiness, telemetry, liveLog, vehicleInfo, battery, null, null, null);
+        return save(health, readiness, telemetry, liveLog, vehicleInfo, battery, null, null, null, null);
     }
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
@@ -72,15 +75,24 @@ final class RetainedDiagnostics {
                            ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
                            AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
                            ReadinessAssistant.Report readinessAssist) {
+        return save(health, readiness, telemetry, liveLog, vehicleInfo, battery,
+                adapterProfile, inspection, readinessAssist, null);
+    }
+
+    synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
+                           VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
+                           ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
+                           AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
+                           ReadinessAssistant.Report readinessAssist, TripRecorder.TripSummary tripSummary) {
         if (health == null && readiness == null && telemetry == null && liveLog == null
                 && vehicleInfo == null && battery == null && adapterProfile == null
-                && inspection == null && readinessAssist == null) {
+                && inspection == null && readinessAssist == null && tripSummary == null) {
             current = null;
             return 0L;
         }
         long token = nextToken++;
         current = new Snapshot(token, health, readiness, telemetry, liveLog, vehicleInfo, battery,
-                adapterProfile, inspection, readinessAssist);
+                adapterProfile, inspection, readinessAssist, tripSummary);
         return token;
     }
 
@@ -122,7 +134,7 @@ final class RetainedDiagnostics {
     }
 
     static byte[] readPendingHtml(File cacheDir) {
-        return readCacheFile(cacheDir, PENDING_HTML_FILE, 4 * 1024 * 1024);
+        return readCacheFile(cacheDir, PENDING_HTML_FILE, 8 * 1024 * 1024);
     }
 
     static void clearPendingHtml(File cacheDir) {
@@ -151,6 +163,18 @@ final class RetainedDiagnostics {
 
     static void clearPendingMarkdown(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_MD_FILE);
+    }
+
+    static boolean writePendingGpx(File cacheDir, byte[] gpxBytes) {
+        return writeCacheFile(cacheDir, PENDING_GPX_FILE, gpxBytes);
+    }
+
+    static byte[] readPendingGpx(File cacheDir) {
+        return readCacheFile(cacheDir, PENDING_GPX_FILE, 8 * 1024 * 1024);
+    }
+
+    static void clearPendingGpx(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_GPX_FILE);
     }
 
     private static boolean writeCacheFile(File cacheDir, String name, byte[] bytes) {

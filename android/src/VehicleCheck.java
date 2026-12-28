@@ -7,7 +7,7 @@ import java.util.*;
 
 final class VehicleCheck {
     enum Mode {
-        ADAPTER, ADAPTER_BENCH, SNAPSHOT, LIVE, LIVE_EXTENDED, LIVE_DIESEL, LIVE_CUSTOM,
+        ADAPTER, ADAPTER_BENCH, SNAPSHOT, LIVE, LIVE_EXTENDED, LIVE_DIESEL, LIVE_CUSTOM, TRIP_RECORD,
         CODES, READINESS, READINESS_ASSIST, VEHICLE_INFO, BATTERY_TEST, HEALTH_SCAN,
         INSPECTION_REPORT,
         ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS, CLEAR_MODULE_DTCS
@@ -24,6 +24,22 @@ final class VehicleCheck {
     interface ReadinessAssistListener {
         void onReadinessUpdate(ReadinessAssistant.Report report);
     }
+
+    interface TripListener {
+        void onTripUpdate(TripRecorder.LiveState state);
+    }
+
+    interface GpsProvider {
+        TripRecorder.GpsFix latestFix();
+    }
+
+    interface Clock {
+        long nowMs();
+    }
+
+    static final long IGNITION_OFF_TIMEOUT_MS = 10_000L;
+    static final int IGNITION_OFF_MIN_SILENT_CYCLES = 3;
+    private static final long SLOW_TIER_INTERVAL_MS = 5_000L;
 
     static final class ClearRequest {
         final String moduleName;
@@ -125,6 +141,11 @@ final class VehicleCheck {
     private TelemetryListener telemetryListener;
     private BatteryListener batteryListener;
     private ReadinessAssistListener readinessAssistListener;
+    private TripListener tripListener;
+    private GpsProvider gpsProvider;
+    private Clock clock;
+    private String tripProfileKey = "";
+    private String tripMaskedVin = "";
     private List<Parameter> customLivePids = Collections.emptyList();
     private ClearRequest clearRequest;
     private final BitSet supported = new BitSet();
@@ -140,6 +161,7 @@ final class VehicleCheck {
     private AdapterProfiler.Report adapterProfileReport;
     private InspectionReport.Report inspectionReport;
     private ReadinessAssistant.Report readinessAssistReport;
+    private TripRecorder.TripSummary tripSummary;
     private TelemetryFrame lastTelemetry;
     private int lastSnapshotExpected;
     private int lastSnapshotReceived;
@@ -175,6 +197,13 @@ final class VehicleCheck {
     void setTelemetryListener(TelemetryListener listener) { this.telemetryListener = listener; }
     void setBatteryListener(BatteryListener listener) { this.batteryListener = listener; }
     void setReadinessAssistListener(ReadinessAssistListener listener) { this.readinessAssistListener = listener; }
+    void setTripListener(TripListener listener) { this.tripListener = listener; }
+    void setGpsProvider(GpsProvider provider) { this.gpsProvider = provider; }
+    void setClock(Clock clock) { this.clock = clock; }
+    void setTripProfile(String profileKey, String vin) {
+        this.tripProfileKey = profileKey == null ? "" : profileKey;
+        this.tripMaskedVin = vin == null ? "" : BackupLibrary.maskVin(vin);
+    }
     void setCustomLivePids(List<Parameter> pids) {
         this.customLivePids = pids == null ? Collections.emptyList() : new ArrayList<>(pids);
     }
@@ -191,6 +220,7 @@ final class VehicleCheck {
     InspectionReport.Report lastInspectionReport() { return inspectionReport; }
     String lastAdapterInfo() { return adapterInfo; }
     ReadinessAssistant.Report lastReadinessAssist() { return readinessAssistReport; }
+    TripRecorder.TripSummary lastTripSummary() { return tripSummary; }
     TelemetryFrame lastTelemetry() { return lastTelemetry; }
     List<EtacsDtc.Entry> lastObdDtcs() { return lastObdDtcs; }
 
@@ -339,6 +369,9 @@ final class VehicleCheck {
         }
         if (mode == Mode.BATTERY_TEST) {
             return runBatteryTest(bitmap(first.get(source)));
+        }
+        if (mode == Mode.TRIP_RECORD) {
+            return runTripRecorder(bitmap(first.get(source)), first.get(source));
         }
         discover(first.get(source));
         return readValues(mode);
@@ -713,10 +746,12 @@ final class VehicleCheck {
     private static String cardGroup(Parameter p) {
         switch (p) {
             case MODULE: return "Power";
-            case RPM: case COOLANT: case SPEED: case LOAD: case RUNTIME: return "Engine";
-            case INTAKE_PRESSURE: case BAROMETER: case INTAKE_TEMP: case FLOW:
+            case RPM: case COOLANT: case SPEED: case LOAD: case RUNTIME:
+            case OIL_TEMP: case TIMING_ADV: return "Engine";
+            case INTAKE_PRESSURE: case BAROMETER: case INTAKE_TEMP: case AMBIENT_TEMP: case FLOW:
             case THROTTLE: case RELATIVE: case ACTUATOR: return "Air & Turbo";
-            case RAIL: case EGR: case EGR_ERROR: case CATALYST: return "Fuel & Emissions";
+            case RAIL: case EGR: case EGR_ERROR: case CATALYST: case CATALYST_S2:
+            case FUEL_LEVEL: case FUEL_RATE: return "Fuel & Emissions";
             default: return "Status";
         }
     }
@@ -1379,6 +1414,236 @@ final class VehicleCheck {
                 + (inspectionReport.partial ? ". Partial inspection report." : ". Inspection report complete.");
     }
 
+    private static boolean isFastTripPid(Parameter p) {
+        switch (p) {
+            case SPEED:
+            case RPM:
+            case INTAKE_PRESSURE:
+            case LOAD:
+            case THROTTLE:
+            case FLOW:
+            case RAIL:
+            case EGR:
+            case EGR_ERROR:
+            case FUEL_RATE:
+            case PEDAL_D:
+            case RELATIVE:
+            case TIMING_ADV:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private String runTripRecorder(BitSet first, String page0) throws IOException {
+        publish("Discovering all supported Mode 01 PIDs for continuous trip recording…");
+        discover(page0);
+
+        List<Parameter> fastTier = new ArrayList<>();
+        List<Parameter> slowTier = new ArrayList<>();
+        boolean likelyDiesel = false;
+        for (Parameter p : Parameter.values()) {
+            if (!supported.get(p.pid)) continue;
+            if (p == Parameter.RAIL || p == Parameter.CATALYST_S2) likelyDiesel = true;
+            if (isFastTripPid(p)) fastTier.add(p);
+            else slowTier.add(p);
+        }
+        if (fastTier.isEmpty() && !slowTier.isEmpty()) {
+            fastTier.addAll(slowTier);
+            slowTier.clear();
+        }
+        if (fastTier.isEmpty()) {
+            throw new Failure("No supported Mode 01 sensor PIDs discovered. Trip recording skipped.");
+        }
+
+        long startMs = nowMs();
+        String startIso = TripRecorder.formatIso(startMs);
+        TripRecorder recorder = new TripRecorder(startMs, startIso, InspectionReport.APP_VERSION);
+        String prof = (tripProfileKey == null || tripProfileKey.isEmpty()) ? ("OBD " + source) : tripProfileKey;
+        recorder.setMetadata(adapterInfo, prof, tripMaskedVin, supportedPidHexList(), likelyDiesel);
+
+        Map<Parameter, String> cachedSlowDecoded = new LinkedHashMap<>();
+        Map<Parameter, Boolean> cachedSlowWarn = new HashMap<>();
+        String cachedVolts = "Unavailable";
+        boolean cachedVoltsWarn = false;
+        Integer cachedBaroKpa = null;
+        long lastSlowPollMs = -SLOW_TIER_INTERVAL_MS - 1L;
+        long firstSilentMs = -1L;
+        int silentCycles = 0;
+        String stopReason = "Stopped by user";
+        int sampleIndex = 0;
+
+        try {
+            while (!cancel.cancelled()) {
+                long cycleMs = nowMs();
+                String ts = TripRecorder.formatIso(cycleMs);
+                boolean pollSlow = (sampleIndex == 0) || ((cycleMs - lastSlowPollMs) >= SLOW_TIER_INTERVAL_MS);
+
+                int obdReplies = 0;
+                Integer mapKpa = null;
+                boolean voltageWarn = cachedVoltsWarn;
+                List<TelemetryItem> items = new ArrayList<>();
+
+                // Poll adapter voltage on slow-tier cadence while ECU is awake (ATRV is local to ELM327; not counted as ECU reply).
+                if (pollSlow && silentCycles == 0) {
+                    String volts = query("ATRV");
+                    if (Probe.VOLTS.matcher(volts).matches()) {
+                        cachedVolts = volts;
+                        double v = Double.parseDouble(volts.substring(0, volts.length() - 1).trim());
+                        cachedVoltsWarn = v < 12.0 || v > 15.0;
+                    } else {
+                        cachedVolts = "Unavailable";
+                        cachedVoltsWarn = false;
+                    }
+                    voltageWarn = cachedVoltsWarn;
+                }
+                items.add(new TelemetryItem("Adapter voltage", cachedVolts, "Power", cachedVoltsWarn));
+
+                // 1. Fast-tier OBD Mode 01 PIDs (every cycle)
+                Map<Parameter, String> fastDecoded = new LinkedHashMap<>();
+                Map<Parameter, Boolean> fastWarn = new HashMap<>();
+                for (Parameter p : fastTier) {
+                    if (cancel.cancelled()) break;
+                    String raw;
+                    try {
+                        raw = read(p.query, p.size).get(source);
+                    } catch (Failure busOff) {
+                        // Ignition-OFF bus shutdown (CAN ERROR / UNABLE TO CONNECT) counts as ECU silence.
+                        raw = null;
+                    }
+                    if (raw != null) {
+                        obdReplies++;
+                        int rawVal = (int) Long.parseLong(raw, 16);
+                        String dec = p.decode(raw);
+                        boolean iw = false;
+                        if (p == Parameter.INTAKE_PRESSURE) mapKpa = rawVal;
+                        SensorAlerts.Alert al = SensorAlerts.evaluate(cardLabel(p), dec);
+                        if (al.level == SensorAlerts.Level.WARN || al.level == SensorAlerts.Level.CRITICAL) iw = true;
+                        fastDecoded.put(p, dec);
+                        fastWarn.put(p, Boolean.valueOf(iw));
+                    }
+                }
+                if (cancel.cancelled()) break;
+
+                // 2. Slow-tier OBD Mode 01 PIDs (first cycle + every ~5 s)
+                if (pollSlow && (obdReplies > 0 || fastTier.isEmpty() || sampleIndex == 0)) {
+                    for (Parameter p : slowTier) {
+                        if (cancel.cancelled()) break;
+                        String raw;
+                        try {
+                            raw = read(p.query, p.size).get(source);
+                        } catch (Failure busOff) {
+                            raw = null;
+                        }
+                        if (raw != null) {
+                            obdReplies++;
+                            int rawVal = (int) Long.parseLong(raw, 16);
+                            String dec = p.decode(raw);
+                            boolean iw = false;
+                            if (p == Parameter.MODULE) {
+                                iw = rawVal < 12000 || rawVal > 15000;
+                                voltageWarn |= iw;
+                            } else if (p == Parameter.COOLANT) {
+                                iw = (rawVal - 40) >= 102;
+                            } else if (p == Parameter.MONITORS) {
+                                iw = ((rawVal >>> 24) & 128) != 0;
+                                if (sampleIndex == 0) recorder.setStartMilSummary(dec);
+                                recorder.setEndMilSummary(dec);
+                            } else if (p == Parameter.BAROMETER) {
+                                cachedBaroKpa = rawVal;
+                            }
+                            SensorAlerts.Alert al = SensorAlerts.evaluate(cardLabel(p), dec);
+                            if (al.level == SensorAlerts.Level.WARN || al.level == SensorAlerts.Level.CRITICAL) iw = true;
+                            cachedSlowDecoded.put(p, dec);
+                            cachedSlowWarn.put(p, Boolean.valueOf(iw));
+                        }
+                    }
+                    if (obdReplies > 0) {
+                        lastSlowPollMs = cycleMs;
+                    }
+                }
+                if (cancel.cancelled()) break;
+
+                // 3. Smart Ignition-OFF detection: requires sustained ECU silence (ALL queried Mode 01 PIDs -> NO DATA),
+                //    NEVER triggered by 0 RPM alone (so AS&G traffic-light stops keep recording cleanly).
+                if (obdReplies == 0) {
+                    silentCycles++;
+                    if (firstSilentMs < 0L) firstSilentMs = cycleMs;
+                    long silentMs = Math.max(0L, cycleMs - firstSilentMs);
+                    publish("Trip paused · ECU silent (" + (silentMs / 1000L) + "s / "
+                            + (IGNITION_OFF_TIMEOUT_MS / 1000L) + "s) — auto-stopping if ignition is OFF…");
+                    if (silentCycles >= IGNITION_OFF_MIN_SILENT_CYCLES && silentMs >= IGNITION_OFF_TIMEOUT_MS) {
+                        stopReason = "Ignition OFF detected (ECU silent for " + (silentMs / 1000L) + " s)";
+                        break;
+                    }
+                    try { sleepMs(1000); }
+                    catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
+                    continue;
+                }
+                firstSilentMs = -1L;
+                silentCycles = 0;
+                sampleIndex++;
+
+                // Assemble ordered TelemetryItems (fast + cached slow + derived Boost)
+                boolean boostAdded = false;
+                for (Parameter p : fastTier) {
+                    String dec = fastDecoded.get(p);
+                    if (dec != null) {
+                        Boolean w = fastWarn.get(p);
+                        items.add(new TelemetryItem(cardLabel(p), dec, cardGroup(p), w != null && w.booleanValue()));
+                    }
+                    if (!boostAdded && mapKpa != null && cachedBaroKpa != null && p == Parameter.INTAKE_PRESSURE) {
+                        boostAdded = true;
+                        String boostText = formatBoost(mapKpa - cachedBaroKpa);
+                        SensorAlerts.Alert bal = SensorAlerts.evaluate("Boost (gauge)", boostText);
+                        boolean bw = bal.level == SensorAlerts.Level.WARN || bal.level == SensorAlerts.Level.CRITICAL;
+                        items.add(new TelemetryItem("Boost (gauge)", boostText, "Air & Turbo", bw));
+                    }
+                }
+                for (Parameter p : slowTier) {
+                    String dec = cachedSlowDecoded.get(p);
+                    if (dec != null) {
+                        Boolean w = cachedSlowWarn.get(p);
+                        items.add(new TelemetryItem(cardLabel(p), dec, cardGroup(p), w != null && w.booleanValue()));
+                    }
+                }
+                if (!boostAdded && mapKpa != null && cachedBaroKpa != null) {
+                    String boostText = formatBoost(mapKpa - cachedBaroKpa);
+                    SensorAlerts.Alert bal = SensorAlerts.evaluate("Boost (gauge)", boostText);
+                    boolean bw = bal.level == SensorAlerts.Level.WARN || bal.level == SensorAlerts.Level.CRITICAL;
+                    items.add(new TelemetryItem("Boost (gauge)", boostText, "Air & Turbo", bw));
+                }
+
+                TripRecorder.GpsFix gps = gpsProvider != null ? gpsProvider.latestFix() : null;
+                TripRecorder.LiveState liveState = recorder.record(cycleMs, ts, items, gps);
+                emitTripUpdate(liveState);
+                emitTelemetry(new TelemetryFrame(sampleIndex, ts, true, true, voltageWarn, items));
+                publish("Trip recording · " + liveState.notificationLine() + "\nSamples: " + liveState.totalSamples
+                        + " · GPS fixes: " + liveState.gpsFixCount + " · Alerts: " + liveState.alertCount);
+
+                if (cancel.cancelled()) break;
+                try { sleepMs(250); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
+            }
+        } catch (IOException e) {
+            if (cancel.cancelled()) {
+                stopReason = "Stopped by user";
+            } else {
+                stopReason = "Bluetooth connection lost (ignition off or adapter disconnected)";
+            }
+        }
+
+        long endMs = nowMs();
+        tripSummary = recorder.buildSummary(stopReason, endMs, TripRecorder.formatIso(endMs));
+        publish("Trip finished · " + tripSummary.headline() + "\nStop reason: " + stopReason
+                + "\nSamples: " + tripSummary.totalSamples + " · GPS fixes: " + tripSummary.gpsFixCount);
+        return "Trip saved: " + tripSummary.headline() + " (" + stopReason + ")";
+    }
+
+    private long nowMs() {
+        return clock != null ? clock.nowMs() : System.currentTimeMillis();
+    }
+
     private void sleepMs(long ms) throws InterruptedException {
         if (sleeper != null) {
             sleeper.pause(ms);
@@ -1403,5 +1668,10 @@ final class VehicleCheck {
         readinessAssistReport = report;
         ReadinessAssistListener listener = readinessAssistListener;
         if (listener != null) listener.onReadinessUpdate(report);
+    }
+
+    private void emitTripUpdate(TripRecorder.LiveState state) {
+        TripListener listener = tripListener;
+        if (listener != null) listener.onTripUpdate(state);
     }
 }

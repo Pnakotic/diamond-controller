@@ -45,6 +45,8 @@ public final class MainActivity extends Activity {
     private static final int REQ_SAVE_HTML = 10;
     private static final int REQ_SAVE_PDF = 11;
     private static final int REQ_SAVE_MD = 12;
+    private static final int REQ_SAVE_GPX = 13;
+    private static final int REQ_TRIP_PERMS = 102;
     private static final int TAB_SUMMARY = 0, TAB_CUSTOM = 1, TAB_VARIANT = 2;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -64,7 +66,7 @@ public final class MainActivity extends Activity {
     private Button themeBtn, action, copy, settings, save, saveKon, saveCuf, saveCsv, compare, presetsBtn, cherryPickBtn;
     private Button writeCustomBtn, writeVariantBtn, resetEditsBtn, toggleRawBtn;
     private Button tabSummary, tabCustom, tabVariant;
-    private View restoreTile, inspectTile, libraryTile, historyTile;
+    private View restoreTile, inspectTile, libraryTile, historyTile, tripsTile;
     private ScrollView scroll;
     private boolean secDiagOpen = true, secEtacsOpen = true, secToolsOpen = true;
     private boolean btReady;
@@ -82,6 +84,10 @@ public final class MainActivity extends Activity {
     private AdapterProfiler.Report activeAdapterProfile;
     private InspectionReport.Report activeInspection;
     private ReadinessAssistant.Report activeReadinessAssist;
+    private TripRecorder.TripSummary activeTripSummary;
+    private TripRecorder.LiveState activeTripLive;
+    private String activeTripMetric = "Vehicle speed";
+    private boolean pendingTripStartAfterPerm;
     private VehicleCheck.TelemetryFrame activeTelemetry;
     private LiveSessionLog activeLiveLog;
     private List<Parameter> selectedCustomPids = new ArrayList<>();
@@ -122,8 +128,39 @@ public final class MainActivity extends Activity {
         }
     };
 
+    private final TripSessionHost.Listener tripListener = new TripSessionHost.Listener() {
+        @Override public void onTripStatus(String text) {
+            ui.post(() -> {
+                if (resumed && TripSessionHost.shared().isRunning()) {
+                    setStatusText(text);
+                }
+            });
+        }
+
+        @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {
+            ui.post(() -> {
+                if (resumed && TripSessionHost.shared().isRunning()) {
+                    activeTripLive = state;
+                    if (summary != null && !summary.isEmpty()) summaryText = summary;
+                    setStatusText("Trip recording · " + state.notificationLine());
+                    renderReportView();
+                }
+            });
+        }
+
+        @Override public void onTripCompleted(TripSessionHost.Completion completion) {
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed() || !resumed) {
+                    TripSessionHost.shared().deferCompletion(completion);
+                    return;
+                }
+                handleTripCompletion(completion);
+            });
+        }
+    };
+
     private boolean isSessionActive() {
-        return session != null || WriteSessionHost.shared().isRunning();
+        return session != null || WriteSessionHost.shared().isRunning() || TripSessionHost.shared().isRunning();
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -429,9 +466,15 @@ public final class MainActivity extends Activity {
                 buildActionTile("Scan all ECUs", "10 CAN modules + OBD", true, v -> confirmHealthScan()),
                 buildActionTile("Inspection report", "4-step PDF / HTML / MD", true, v -> confirmInspectionReport()),
                 6));
+        View tripRecTile = buildActionTile("Trip recorder (Continuous OBD + GPS)",
+                "Records all PIDs + route until ignition OFF · maps, heatmaps & charts",
+                true, v -> confirmTripRecorder());
+        LinearLayout.LayoutParams tripLp = new LinearLayout.LayoutParams(-1, -2);
+        tripLp.topMargin = dp(8);
+        secDiagBody.addView(tripRecTile, tripLp);
         secDiagBody.addView(twoColRow(
                 buildActionTile("Live sensors", "Core / Diesel / Ext / Custom", false, v -> chooseLivePreset()),
-                buildActionTile("Engine snapshot", "All 26 PIDs + Boost", false, v -> startSession(Mode.SNAPSHOT, null)),
+                buildActionTile("Engine snapshot", "All 32 PIDs + Boost", false, v -> startSession(Mode.SNAPSHOT, null)),
                 8));
         secDiagBody.addView(twoColRow(
                 buildActionTile("Trouble codes", "Mode 03 / 07 / 0A", false, v -> startSession(Mode.CODES, null)),
@@ -470,11 +513,17 @@ public final class MainActivity extends Activity {
         View[] toolParts = (View[]) secToolsRoot.getTag();
         secToolsHeader = (TextView) toolParts[0];
         secToolsBody = (LinearLayout) toolParts[1];
-        libraryTile = buildActionTile("Backup library", ".kon / .cuf profiles", true,
+        tripsTile = buildActionTile("Saved trips (Trip Vault)",
+                "Browse routes, interactive heatmaps, charts & exports offline",
+                true, v -> openSavedTrips());
+        LinearLayout.LayoutParams tripsLp = new LinearLayout.LayoutParams(-1, -2);
+        tripsLp.topMargin = dp(6);
+        secToolsBody.addView(tripsTile, tripsLp);
+        libraryTile = buildActionTile("Backup library", ".kon / .cuf profiles", false,
                 v -> openBackupLibrary());
         historyTile = buildActionTile("Diagnostic history", "Past scans & diffs", false,
                 v -> openDiagnosticHistory());
-        secToolsBody.addView(twoColRow(libraryTile, historyTile, 6));
+        secToolsBody.addView(twoColRow(libraryTile, historyTile, 8));
         inspectTile = buildActionTile("Inspect / edit offline", "Open .kon / .cuf / .txt", false,
                 v -> openDocument(REQ_LOAD_FILE));
         restoreTile = buildActionTile("Restore backup", "Write .kon / .cuf to car", false,
@@ -665,7 +714,9 @@ public final class MainActivity extends Activity {
                         ? diagSnap.readinessAssist.stopped() : diagSnap.readinessAssist;
                 activeTelemetry = diagSnap.telemetry;
                 activeLiveLog = diagSnap.liveLog;
+                activeTripSummary = diagSnap.tripSummary;
             }
+            activeTripMetric = saved.getString("tripMetric", "Vehicle speed");
             activeStandaloneComparison = saved.getString("standaloneCmp", "");
             lastScanAdapterInfo = saved.getString("lastAdapterInfo", "");
             setStatusText(saved.getString("status", ""));
@@ -683,6 +734,8 @@ public final class MainActivity extends Activity {
         activeAdapterProfile = null;
         activeInspection = null;
         activeReadinessAssist = null;
+        activeTripSummary = null;
+        activeTripLive = null;
         activeTelemetry = null;
         activeLiveLog = null;
         activeStandaloneComparison = "";
@@ -693,6 +746,7 @@ public final class MainActivity extends Activity {
         RetainedDiagnostics.clearPendingHtml(getCacheDir());
         RetainedDiagnostics.clearPendingPdf(getCacheDir());
         RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
+        RetainedDiagnostics.clearPendingGpx(getCacheDir());
     }
 
     private boolean canPresentDialog() {
@@ -813,7 +867,8 @@ public final class MainActivity extends Activity {
         boolean hasVisualCards = !showEditor
                 && (activeTelemetry != null || activeHealthReport != null || activeReadiness != null
                 || activeVehicleInfo != null || activeBatteryReport != null
-                || activeAdapterProfile != null || activeInspection != null || activeReadinessAssist != null);
+                || activeAdapterProfile != null || activeInspection != null || activeReadinessAssist != null
+                || activeTripSummary != null || activeTripLive != null);
         toggleRawBtn.setVisibility(hasVisualCards ? View.VISIBLE : View.GONE);
         if (hasVisualCards) {
             toggleRawBtn.setText(showRawLog ? "Show visual cards" : "Show raw log");
@@ -876,7 +931,13 @@ public final class MainActivity extends Activity {
 
     private void renderDiagPanel() {
         diagPanel.removeAllViews();
-        if (activeInspection != null) {
+        if (TripSessionHost.shared().isRunning() && activeTripLive != null) {
+            renderTripLiveCards(activeTripLive);
+        } else if (activeTripSummary != null) {
+            renderTripSummaryCards(activeTripSummary);
+        } else if (activeTripLive != null) {
+            renderTripLiveCards(activeTripLive);
+        } else if (activeInspection != null) {
             renderInspectionCards(activeInspection);
         } else if (activeAdapterProfile != null) {
             renderAdapterProfileCards(activeAdapterProfile);
@@ -892,6 +953,313 @@ public final class MainActivity extends Activity {
             renderReadinessCards(activeReadiness);
         } else if (activeHealthReport != null) {
             renderHealthCards(activeHealthReport);
+        }
+    }
+
+    private void renderTripLiveCards(TripRecorder.LiveState live) {
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.VERTICAL);
+        banner.setPadding(dp(14), dp(12), dp(14), dp(12));
+        banner.setBackground(theme.borderedPanel(theme.accentSoft, theme.accent, dp(14), dp(1)));
+
+        TextView head = new TextView(this);
+        head.setText("● RECORDING TRIP · " + TripRecorder.formatDuration(live.elapsedMs)
+                + " · " + String.format(Locale.ROOT, "%.2f km", live.distanceKm));
+        head.setTextSize(15);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setTextColor(theme.accentSoftText);
+        banner.addView(head);
+
+        TextView sub = new TextView(this);
+        sub.setText(String.format(Locale.ROOT,
+                "Speed %.0f km/h · RPM %.0f · %s\n%d samples · %d GPS fixes · %d alerts\nBackground recording active — safe to lock screen or open navigation. Auto-stops 10 s after ignition OFF.",
+                live.currentSpeedKmh, live.currentRpm, live.gpsStatus,
+                live.totalSamples, live.gpsFixCount, live.alertCount));
+        sub.setTextSize(12);
+        sub.setTextColor(theme.textSecondary);
+        sub.setPadding(0, dp(4), 0, 0);
+        banner.addView(sub);
+        diagPanel.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+
+        if (!live.latestAlert.isEmpty()) {
+            LinearLayout alertBox = new LinearLayout(this);
+            alertBox.setOrientation(LinearLayout.VERTICAL);
+            alertBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+            alertBox.setBackground(theme.borderedPanel(theme.amberBg, theme.amberText, dp(12), dp(1)));
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
+            alp.topMargin = dp(8);
+            alertBox.setLayoutParams(alp);
+            TextView at = new TextView(this);
+            at.setText("Latest alert: " + live.latestAlert);
+            at.setTextSize(12);
+            at.setTypeface(Typeface.DEFAULT_BOLD);
+            at.setTextColor(theme.amberText);
+            alertBox.addView(at);
+            diagPanel.addView(alertBox);
+        }
+
+        if (!live.latestItems.isEmpty()) {
+            LinearLayout gridCard = new LinearLayout(this);
+            gridCard.setOrientation(LinearLayout.VERTICAL);
+            gridCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+            gridCard.setBackground(theme.borderedPanel(theme.surface, theme.border, dp(14), dp(1)));
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(-1, -2);
+            glp.topMargin = dp(8);
+            gridCard.setLayoutParams(glp);
+
+            TextView gt = new TextView(this);
+            gt.setText("Live Channels (" + live.latestItems.size() + " active)");
+            gt.setTextSize(13);
+            gt.setTypeface(Typeface.DEFAULT_BOLD);
+            gt.setTextColor(theme.textPrimary);
+            gridCard.addView(gt);
+
+            for (VehicleCheck.TelemetryItem item : live.latestItems) {
+                addKeyValueRow(gridCard, item.label, item.value, true);
+            }
+            diagPanel.addView(gridCard);
+        }
+    }
+
+    private void renderTripSummaryCards(TripRecorder.TripSummary trip) {
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.VERTICAL);
+        banner.setPadding(dp(14), dp(12), dp(14), dp(12));
+        boolean hasAlerts = !trip.alertEvents.isEmpty();
+        banner.setBackground(theme.borderedPanel(
+                hasAlerts ? theme.amberBg : theme.accentSoft,
+                hasAlerts ? theme.amberText : theme.accent, dp(14), dp(1)));
+
+        TextView head = new TextView(this);
+        head.setText("Trip Report · " + trip.headline());
+        head.setTextSize(15);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setTextColor(hasAlerts ? theme.amberText : theme.accentSoftText);
+        banner.addView(head);
+
+        StringBuilder subSb = new StringBuilder();
+        subSb.append(trip.profileKey);
+        if (!trip.maskedVin.isEmpty()) subSb.append(" · ").append(trip.maskedVin);
+        subSb.append('\n').append(trip.startedIso).append(" → ").append(trip.endedIso);
+        subSb.append('\n').append("Stopped: ").append(trip.stopReason);
+        subSb.append(String.format(Locale.ROOT, "\n%d samples (%.2f Hz) · %d GPS fixes · %d alerts",
+                trip.totalSamples, trip.sampleRateHz, trip.gpsFixCount, trip.alertEvents.size()));
+        if (!trip.savedFileName.isEmpty()) {
+            subSb.append("\nSaved in Trip Vault: ").append(trip.savedFileName);
+        }
+        TextView sub = new TextView(this);
+        sub.setText(subSb.toString());
+        sub.setTextSize(12);
+        sub.setTextColor(theme.textSecondary);
+        sub.setPadding(0, dp(4), 0, 0);
+        banner.addView(sub);
+
+        Button exportTripBtn = makeButton(
+                "Export Trip Report (Interactive HTML / PDF / MD / CSV / GPX)…",
+                theme.accent, theme.accentText, v -> showTripExportPicker(trip));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
+        elp.topMargin = dp(10);
+        banner.addView(exportTripBtn, elp);
+
+        Button vaultBtn = makeOutlinedButton(
+                "Browse Saved Trips (Trip Vault)…",
+                theme.surface, theme.border, theme.textPrimary, v -> openSavedTrips());
+        vaultBtn.setTextSize(13);
+        vaultBtn.setMinHeight(dp(40));
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(-1, -2);
+        vlp.topMargin = dp(6);
+        banner.addView(vaultBtn, vlp);
+
+        diagPanel.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+
+        // Route Heatmap Card
+        if (trip.hasGpsTrack()) {
+            List<String> metrics = trip.availableHeatmapMetrics();
+            String chosen = activeTripMetric;
+            if (!metrics.contains(chosen)) {
+                chosen = metrics.isEmpty() ? "Vehicle speed" : metrics.get(0);
+                activeTripMetric = chosen;
+            }
+
+            LinearLayout mapCard = new LinearLayout(this);
+            mapCard.setOrientation(LinearLayout.VERTICAL);
+            mapCard.setPadding(dp(12), dp(12), dp(12), dp(12));
+            mapCard.setBackground(theme.borderedPanel(theme.surface, theme.border, dp(14), dp(1)));
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+            mlp.topMargin = dp(8);
+            mapCard.setLayoutParams(mlp);
+
+            TextView mt = new TextView(this);
+            mt.setText("GPS Route Heatmap · " + chosen);
+            mt.setTextSize(13);
+            mt.setTypeface(Typeface.DEFAULT_BOLD);
+            mt.setTextColor(theme.textPrimary);
+            mapCard.addView(mt);
+
+            if (!metrics.isEmpty()) {
+                HorizontalScrollView hsv = new HorizontalScrollView(this);
+                hsv.setHorizontalScrollBarEnabled(false);
+                LinearLayout pillRow = new LinearLayout(this);
+                pillRow.setOrientation(LinearLayout.HORIZONTAL);
+                int maxPills = Math.min(metrics.size(), 10);
+                for (int i = 0; i < maxPills; i++) {
+                    final String metricName = metrics.get(i);
+                    boolean sel = metricName.equals(chosen);
+                    Button pill = makeOutlinedButton(metricName,
+                            sel ? theme.accent : theme.surfaceMuted,
+                            sel ? theme.accent : theme.border,
+                            sel ? theme.accentText : theme.textPrimary,
+                            v -> {
+                                activeTripMetric = metricName;
+                                renderReportView();
+                            });
+                    pill.setTextSize(11);
+                    pill.setMinHeight(dp(32));
+                    pill.setPadding(dp(10), dp(4), dp(10), dp(4));
+                    LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-2, -2);
+                    if (i > 0) plp.leftMargin = dp(6);
+                    pillRow.addView(pill, plp);
+                }
+                hsv.addView(pillRow);
+                LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
+                hlp.topMargin = dp(8);
+                mapCard.addView(hsv, hlp);
+            }
+
+            TripMapView mapView = new TripMapView(this);
+            mapView.setData(trip, chosen, theme.dark);
+            LinearLayout.LayoutParams mvLp = new LinearLayout.LayoutParams(-1, dp(240));
+            mvLp.topMargin = dp(8);
+            mapCard.addView(mapView, mvLp);
+
+            TextView mapHint = new TextView(this);
+            mapHint.setText("Export Interactive HTML for road map overlay (OpenStreetMap), synchronized multi-channel graphs & timeline scrubber.");
+            mapHint.setTextSize(11);
+            mapHint.setTextColor(theme.textSecondary);
+            mapHint.setPadding(0, dp(6), 0, 0);
+            mapCard.addView(mapHint);
+
+            diagPanel.addView(mapCard);
+        }
+
+        // Trip Analytics Card
+        LinearLayout kpiCard = new LinearLayout(this);
+        kpiCard.setOrientation(LinearLayout.VERTICAL);
+        kpiCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        kpiCard.setBackground(theme.borderedPanel(theme.surface, theme.border, dp(14), dp(1)));
+        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(-1, -2);
+        klp.topMargin = dp(8);
+        kpiCard.setLayoutParams(klp);
+
+        TextView kt = new TextView(this);
+        kt.setText("Trip Analytics & Driving Breakdown");
+        kt.setTextSize(13);
+        kt.setTypeface(Typeface.DEFAULT_BOLD);
+        kt.setTextColor(theme.textPrimary);
+        kpiCard.addView(kt);
+
+        addKeyValueRow(kpiCard, "Duration", TripRecorder.formatDuration(trip.durationMs)
+                + " (" + TripRecorder.formatDuration(trip.movingTimeMs) + " moving · "
+                + TripRecorder.formatDuration(trip.idleTimeMs) + " idle)", false);
+        addKeyValueRow(kpiCard, "Distance", String.format(Locale.ROOT, "%.2f km", trip.distanceKm)
+                + (trip.gpsDistanceKm > 0.01 && trip.obdDistanceKm > 0.01
+                ? String.format(Locale.ROOT, " (GPS %.2f · OBD %.2f)", trip.gpsDistanceKm, trip.obdDistanceKm) : ""), false);
+        addKeyValueRow(kpiCard, "Speed (Avg / Moving / Max)",
+                String.format(Locale.ROOT, "%.1f / %.1f / %.0f km/h",
+                        trip.avgSpeedKmh, trip.avgMovingSpeedKmh, trip.maxSpeedKmh), false);
+        if (trip.hasSpeedoOffset) {
+            addKeyValueRow(kpiCard, "Speedo vs GPS",
+                    String.format(Locale.ROOT, "%+.1f%% (OBD vs GPS >=25 km/h)", trip.speedoOffsetPct), false);
+        }
+        if (trip.hasAltitude) {
+            addKeyValueRow(kpiCard, "Elevation",
+                    String.format(Locale.ROOT, "+%.0f m / -%.0f m (%.0f to %.0f m)",
+                            trip.elevationGainM, trip.elevationLossM, trip.minAltitudeM, trip.maxAltitudeM), false);
+        }
+        if (trip.estimatedFuelLiters > 0.01) {
+            String fTxt = String.format(Locale.ROOT, "%.2f L", trip.estimatedFuelLiters);
+            if (trip.avgFuelL100Km > 0.1) fTxt += String.format(Locale.ROOT, " (%.1f L/100 km)", trip.avgFuelL100Km);
+            if (!trip.fuelSource.isEmpty()) fTxt += " · " + trip.fuelSource;
+            addKeyValueRow(kpiCard, "Fuel estimate", fTxt, false);
+        }
+        if (!trip.startMilSummary.isEmpty()) {
+            String mil = trip.startMilSummary;
+            if (!trip.endMilSummary.isEmpty() && !trip.endMilSummary.equals(trip.startMilSummary)) {
+                mil += " → " + trip.endMilSummary;
+            }
+            addKeyValueRow(kpiCard, "MIL / Monitors", mil, false);
+        }
+        long szTot = trip.speedZoneMs[0] + trip.speedZoneMs[1] + trip.speedZoneMs[2] + trip.speedZoneMs[3];
+        if (szTot > 0L) {
+            addKeyValueRow(kpiCard, "Speed zones",
+                    String.format(Locale.ROOT, "Idle %.0f%% · City %.0f%% · Rural %.0f%% · Hwy %.0f%%",
+                            trip.speedZoneMs[0] * 100.0 / szTot,
+                            trip.speedZoneMs[1] * 100.0 / szTot,
+                            trip.speedZoneMs[2] * 100.0 / szTot,
+                            trip.speedZoneMs[3] * 100.0 / szTot), false);
+        }
+        long rpmTot = trip.rpmBandMs[0] + trip.rpmBandMs[1] + trip.rpmBandMs[2] + trip.rpmBandMs[3];
+        if (rpmTot > 0L) {
+            addKeyValueRow(kpiCard, "RPM bands",
+                    String.format(Locale.ROOT, "<1k %.0f%% · 1-2k %.0f%% · 2-3k %.0f%% · 3k+ %.0f%%",
+                            trip.rpmBandMs[0] * 100.0 / rpmTot,
+                            trip.rpmBandMs[1] * 100.0 / rpmTot,
+                            trip.rpmBandMs[2] * 100.0 / rpmTot,
+                            trip.rpmBandMs[3] * 100.0 / rpmTot), false);
+        }
+        diagPanel.addView(kpiCard);
+
+        // Alert Events Card
+        if (!trip.alertEvents.isEmpty()) {
+            LinearLayout alertCard = new LinearLayout(this);
+            alertCard.setOrientation(LinearLayout.VERTICAL);
+            alertCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+            alertCard.setBackground(theme.borderedPanel(theme.amberBg, theme.amberText, dp(14), dp(1)));
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
+            alp.topMargin = dp(8);
+            alertCard.setLayoutParams(alp);
+
+            TextView at = new TextView(this);
+            at.setText("Sensor Alerts (" + trip.alertEvents.size() + ")");
+            at.setTextSize(13);
+            at.setTypeface(Typeface.DEFAULT_BOLD);
+            at.setTextColor(theme.amberText);
+            alertCard.addView(at);
+
+            int showMax = Math.min(trip.alertEvents.size(), 25);
+            for (int i = 0; i < showMax; i++) {
+                TripRecorder.AlertEvent ae = trip.alertEvents.get(i);
+                addKeyValueRow(alertCard,
+                        TripRecorder.formatDuration(ae.elapsedMs) + " · " + ae.sensor,
+                        ae.level.name() + " · " + ae.value + " — " + ae.message, false);
+            }
+            diagPanel.addView(alertCard);
+        }
+
+        // All Recorded Channels Card
+        if (!trip.channels.isEmpty()) {
+            LinearLayout chCard = new LinearLayout(this);
+            chCard.setOrientation(LinearLayout.VERTICAL);
+            chCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+            chCard.setBackground(theme.borderedPanel(theme.surface, theme.border, dp(14), dp(1)));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+            clp.topMargin = dp(8);
+            chCard.setLayoutParams(clp);
+
+            TextView ct = new TextView(this);
+            ct.setText("All Recorded Channels (" + trip.channels.size() + ") — Min / Avg / Max");
+            ct.setTextSize(13);
+            ct.setTypeface(Typeface.DEFAULT_BOLD);
+            ct.setTextColor(theme.textPrimary);
+            chCard.addView(ct);
+
+            for (TripRecorder.ChannelStats cs : trip.channels.values()) {
+                if (cs.count == 0) continue;
+                addKeyValueRow(chCard, cs.name,
+                        cs.formatVal(cs.min) + "  /  " + cs.formatVal(cs.avg()) + "  /  " + cs.formatVal(cs.max),
+                        true);
+            }
+            diagPanel.addView(chCard);
         }
     }
 
@@ -2837,12 +3205,15 @@ public final class MainActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle b) {
         boolean writeRunning = WriteSessionHost.shared().isRunning();
+        boolean tripRunning = TripSessionHost.shared().isRunning();
         b.putString("started", started);
         b.putString("reportStatus", writeRunning ? "ETACS write running in background…"
-                : (session == null ? reportStatus : interruption()));
+                : (tripRunning ? TripSessionHost.shared().latestStatus()
+                : (session == null ? reportStatus : interruption())));
         b.putString("summaryText", summaryText);
         b.putString("standaloneCmp", activeStandaloneComparison);
         b.putString("lastAdapterInfo", lastScanAdapterInfo);
+        b.putString("tripMetric", activeTripMetric);
         b.putInt("activeTab", activeTab);
         b.putBoolean("liveCap", editor.liveSessionCapture);
         b.putBoolean("expKon", editor.exportedKon);
@@ -2853,7 +3224,8 @@ public final class MainActivity extends Activity {
         long diagToken = RetainedDiagnostics.shared().save(
                 activeHealthReport, activeReadiness, activeTelemetry, activeLiveLog,
                 activeVehicleInfo, activeBatteryReport,
-                activeAdapterProfile, activeInspection, activeReadinessAssist);
+                activeAdapterProfile, activeInspection, activeReadinessAssist,
+                activeTripSummary);
         b.putLong("diagToken", diagToken);
         b.putBoolean("showRawLog", showRawLog);
         b.putBoolean("secDiagOpen", secDiagOpen);
@@ -2862,7 +3234,8 @@ public final class MainActivity extends Activity {
         b.putString("filter", filterBox.getText().toString());
         b.putBoolean("modOnly", modifiedOnlyBox.isChecked());
         b.putString("status", writeRunning ? "ETACS write running in background…"
-                : (session == null ? status.getText().toString() : interruption()));
+                : (tripRunning ? TripSessionHost.shared().latestStatus()
+                : (session == null ? status.getText().toString() : interruption())));
         Etacs.Capture cap = editor.activeCapture;
         if (cap != null && cap.hasCoding()) {
             b.putString("cap_part", cap.part);
@@ -2896,6 +3269,18 @@ public final class MainActivity extends Activity {
                 handleWriteCompletion(snap.pendingCompletion);
                 return;
             }
+        }
+        TripSessionHost.Completion pendingTrip = TripSessionHost.shared().attach(tripListener);
+        if (TripSessionHost.shared().isRunning()) {
+            activeTripLive = TripSessionHost.shared().latestLiveState();
+            String liveSum = TripSessionHost.shared().latestSummaryText();
+            if (liveSum != null && !liveSum.isEmpty()) summaryText = liveSum;
+            enterBusyUi(Mode.TRIP_RECORD, TripSessionHost.shared().latestStatus());
+            return;
+        }
+        if (pendingTrip != null) {
+            handleTripCompletion(pendingTrip);
+            return;
         }
         if (session == null) refresh();
     }
@@ -2997,7 +3382,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
         super.onRequestPermissionsResult(code, permissions, grants);
-        if (code == 1) refresh();
+        if (code == 1) {
+            refresh();
+        } else if (code == REQ_TRIP_PERMS) {
+            if (pendingTripStartAfterPerm) {
+                pendingTripStartAfterPerm = false;
+                launchTripRecorder();
+            }
+        }
     }
 
     private void vehicleActions(boolean visible) {
@@ -3007,6 +3399,7 @@ public final class MainActivity extends Activity {
         secToolsRoot.setVisibility(running ? View.GONE : View.VISIBLE);
         restoreTile.setVisibility((visible && !running) ? View.VISIBLE : View.GONE);
         inspectTile.setVisibility(running ? View.GONE : View.VISIBLE);
+        if (tripsTile != null) tripsTile.setVisibility(running ? View.GONE : View.VISIBLE);
     }
 
     private String fullReportText() {
@@ -3104,6 +3497,84 @@ public final class MainActivity extends Activity {
         createDocument(REQ_SAVE_MD, "text/markdown", pendingExportFileName);
     }
 
+    private void showTripExportPicker(TripRecorder.TripSummary trip) {
+        if (trip == null || !canPresentDialog() || isSessionActive()) return;
+        List<String> options = new ArrayList<>();
+        options.add("Interactive HTML5 Trip Report (.html) — map, heatmaps, charts & scrubber");
+        options.add("Vector PDF Trip Report (.pdf) — route heatmaps, charts & sensor table");
+        options.add("Markdown Trip Report (.md) — GitHub, Obsidian & notes");
+        options.add("Merged OBD + GPS CSV (.csv) — spreadsheet & analysis");
+        if (trip.hasGpsTrack()) {
+            options.add("Standard GPX 1.1 Track (.gpx) — GPS route with OBD extensions");
+        }
+        dialog().setTitle("Export Trip Report")
+                .setItems(options.toArray(new String[0]), (d, which) -> {
+                    if (isSessionActive()) return;
+                    if (which == 0) exportTripHtml(trip);
+                    else if (which == 1) exportTripPdf(trip);
+                    else if (which == 2) exportTripMarkdown(trip);
+                    else if (which == 3) exportTripCsv(trip);
+                    else if (which == 4) exportTripGpx(trip);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void exportTripHtml(TripRecorder.TripSummary trip) {
+        if (trip == null) return;
+        byte[] bytes = TripReport.htmlBytes(trip);
+        pendingBytes = bytes;
+        RetainedDiagnostics.writePendingHtml(getCacheDir(), bytes);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_HTML;
+        pendingExportFileName = trip.suggestedFileName(".html");
+        createDocument(REQ_SAVE_HTML, "text/html", pendingExportFileName);
+    }
+
+    private void exportTripPdf(TripRecorder.TripSummary trip) {
+        if (trip == null) return;
+        byte[] bytes = TripReport.pdfBytes(trip);
+        pendingBytes = bytes;
+        RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_PDF;
+        pendingExportFileName = trip.suggestedFileName(".pdf");
+        createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
+    }
+
+    private void exportTripMarkdown(TripRecorder.TripSummary trip) {
+        if (trip == null) return;
+        byte[] bytes = TripReport.markdownBytes(trip);
+        pendingBytes = bytes;
+        RetainedDiagnostics.writePendingMarkdown(getCacheDir(), bytes);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_MD;
+        pendingExportFileName = trip.suggestedFileName(".md");
+        createDocument(REQ_SAVE_MD, "text/markdown", pendingExportFileName);
+    }
+
+    private void exportTripCsv(TripRecorder.TripSummary trip) {
+        if (trip == null) return;
+        byte[] bytes = TripReport.csvBytes(trip);
+        pendingBytes = bytes;
+        RetainedDiagnostics.writePendingCsv(getCacheDir(), bytes);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_CSV;
+        pendingExportFileName = trip.suggestedFileName(".csv");
+        createDocument(REQ_SAVE_CSV, "text/csv", pendingExportFileName);
+    }
+
+    private void exportTripGpx(TripRecorder.TripSummary trip) {
+        if (trip == null) return;
+        byte[] bytes = TripReport.gpxBytes(trip);
+        pendingBytes = bytes;
+        RetainedDiagnostics.writePendingGpx(getCacheDir(), bytes);
+        pendingExportOriginal = false;
+        pendingExportReq = REQ_SAVE_GPX;
+        pendingExportFileName = trip.suggestedFileName(".gpx");
+        createDocument(REQ_SAVE_GPX, "application/gpx+xml", pendingExportFileName);
+    }
+
     private void exportUnappliedCustomEdits(String vin, String part, byte[] customBytes) {
         if (customBytes == null || customBytes.length == 0) return;
         String partTag = (part == null || part.isEmpty()) ? "ETACS" : part;
@@ -3121,34 +3592,52 @@ public final class MainActivity extends Activity {
             return summaryText.isEmpty() ? null : fullReportText().getBytes(StandardCharsets.UTF_8);
         }
         if (request == REQ_SAVE_CSV) {
+            byte[] cached = RetainedDiagnostics.readPendingCsv(getCacheDir());
+            if (cached != null) return cached;
+            if (activeTripSummary != null) return TripReport.csvBytes(activeTripSummary);
             if (activeLiveLog != null && activeLiveLog.rowCount() > 0) {
                 return activeLiveLog.toCsvBytes();
             }
-            return RetainedDiagnostics.readPendingCsv(getCacheDir());
+            return null;
         }
         if (request == REQ_SAVE_HTML) {
+            byte[] cached = RetainedDiagnostics.readPendingHtml(getCacheDir());
+            if (cached != null) return cached;
+            if (activeTripSummary != null) return TripReport.htmlBytes(activeTripSummary);
             if (activeInspection != null) return activeInspection.htmlBytes();
             if (activeHealthReport != null) {
                 return InspectionReport.Report.forHealthScan(
                         VERSION, activeHealthReport, "", "", lastScanAdapterInfo).htmlBytes();
             }
-            return RetainedDiagnostics.readPendingHtml(getCacheDir());
+            return null;
         }
         if (request == REQ_SAVE_PDF) {
+            byte[] cached = RetainedDiagnostics.readPendingPdf(getCacheDir());
+            if (cached != null) return cached;
+            if (activeTripSummary != null) return TripReport.pdfBytes(activeTripSummary);
             if (activeInspection != null) return activeInspection.pdfBytes();
             if (activeHealthReport != null) {
                 return InspectionReport.Report.forHealthScan(
                         VERSION, activeHealthReport, "", "", lastScanAdapterInfo).pdfBytes();
             }
-            return RetainedDiagnostics.readPendingPdf(getCacheDir());
+            return null;
         }
         if (request == REQ_SAVE_MD) {
+            byte[] cached = RetainedDiagnostics.readPendingMarkdown(getCacheDir());
+            if (cached != null) return cached;
+            if (activeTripSummary != null) return TripReport.markdownBytes(activeTripSummary);
             if (activeInspection != null) return activeInspection.markdownBytes();
             if (activeHealthReport != null) {
                 return InspectionReport.Report.forHealthScan(
                         VERSION, activeHealthReport, "", "", lastScanAdapterInfo).markdownBytes();
             }
-            return RetainedDiagnostics.readPendingMarkdown(getCacheDir());
+            return null;
+        }
+        if (request == REQ_SAVE_GPX) {
+            byte[] cached = RetainedDiagnostics.readPendingGpx(getCacheDir());
+            if (cached != null) return cached;
+            if (activeTripSummary != null) return TripReport.gpxBytes(activeTripSummary);
+            return null;
         }
         if (request == REQ_SAVE_STAGED_CUF) {
             return RetainedDiagnostics.readPendingUnappliedCuf(getCacheDir());
@@ -3182,6 +3671,7 @@ public final class MainActivity extends Activity {
             if (reqCode == REQ_SAVE_HTML) RetainedDiagnostics.clearPendingHtml(getCacheDir());
             if (reqCode == REQ_SAVE_PDF) RetainedDiagnostics.clearPendingPdf(getCacheDir());
             if (reqCode == REQ_SAVE_MD) RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
+            if (reqCode == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
             Toast.makeText(this, "No file picker available. Use Copy results.", Toast.LENGTH_LONG).show();
         }
     }
@@ -3240,12 +3730,14 @@ public final class MainActivity extends Activity {
             if (request == REQ_SAVE_HTML) RetainedDiagnostics.clearPendingHtml(getCacheDir());
             if (request == REQ_SAVE_PDF) RetainedDiagnostics.clearPendingPdf(getCacheDir());
             if (request == REQ_SAVE_MD) RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
+            if (request == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
             return;
         }
         boolean isSaveReq = request == REQ_SAVE_REPORT || request == REQ_SAVE_KON
                 || request == REQ_SAVE_CUF || request == REQ_SAVE_STAGED_CUF
                 || request == REQ_SAVE_CSV || request == REQ_SAVE_HTML
-                || request == REQ_SAVE_PDF || request == REQ_SAVE_MD;
+                || request == REQ_SAVE_PDF || request == REQ_SAVE_MD
+                || request == REQ_SAVE_GPX;
         if (isSaveReq && exportData == null) {
             exportData = rebuildExportBytes(request, wasOriginal);
             if (exportData == null) {
@@ -3282,6 +3774,8 @@ public final class MainActivity extends Activity {
                         RetainedDiagnostics.clearPendingPdf(getCacheDir());
                     } else if (request == REQ_SAVE_MD) {
                         RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
+                    } else if (request == REQ_SAVE_GPX) {
+                        RetainedDiagnostics.clearPendingGpx(getCacheDir());
                     }
                     ui.post(() -> {
                         if (editor.activeCapture == currentCap) {
@@ -3306,13 +3800,15 @@ public final class MainActivity extends Activity {
                             ? (indexed ? "Staged Custom edits (.cuf) exported & indexed"
                                     : "Staged Custom edits (.cuf) exported (library indexing failed)")
                             : request == REQ_SAVE_CSV
-                            ? "Live CSV log saved"
+                            ? "CSV telemetry saved"
                             : request == REQ_SAVE_PDF
                             ? "PDF report saved"
                             : request == REQ_SAVE_HTML
                             ? "HTML report saved"
                             : request == REQ_SAVE_MD
                             ? "Markdown report saved"
+                            : request == REQ_SAVE_GPX
+                            ? "GPX track saved"
                             : "Report saved";
                     notifyUser(what);
                 } else if (request == REQ_LOAD_FILE) {
@@ -3395,6 +3891,7 @@ public final class MainActivity extends Activity {
                 else if (request == REQ_SAVE_HTML) RetainedDiagnostics.clearPendingHtml(getCacheDir());
                 else if (request == REQ_SAVE_PDF) RetainedDiagnostics.clearPendingPdf(getCacheDir());
                 else if (request == REQ_SAVE_MD) RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
+                else if (request == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
             }
         }, "report-file").start();
     }
@@ -3688,20 +4185,267 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private File tripsDir() {
+        return new File(getFilesDir(), "trips");
+    }
+
+    private void confirmTripRecorder() {
+        if (isSessionActive()) {
+            setStatusText("Wait for the active session to finish first.");
+            return;
+        }
+        if (!canPresentDialog()) return;
+        if (picker.getSelectedItemPosition() <= 0) {
+            setStatusText("Choose your OBD adapter first.");
+            return;
+        }
+        dialog()
+                .setTitle("Continuous Trip Recorder (OBD + GPS)")
+                .setMessage("Start after turning ignition ON (or engine running).\n\n"
+                        + "• Auto-discovers & records all supported OBD-II Mode 01 sensors continuously.\n"
+                        + "• Fuses phone GPS route, altitude & speed for heatmaps and speedometer offset.\n"
+                        + "• Runs in a background service so you can lock the screen or use navigation.\n"
+                        + "• Auto-stops & saves 10 seconds after ignition OFF (safe through Auto Stop & Go at traffic lights), or whenever you tap Stop & Save.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Start recording", (d, w) -> requestTripPermissionsAndLaunch())
+                .show();
+    }
+
+    private void requestTripPermissionsAndLaunch() {
+        if (isSessionActive()) return;
+        List<String> needed = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!needed.isEmpty()) {
+            pendingTripStartAfterPerm = true;
+            requestPermissions(needed.toArray(new String[0]), REQ_TRIP_PERMS);
+            return;
+        }
+        launchTripRecorder();
+    }
+
+    private void launchTripRecorder() {
+        if (isSessionActive()) {
+            setStatusText("Wait for the active session to finish first.");
+            return;
+        }
+        if (permissionNeeded) {
+            requestPermissions(new String[]{PERMISSION}, 1);
+            return;
+        }
+        int index = picker.getSelectedItemPosition() - 1;
+        if (index < 0 || index >= devices.size()) {
+            setStatusText("Choose your OBD adapter first.");
+            return;
+        }
+        BluetoothDevice device = devices.get(index);
+        String profileKey = rememberedProfileForAdapter(device.getAddress());
+        if (profileKey.isEmpty()) profileKey = "OBD Vehicle";
+
+        started = VehicleCheck.timestamp();
+        reportStatus = "";
+        summaryText = "";
+        libraryScanToken++;
+        loadCaptureIntoEditor(null, false, true);
+        clearDiagnosticResults();
+        activeTripMetric = "Vehicle speed";
+        filterBox.setText("");
+        modifiedOnlyBox.setChecked(false);
+
+        boolean launched = TripSessionHost.shared().start(
+                new BluetoothWriteTransport(device),
+                tripsDir(),
+                profileKey,
+                "",
+                tripListener);
+        if (!launched) {
+            setStatusText("Trip recording is already running.");
+            return;
+        }
+        try {
+            TripRecorderService.startRecordingService(this);
+        } catch (RuntimeException ignored) {
+            // In-app recording still proceeds even if OEM restricts FGS launch.
+        }
+        enterBusyUi(Mode.TRIP_RECORD, "Connecting Bluetooth adapter for continuous trip recording…");
+    }
+
+    private void handleTripCompletion(TripSessionHost.Completion c) {
+        TripRecorderService.stopRecordingService(this);
+        exitBusyUi();
+        clearDiagnosticResults();
+        activeTripSummary = c.summary;
+        reportStatus = c.message;
+        if (c.summary != null) {
+            summaryText = formatTripPlainText(c.summary);
+        } else {
+            String fallback = TripSessionHost.shared().latestSummaryText();
+            summaryText = fallback == null ? "" : fallback;
+        }
+        renderReportView();
+        setStatusText(c.message);
+    }
+
+    private void openSavedTrips() {
+        if (isSessionActive() || !canPresentDialog()) return;
+        final int scanToken = ++libraryScanToken;
+        final File dir = tripsDir();
+        setStatusText("Loading saved trips…");
+        new Thread(() -> {
+            List<TripRecorder.SavedTripEntry> entries = TripRecorder.listSaved(dir);
+            ui.post(() -> {
+                if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+                if (entries.isEmpty()) {
+                    setStatusText("No saved trips yet.");
+                    dialog()
+                            .setTitle("Saved trips (Trip Vault)")
+                            .setMessage("No trips recorded yet.\n\nStart Continuous Trip Recorder from the Diagnostics section to log OBD-II + GPS trips automatically. Completed trips are saved here for offline viewing, route heatmaps, and export (Interactive HTML, PDF, Markdown, CSV, GPX).")
+                            .setPositiveButton("Close", null)
+                            .show();
+                    return;
+                }
+                setStatusText("Loaded " + entries.size() + (entries.size() == 1 ? " saved trip." : " saved trips."));
+                String[] labels = new String[entries.size()];
+                for (int i = 0; i < entries.size(); i++) {
+                    TripRecorder.SavedTripEntry e = entries.get(i);
+                    String nick = vehicleNickname(e.profileKey);
+                    String vehicle = nick.isEmpty() ? e.profileKey : (nick + " (" + e.profileKey + ")");
+                    labels[i] = e.startedIso + " · " + vehicle + "\n"
+                            + e.headline + " · " + e.totalSamples + " samples"
+                            + (e.gpsFixCount > 0 ? (" · " + e.gpsFixCount + " GPS") : " · OBD only")
+                            + (e.alertCount > 0 ? (" · " + e.alertCount + " alerts") : "");
+                }
+                dialog()
+                        .setTitle("Saved trips (" + entries.size() + ")")
+                        .setItems(labels, (d, which) -> showSavedTripActions(entries.get(which), scanToken))
+                        .setNegativeButton("Close", null)
+                        .show();
+            });
+        }, "trip-vault-list").start();
+    }
+
+    private void showSavedTripActions(TripRecorder.SavedTripEntry entry, int scanToken) {
+        if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+        String[] opts = new String[]{
+                "Open Trip Report (Map, Heatmap & Analytics)",
+                "Export Trip Report (HTML / PDF / MD / CSV / GPX)…",
+                "Delete saved trip"
+        };
+        dialog()
+                .setTitle(entry.startedIso)
+                .setItems(opts, (d, which) -> {
+                    if (scanToken != libraryScanToken || isSessionActive()) return;
+                    if (which == 0 || which == 1) {
+                        final boolean exportAfter = (which == 1);
+                        setStatusText("Loading trip " + entry.fileName + "…");
+                        new Thread(() -> {
+                            TripRecorder.TripSummary loaded = TripRecorder.loadFromFile(entry.file);
+                            ui.post(() -> {
+                                if (scanToken != libraryScanToken || isFinishing() || isDestroyed() || isSessionActive()) return;
+                                if (loaded == null) {
+                                    setStatusText("Could not load trip file.");
+                                    Toast.makeText(this, "Could not load saved trip file.", Toast.LENGTH_LONG).show();
+                                    return;
+                                }
+                                clearDiagnosticResults();
+                                loadCaptureIntoEditor(null, false, true);
+                                activeTripSummary = loaded;
+                                activeTripMetric = "Vehicle speed";
+                                started = loaded.startedIso;
+                                reportStatus = "Loaded saved trip from Trip Vault.";
+                                summaryText = formatTripPlainText(loaded);
+                                activeTab = TAB_SUMMARY;
+                                setStatusText("Loaded trip · " + loaded.headline());
+                                renderReportView();
+                                if (exportAfter) showTripExportPicker(loaded);
+                            });
+                        }, "trip-vault-load").start();
+                    } else if (which == 2) {
+                        dialog()
+                                .setTitle("Delete saved trip?")
+                                .setMessage("Permanently remove " + entry.fileName + " (" + entry.headline + ") from the Trip Vault?")
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Delete", (d2, w2) -> {
+                                    boolean deleted = TripRecorder.deleteTrip(entry.file);
+                                    if (deleted && activeTripSummary != null
+                                            && entry.fileName.equals(activeTripSummary.savedFileName)) {
+                                        activeTripSummary = null;
+                                        summaryText = "";
+                                        renderReportView();
+                                    }
+                                    setStatusText(deleted ? "Deleted trip " + entry.fileName : "Could not delete trip.");
+                                })
+                                .show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static String formatTripPlainText(TripRecorder.TripSummary t) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Continuous Trip Report · Diamond Controller ").append(t.appVersion).append('\n');
+        sb.append("Vehicle · ").append(t.profileKey);
+        if (!t.maskedVin.isEmpty()) sb.append(" (").append(t.maskedVin).append(')');
+        sb.append('\n');
+        sb.append("Started · ").append(t.startedIso).append('\n');
+        sb.append("Ended · ").append(t.endedIso).append('\n');
+        sb.append("Stopped · ").append(t.stopReason).append('\n');
+        sb.append("Duration · ").append(TripRecorder.formatDuration(t.durationMs))
+          .append(" (").append(TripRecorder.formatDuration(t.movingTimeMs)).append(" moving · ")
+          .append(TripRecorder.formatDuration(t.idleTimeMs)).append(" idle)\n");
+        sb.append(String.format(Locale.ROOT, "Distance · %.2f km (GPS %.2f km · OBD %.2f km)\n",
+                t.distanceKm, t.gpsDistanceKm, t.obdDistanceKm));
+        sb.append(String.format(Locale.ROOT, "Speed · Avg %.1f · Moving %.1f · Max %.0f km/h\n",
+                t.avgSpeedKmh, t.avgMovingSpeedKmh, t.maxSpeedKmh));
+        if (t.hasSpeedoOffset) {
+            sb.append(String.format(Locale.ROOT, "Speedo vs GPS · %+.1f%%\n", t.speedoOffsetPct));
+        }
+        if (t.hasAltitude) {
+            sb.append(String.format(Locale.ROOT, "Elevation · +%.0f m / -%.0f m (%.0f to %.0f m)\n",
+                    t.elevationGainM, t.elevationLossM, t.minAltitudeM, t.maxAltitudeM));
+        }
+        if (t.estimatedFuelLiters > 0.01) {
+            sb.append(String.format(Locale.ROOT, "Fuel · %.2f L", t.estimatedFuelLiters));
+            if (t.avgFuelL100Km > 0.1) sb.append(String.format(Locale.ROOT, " (%.1f L/100 km)", t.avgFuelL100Km));
+            if (!t.fuelSource.isEmpty()) sb.append(" · ").append(t.fuelSource);
+            sb.append('\n');
+        }
+        sb.append(String.format(Locale.ROOT, "Capture · %d samples (%.2f Hz) · %d GPS fixes · %d alerts\n",
+                t.totalSamples, t.sampleRateHz, t.gpsFixCount, t.alertEvents.size()));
+        if (!t.channels.isEmpty()) {
+            sb.append("\nRecorded Channels (Min / Avg / Max)\n");
+            for (TripRecorder.ChannelStats cs : t.channels.values()) {
+                if (cs.count == 0) continue;
+                sb.append("  ").append(cs.name).append(" · ")
+                  .append(cs.formatVal(cs.min)).append(" / ")
+                  .append(cs.formatVal(cs.avg())).append(" / ")
+                  .append(cs.formatVal(cs.max)).append('\n');
+            }
+        }
+        return sb.toString().trim();
+    }
+
     private void enterBusyUi(Mode mode, String statusText) {
         activeTab = TAB_SUMMARY;
         renderReportView();
-        scroll.setKeepScreenOn(true);
+        scroll.setKeepScreenOn(mode != Mode.TRIP_RECORD);
         vehicleActions(false);
         adapterCaption.setVisibility(View.GONE);
         settings.setVisibility(View.GONE);
         picker.setVisibility(View.GONE);
         boolean isCriticalWrite = mode == Mode.WRITE_CUSTOM || mode == Mode.WRITE_VARIANT;
         action.setEnabled(true);
-        action.setText(isLiveMode(mode) ? "Stop live"
+        action.setText(mode == Mode.TRIP_RECORD ? "Stop & save trip"
+                : (isLiveMode(mode) ? "Stop live"
                 : (mode == Mode.BATTERY_TEST ? "Stop test"
                 : (mode == Mode.READINESS_ASSIST ? "Stop assistant"
-                : (isCriticalWrite ? "Force cancel write" : "Cancel"))));
+                : (isCriticalWrite ? "Force cancel write" : "Cancel")))));
         action.setBackground(theme.ripplePanel(isCriticalWrite ? theme.rust : theme.accent, dp(12)));
         scroll.scrollTo(0, 0);
         setStatusText(statusText);
@@ -3739,6 +4483,11 @@ public final class MainActivity extends Activity {
     }
 
     private void startOrCancel(Mode mode, VehicleCheck.WriteRequest writeReq, VehicleCheck.ClearRequest clearReq) {
+        if (TripSessionHost.shared().isRunning()) {
+            TripSessionHost.shared().requestStop();
+            setStatusText("Stopping & saving trip…");
+            return;
+        }
         if (WriteSessionHost.shared().isRunning()) {
             Mode runningMode = WriteSessionHost.shared().activeMode();
             if (runningMode == Mode.WRITE_CUSTOM || runningMode == Mode.WRITE_VARIANT) {
@@ -3893,8 +4642,9 @@ public final class MainActivity extends Activity {
         resumed = false;
         libraryScanToken++;
         if (session != null) session.stop(interruption(), null, null, null, null, null, null, null, null, null, null);
-        // Detach UI from any active write WITHOUT cancelling or closing the Bluetooth socket (#24).
+        // Detach UI from any active write or background trip WITHOUT cancelling or closing the Bluetooth socket (#24).
         WriteSessionHost.shared().detach(writeListener);
+        TripSessionHost.shared().detach(tripListener);
         super.onStop();
     }
 
@@ -3907,6 +4657,7 @@ public final class MainActivity extends Activity {
             RetainedDiagnostics.clearPendingHtml(getCacheDir());
             RetainedDiagnostics.clearPendingPdf(getCacheDir());
             RetainedDiagnostics.clearPendingMarkdown(getCacheDir());
+            RetainedDiagnostics.clearPendingGpx(getCacheDir());
         }
         super.onDestroy();
     }
@@ -3985,6 +4736,8 @@ public final class MainActivity extends Activity {
             if (adapterInfo != null && !adapterInfo.isEmpty()) {
                 lastScanAdapterInfo = adapterInfo;
             }
+            activeTripSummary = null;
+            activeTripLive = null;
 
             if (inspection != null) {
                 activeInspection = inspection;

@@ -385,7 +385,7 @@ public final class VehicleTest {
         assert StoredCodes.decode("7E8024301", "7E8").contains("unknown");
         assert StoredCodes.decode("7E8037F0311", "7E8").contains("unknown");
         assert StoredCodes.decode("NO DATA", "7E8").contains("unknown");
-        assert Parameter.values().length == 26;
+        assert Parameter.values().length == 32;
         assert Parameter.MODULE.decode("3744").equals("14.148 V");
         assert Parameter.RPM.decode("0D4B").equals("850.75 rpm");
         assert Parameter.MONITORS.decode("00080000").contains("compression ignition");
@@ -3103,7 +3103,7 @@ public final class VehicleTest {
         }
 
         // 28h. #93: Shared APP_VERSION constant matches InspectionReport output
-        assert InspectionReport.APP_VERSION.equals("1.3.1")
+        assert InspectionReport.APP_VERSION.equals("1.4.0")
                 && inspRep.appVersion.equals(InspectionReport.APP_VERSION);
 
         // 28i. #94: PDF and Markdown never label missing sensors or active warnings (11.9V, MIL ON) as OK
@@ -3259,7 +3259,299 @@ public final class VehicleTest {
         assert hs0a.lastHealthReport() != null && hs0a.lastHealthReport().incomplete
                 && hs0a.lastHealthReport().headline().contains("OBD 0A unavailable");
 
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & v1.3.1 audit (#85-#96) checks passed");
+        // =========================================================================
+        // 29. v1.4.0 Continuous Trip Recorder, GPS Telemetry Fusion & Trip Reports
+        // =========================================================================
+
+        // 29a. Extended Mode 01 PIDs (TIMING_ADV, FUEL_LEVEL, CATALYST_S2, AMBIENT_TEMP, OIL_TEMP, FUEL_RATE)
+        assert Parameter.TIMING_ADV.decode("90").equals("8.0°") : Parameter.TIMING_ADV.decode("90");
+        assert Parameter.FUEL_LEVEL.decode("80").equals("50.2%") : Parameter.FUEL_LEVEL.decode("80");
+        assert Parameter.CATALYST_S2.decode("1900").equals("600.0 °C") : Parameter.CATALYST_S2.decode("1900");
+        assert Parameter.AMBIENT_TEMP.decode("3C").equals("20 °C") : Parameter.AMBIENT_TEMP.decode("3C");
+        assert Parameter.OIL_TEMP.decode("82").equals("90 °C") : Parameter.OIL_TEMP.decode("82");
+        assert Parameter.FUEL_RATE.decode("0078").equals("6.00 L/h") : Parameter.FUEL_RATE.decode("0078");
+
+        // 29b. TripRecorder analytics: GPS distance + jump/jitter rejection, elevation hysteresis,
+        //      speedo vs GPS offset, fuel consumption (01 5E & MAF diesel), zones/bands, alert cooldown & compaction
+        long t0 = 1766920000000L;
+        TripRecorder rec = new TripRecorder(t0, "2026-12-28 11:00:00 +0000", InspectionReport.APP_VERSION);
+        rec.setMetadata("ELM327 v1.5 · 14.2V", "ETACS 8637A644", "JMBXNGA2WCZ999888", "01 05 0B 0C 0D 10 33 5E", true);
+        rec.setStartMilSummary("MIL off, stored codes 0, compression ignition");
+        rec.setEndMilSummary("MIL off, stored codes 0, compression ignition");
+
+        // Build 12 samples over 66 seconds: idle -> city -> rural -> highway + elevation climb/descent + overboost alert + GPS jump filter
+        double[] lats = {59.32930, 59.32931, 59.33020, 59.33150, 59.33320, 59.33550, 59.33820, 59.34120, 59.34420, 59.34720, 59.35020, 59.35320};
+        double[] lons = {18.06860, 18.06861, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860, 18.06860};
+        double[] alts = {20.0, 21.0, 26.0, 35.0, 48.0, 62.0, 58.0, 52.0, 45.0, 40.0, 36.0, 35.0};
+        double[] obdSpds = {0, 0, 32, 48, 66, 84, 105, 108, 104, 82, 54, 0};
+        double[] gpsSpds = {0, 0, 30, 45, 62, 80, 100, 103, 99, 78, 52, 0};
+        int[] rpms = {820, 820, 1650, 1950, 2250, 2500, 3150, 3200, 3050, 2350, 1800, 810};
+        int[] boosts = {4, 5, 45, 78, 110, 145, 190, 188, 120, 85, 40, 3};
+
+        for (int i = 0; i < lats.length; i++) {
+            long tsMs = t0 + i * 6000L;
+            List<VehicleCheck.TelemetryItem> items = Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Adapter voltage", "14.2V", "Power", false),
+                    new VehicleCheck.TelemetryItem("Vehicle speed", ((int) obdSpds[i]) + " km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", rpms[i] + " rpm", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Coolant", (75 + i * 2) + " °C", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Boost (gauge)", "+" + boosts[i] + " kPa (+0.00 bar)", "Air & Turbo", boosts[i] >= 180),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel & Emissions", false)
+            );
+            TripRecorder.GpsFix gps = new TripRecorder.GpsFix(
+                    tsMs, lats[i], lons[i], alts[i], true, gpsSpds[i], true, 0f, true, 5f, true, "gps");
+            rec.record(tsMs, "2026-12-28 11:00:" + String.format(Locale.ROOT, "%02d", (i * 6) % 60) + " +0000", items, gps);
+        }
+        // Inject an unrealistic 50 km GPS teleport jump -> must be rejected by Haversine jump filter!
+        rec.record(t0 + 70_000L, "2026-12-28 11:01:10 +0000",
+                Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "0 km/h", "Engine", false)),
+                new TripRecorder.GpsFix(t0 + 70_000L, 59.95000, 18.06860, 35.0, true, 0.0, true, 0f, false, 5f, true, "gps"));
+
+        TripRecorder.TripSummary tripSum = rec.buildSummary("Stopped by user", t0 + 70_000L, "2026-12-28 11:01:10 +0000");
+        assert tripSum.totalSamples == 13 && tripSum.gpsFixCount == 12 : "samples=" + tripSum.totalSamples + " gps=" + tripSum.gpsFixCount;
+        assert tripSum.maskedVin.contains("***") && !tripSum.maskedVin.contains("JMBXNGA2WCZ999888") : tripSum.maskedVin;
+        assert tripSum.gpsDistanceKm > 2.0 && tripSum.gpsDistanceKm < 4.0 : "Jump filter failed: gpsKm=" + tripSum.gpsDistanceKm;
+        assert tripSum.obdDistanceKm > 0.5 && tripSum.maxSpeedKmh >= 108.0 : "obdKm=" + tripSum.obdDistanceKm;
+        assert tripSum.hasSpeedoOffset && tripSum.speedoOffsetPct > 3.0 && tripSum.speedoOffsetPct < 8.0 : "speedoOffset=" + tripSum.speedoOffsetPct;
+        assert tripSum.hasAltitude && tripSum.elevationGainM > 35.0 && tripSum.elevationLossM > 20.0
+                && tripSum.minAltitudeM == 20.0 && tripSum.maxAltitudeM == 62.0 : "elev=" + tripSum.elevationGainM + "/" + tripSum.elevationLossM;
+        assert tripSum.estimatedFuelLiters > 0.08 && tripSum.fuelSource.equals("ECU Fuel Rate (01 5E)") : tripSum.fuelSource;
+        assert tripSum.speedZoneMs[0] > 0 && tripSum.speedZoneMs[1] > 0 && tripSum.speedZoneMs[2] > 0 && tripSum.speedZoneMs[3] > 0;
+        assert tripSum.rpmBandMs[0] > 0 && tripSum.rpmBandMs[1] > 0 && tripSum.rpmBandMs[2] > 0 && tripSum.rpmBandMs[3] > 0;
+        // Overboost at i=6 (+190 kPa) and i=7 (+188 kPa, 6 s later) must deduplicate to 1 episode via 30 s cooldown!
+        int boostAlertCount = 0;
+        for (TripRecorder.AlertEvent ae : tripSum.alertEvents) {
+            if ("Boost (gauge)".equals(ae.sensor)) boostAlertCount++;
+        }
+        assert boostAlertCount == 1 : "Expected 1 deduplicated boost alert, got " + boostAlertCount;
+
+        // MAF diesel fuel estimation fallback (when 01 5E is absent)
+        TripRecorder mafRec = new TripRecorder(t0, "2026-12-28 11:05:00 +0000", InspectionReport.APP_VERSION);
+        mafRec.setMetadata("ELM327", "ASX", "", "0C 0D 10", true);
+        List<VehicleCheck.TelemetryItem> mafItems = Arrays.asList(
+                new VehicleCheck.TelemetryItem("Vehicle speed", "80 km/h", "Engine", false),
+                new VehicleCheck.TelemetryItem("Air mass flow", "30.00 g/s", "Air & Turbo", false));
+        for (int i = 0; i <= 60; i++) {
+            mafRec.record(t0 + i * 10_000L, "2026-12-28 11:05:00 +0000", mafItems, null);
+        }
+        TripRecorder.TripSummary mafSum = mafRec.buildSummary("Stopped", t0 + 600_000L, "2026-12-28 11:15:00 +0000");
+        assert mafSum.fuelSource.contains("MAF (diesel)") && mafSum.estimatedFuelLiters > 0.90 && mafSum.estimatedFuelLiters < 1.10 : mafSum.estimatedFuelLiters;
+
+        // Memory-safe compaction beyond MAX_RETAINED_SAMPLES preserves totalSamples and exact peaks
+        TripRecorder bigRec = new TripRecorder(t0, "2026-12-28 11:10:00 +0000", InspectionReport.APP_VERSION);
+        List<VehicleCheck.TelemetryItem> steady = Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false));
+        for (int i = 0; i < TripRecorder.MAX_RETAINED_SAMPLES + 50; i++) {
+            bigRec.record(t0 + i * 100L, "ts", steady, null);
+        }
+        TripRecorder.TripSummary bigSum = bigRec.buildSummary("Done", t0 + 2_000_000L, "end");
+        assert bigSum.totalSamples == TripRecorder.MAX_RETAINED_SAMPLES + 50
+                && bigSum.samples.size() <= TripRecorder.MAX_RETAINED_SAMPLES : "compaction size=" + bigSum.samples.size();
+
+        // Local Trip Vault (.dctrip) save / list / load / delete round-trip + zero raw VIN persisted
+        File tmpTrips = java.nio.file.Files.createTempDirectory("dc-trip-vault").toFile();
+        try {
+            File savedTripFile = TripRecorder.saveToDirectory(tmpTrips, tripSum);
+            assert savedTripFile != null && savedTripFile.isFile() && savedTripFile.getName().endsWith(".dctrip");
+            String rawDctrip = new String(java.nio.file.Files.readAllBytes(savedTripFile.toPath()), StandardCharsets.UTF_8);
+            assert rawDctrip.startsWith("#DCTRIP-1\n") && !rawDctrip.contains("JMBXNGA2WCZ999888") : "Raw VIN leaked into .dctrip";
+
+            List<TripRecorder.SavedTripEntry> vaultList = TripRecorder.listSaved(tmpTrips);
+            assert vaultList.size() == 1 && vaultList.get(0).totalSamples == 13 && vaultList.get(0).gpsFixCount == 12;
+
+            TripRecorder.TripSummary reloaded = TripRecorder.loadFromFile(savedTripFile);
+            assert reloaded != null
+                    && reloaded.totalSamples == tripSum.totalSamples
+                    && reloaded.gpsFixCount == tripSum.gpsFixCount
+                    && Math.abs(reloaded.distanceKm - tripSum.distanceKm) < 0.01
+                    && reloaded.alertEvents.size() == tripSum.alertEvents.size()
+                    && reloaded.channels.size() == tripSum.channels.size()
+                    && reloaded.samples.size() == tripSum.samples.size()
+                    && reloaded.hasGpsTrack();
+
+            assert TripRecorder.deleteTrip(savedTripFile) && TripRecorder.listSaved(tmpTrips).isEmpty();
+        } finally {
+            File[] rem = tmpTrips.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            tmpTrips.delete();
+        }
+
+        // 29c. End-to-end VehicleCheck(Mode.TRIP_RECORD):
+        //      (i) Fast/slow two-tier polling + Boost derivation + AS&G 0 RPM immunity + 10s Ignition-OFF auto-stop
+        //      boostInit advertises: 05 (Coolant, slow), 0B (MAP, fast), 0C (RPM, fast), 0D (Speed, fast), 33 (Baro, slow)
+        //      Cycle 1 (t=0, pollSlow=true): ATRV, fast(0C,0D,0B), slow(05,33) -> Boost derived!
+        //      Cycle 2 (t=2s, AS&G stop at traffic light: 0 RPM, 0 km/h, MAP=100kPa -> NOT silent, must keep recording!)
+        //      Cycle 3 (t=4s, driving again: 2000 rpm, 50 km/h, MAP=150kPa)
+        //      Cycles 4..6 (t=6s, 11.5s, 17s -> ALL fast PIDs return NO DATA / CAN ERROR, spanning 11s >= 10s & 3 silent cycles -> AUTO-STOP!)
+        final long[] tripClockMs = {t0};
+        final int[] tripCycleStep = {0};
+        String tripStream = boostInit
+                // Cycle 1 (pollSlow=true): ATRV, fast(0C=1500rpm, 0D=40km/h, 0B=150kPa), slow(05=85C, 33=100kPa)
+                + "14.1V>7E804410C1770>7E803410D28>7E803410B96>7E80341057D>7E803413364>"
+                // Cycle 2 (AS&G 0 RPM, 0 km/h, pollSlow=false): fast(0C=0rpm, 0D=0km/h, 0B=100kPa)
+                + "7E804410C0000>7E803410D00>7E803410B64>"
+                // Cycle 3 (driving again, pollSlow=false): fast(0C=2000rpm, 0D=50km/h, 0B=160kPa)
+                + "7E804410C1F40>7E803410D32>7E803410BA0>"
+                // Cycle 4 (ignition turned OFF -> t=6s polls ATRV first, then silent cycle 1, firstSilentMs=t0+6s): NO DATA x3
+                + "12.4V>NO DATA>NO DATA>NO DATA>"
+                // Cycle 5 (silent cycle 2 at t0+11.5s, 5.5s silent): CAN ERROR / NO DATA x3
+                + "CAN ERROR>NO DATA>NO DATA>"
+                // Cycle 6 (silent cycle 3 at t0+17s, 11s silent >= 10s -> AUTO-STOP!): NO DATA x3
+                + "NO DATA>NO DATA>NO DATA>"
+                + "OK>"; // final ATD
+        List<TripRecorder.LiveState> tripLiveStates = new ArrayList<>();
+        VehicleCheck tripCheck = new VehicleCheck(
+                new ByteArrayInputStream(tripStream.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false, null, ms -> {
+            // Advance fake clock deterministically on each inter-cycle sleep
+            int s = tripCycleStep[0]++;
+            if (s < 3) tripClockMs[0] += 2000L; // cycles 1->2->3->4 (t=0, 2s, 4s, 6s)
+            else tripClockMs[0] += 5500L;       // silence cycles (t=6s -> 11.5s -> 17s => 11s elapsed >= 10s)
+        });
+        tripCheck.setClock(() -> tripClockMs[0]);
+        tripCheck.setTripProfile("ASX 1.8 DI-D", "JMBXNGA2WCZ112233");
+        tripCheck.setGpsProvider(() -> new TripRecorder.GpsFix(
+                tripClockMs[0], 59.330 + tripCycleStep[0] * 0.001, 18.068, 30.0, true, 45.0, true, 0f, false, 6f, true, "gps"));
+        tripCheck.setTripListener(tripLiveStates::add);
+        String tripMsg = tripCheck.run(Mode.TRIP_RECORD);
+        TripRecorder.TripSummary autoStopSum = tripCheck.lastTripSummary();
+        assert autoStopSum != null
+                && autoStopSum.totalSamples == 3
+                && autoStopSum.stopReason.contains("Ignition OFF detected")
+                && autoStopSum.channels.containsKey("Boost (gauge)")
+                && Math.abs(autoStopSum.channels.get("Boost (gauge)").max - 60.0) < 0.1
+                && Math.abs(autoStopSum.channels.get("Engine speed").min - 0.0) < 0.1 // AS&G 0 RPM captured!
+                && tripLiveStates.size() == 3
+                && tripMsg.contains("Ignition OFF detected") : tripMsg;
+
+        // 29c(ii). Mid-trip Bluetooth disconnect (EOF / IOException) preserves all prior samples cleanly!
+        String dropStream = boostInit
+                + "14.0V>7E804410C1388>7E803410D1E>7E803410B8C>7E803410578>7E803413364>"; // 1 sample then EOF!
+        VehicleCheck dropCheck = new VehicleCheck(
+                new ByteArrayInputStream(dropStream.getBytes(StandardCharsets.US_ASCII)),
+                new ByteArrayOutputStream(), text -> {}, () -> false, null, NO_SLEEP);
+        dropCheck.run(Mode.TRIP_RECORD);
+        assert dropCheck.lastTripSummary() != null
+                && dropCheck.lastTripSummary().totalSamples == 1
+                && dropCheck.lastTripSummary().stopReason.contains("Bluetooth connection lost");
+
+        // 29d. TripSessionHost background execution + GPS fusion + auto-save + RetainedDiagnostics 10-arg + GPX cache
+        File hostTripsDir = java.nio.file.Files.createTempDirectory("dc-trip-host").toFile();
+        try {
+            final TripSessionHost.Completion[] hostDone = {null};
+            final java.util.concurrent.CountDownLatch hostLatch = new java.util.concurrent.CountDownLatch(1);
+            TripSessionHost tripHost = new TripSessionHost();
+            tripHost.updateGpsFix(new TripRecorder.GpsFix(System.currentTimeMillis(), 59.331, 18.069, 25.0, true, 30.0, true, 0f, false, 5f, true, "gps"));
+            WriteSessionHost.Transport fakeTripTr = new WriteSessionHost.Transport() {
+                @Override public void connect() {}
+                @Override public InputStream input() {
+                    return new ByteArrayInputStream(dropStream.getBytes(StandardCharsets.US_ASCII));
+                }
+                @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                @Override public void settle(InputStream in) {}
+                @Override public void close() {}
+            };
+            boolean startedHost = tripHost.start(fakeTripTr, hostTripsDir, "Host Car", "JMBXNGA2WCZ555666", new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String text) {}
+                @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion completion) {
+                    hostDone[0] = completion;
+                    hostLatch.countDown();
+                }
+            });
+            assert startedHost && hostLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            assert hostDone[0] != null && hostDone[0].summary != null && hostDone[0].savedFile != null
+                    && hostDone[0].savedFile.isFile()
+                    && hostDone[0].summary.gpsFixCount >= 1
+                    && !tripHost.isRunning();
+
+            // RetainedDiagnostics 10-arg + PENDING_GPX_FILE
+            long tok10 = retained.save(hr, rd, tf, dieselLog, vi, batRep, fullProf, inspRep, assistRep, tripSum);
+            RetainedDiagnostics.Snapshot snap10 = retained.restore(tok10);
+            assert snap10 != null && snap10.tripSummary == tripSum;
+            byte[] gpxSample = "<gpx/>".getBytes(StandardCharsets.UTF_8);
+            assert RetainedDiagnostics.writePendingGpx(hostTripsDir, gpxSample);
+            assert Arrays.equals(RetainedDiagnostics.readPendingGpx(hostTripsDir), gpxSample);
+            RetainedDiagnostics.clearPendingGpx(hostTripsDir);
+            assert RetainedDiagnostics.readPendingGpx(hostTripsDir) == null;
+        } finally {
+            File[] rem = hostTripsDir.listFiles();
+            if (rem != null) for (File rf : rem) rf.delete();
+            hostTripsDir.delete();
+        }
+
+        // 29e. All 5 TripReport export formats (HTML5, Vector PDF 1.4, Markdown, CSV, GPX 1.1) + XSS & VIN masking
+        // Create an adversarial trip with XSS payloads in profileKey / adapterInfo to verify escaping across all formats
+        TripRecorder xssTripRec = new TripRecorder(t0, "2026-12-28 11:20:00 +0000", InspectionReport.APP_VERSION);
+        xssTripRec.setMetadata("</script><img src=x onerror=alert(1)>", "ASX | <script>evil()</script>", "JMBXNGA2WCZ777888", "0B 0C 0D", true);
+        xssTripRec.record(t0, "2026-12-28 11:20:00 +0000",
+                Arrays.asList(new VehicleCheck.TelemetryItem("Vehicle speed", "40 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine speed", "1800 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+80 kPa (+0.80 bar)", "Air & Turbo", false)),
+                new TripRecorder.GpsFix(t0, 59.330, 18.068, 22.0, true, 39.0, true, 0f, true, 4f, true, "gps"));
+        xssTripRec.record(t0 + 5000L, "2026-12-28 11:20:05 +0000",
+                Arrays.asList(new VehicleCheck.TelemetryItem("Vehicle speed", "80 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine speed", "2400 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+140 kPa (+1.40 bar)", "Air & Turbo", false)),
+                new TripRecorder.GpsFix(t0 + 5000L, 59.332, 18.070, 30.0, true, 78.0, true, 0f, true, 4f, true, "gps"));
+        TripRecorder.TripSummary xssTrip = xssTripRec.buildSummary("Stopped", t0 + 5000L, "2026-12-28 11:20:05 +0000");
+
+        // (1) Vector PDF 1.4 Trip Report (with route heatmaps, vector charts, speed zones, alert log, all-sensor table)
+        byte[] tripPdfBytes = TripReport.pdfBytes(tripSum);
+        String tripPdfRaw = assertValidPdf(tripPdfBytes, 2);
+        assertPdfBodyWithinBounds(tripPdfBytes);
+        String tripPdfText = extractPdfText(tripPdfBytes);
+        assert tripPdfText.contains("CONTINUOUS TRIP TELEMETRY REPORT")
+                && tripPdfText.contains("2. GPS Route Heatmaps")
+                && tripPdfText.contains("Route Heatmap")
+                && tripPdfText.contains("3. Driving Breakdown & Telemetry Charts")
+                && tripPdfText.contains("Threshold Alert Events (1)")
+                && tripPdfText.contains("Complete All-Sensor Readings")
+                && !tripPdfText.contains("~43.") // Teleport jump excluded from map bounding box!
+                && !tripPdfRaw.contains("JMBXNGA2WCZ999888") : tripPdfText;
+
+        // (2) Interactive HTML5 Trip Report (map, heatmaps, OSM toggle, charts, scrubber, XSS-hardened)
+        String tripHtml = new String(TripReport.htmlBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripHtml.startsWith("<!doctype html>")
+                && tripHtml.contains("const TRIP =")
+                && tripHtml.contains("tile.openstreetmap.org")
+                && tripHtml.contains("mapCanvas")
+                && tripHtml.contains("scrub")
+                && tripHtml.contains("Boost (gauge)")
+                && !tripHtml.contains("JMBXNGA2WCZ999888");
+        String xssTripHtml = new String(TripReport.htmlBytes(xssTrip), StandardCharsets.UTF_8);
+        assert !xssTripHtml.contains("<script>evil()</script>")
+                && !xssTripHtml.contains("<img src=x onerror=alert(1)>")
+                && !xssTripHtml.contains("JMBXNGA2WCZ777888") : "HTML XSS or VIN leak detected";
+
+        // (3) Markdown Trip Report
+        String tripMd = new String(TripReport.markdownBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripMd.contains("# Diamond Controller — Trip Telemetry Report")
+                && tripMd.contains("## Driving Breakdown")
+                && tripMd.contains("## Threshold Alert Events")
+                && tripMd.contains("## All Discovered Sensor Readings")
+                && !tripMd.contains("JMBXNGA2WCZ999888") : tripMd;
+        String xssTripMd = new String(TripReport.markdownBytes(xssTrip), StandardCharsets.UTF_8);
+        assert !xssTripMd.contains("JMBXNGA2WCZ777888") && xssTripMd.contains("\\|");
+
+        // (4) Merged OBD + GPS CSV
+        String tripCsv = new String(TripReport.csvBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripCsv.startsWith("sample,elapsed_s,timestamp,lat,lon,altitude_m,gps_speed_kmh,gps_accuracy_m,")
+                && tripCsv.contains(",alerts\n")
+                && tripCsv.contains("59.329300,18.068600")
+                && tripCsv.contains("Boost (gauge)")
+                && !tripCsv.contains("JMBXNGA2WCZ999888") : tripCsv;
+
+        // (5) Standard GPX 1.1 Track with OBD telemetry extensions
+        String tripGpx = new String(TripReport.gpxBytes(tripSum), StandardCharsets.UTF_8);
+        assert tripGpx.contains("<gpx version=\"1.1\"")
+                && tripGpx.contains("<trkpt lat=\"59.329300\" lon=\"18.068600\">")
+                && tripGpx.contains("<ele>20.00</ele>")
+                && tripGpx.contains("<dc:obd_speed_kmh>")
+                && tripGpx.contains("<dc:boost_kpa>")
+                && !tripGpx.contains("59.950000") // Teleport spike excluded from GPX!
+                && !tripGpx.contains("JMBXNGA2WCZ999888") : tripGpx;
+
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), and v1.4.0 Continuous Trip Recorder checks passed");
     }
 
     /**
