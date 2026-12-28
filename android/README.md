@@ -1,25 +1,70 @@
-# Diamond Controller Android (`1.1.1`)
+# Diamond Controller Android (`1.3.0`)
 
-Diamond Controller is a standalone, zero-dependency Java Android app (`minSdk 23`, `targetSdk 35`, package `app.asx.adaptercheck`) that reads, decodes, backs up, edits, and safely writes ETACS **Variant** (172 fields) and **Custom** (40 fields) coding for the Mitsubishi `8637A640`–`8637A647` family over a Bluetooth Classic ELM327 adapter.
+Diamond Controller is a standalone, zero-dependency Java 8 Android app (`minSdk 23`, `targetSdk 35`, `versionCode 19`, package `app.asx.adaptercheck`) for Mitsubishi ASX / RVR / Outlander Sport vehicles using the `8637A640`–`8637A647` / `8637A914`/`915`/`920` ETACS family over a Bluetooth Classic (SPP) ELM327 adapter.
+
+It combines an interactive **ETACS Variant (172 fields) & Custom (40 fields)** coding editor with a full **Workshop & Diagnostics Suite**: One-Tap Complete Vehicle Inspection Reports (HTML5 + Text), Multi-ECU Health Scan + Per-Module DTC Clear, ELM327 Local Capability & Latency Bench Profiler, 1.8L DI-DC Diesel & Turbo Live Dashboard with Threshold Alerts & CSV logging, Emissions Drive-Cycle & Readiness Assistant, Mode `09` ECU Info, Battery/Cranking/Alternator Health Test, Backup Library with Direct Backup-to-Backup Diff & Cherry-Pick, and Local Diagnostic History.
 
 ## Build and test
 
-Use JDK 17 or 21 on Linux. From the repository root, run the JVM-only tests without any hardware:
+Use **JDK 17 or 21** on Linux. From the repository root, run the pure-JVM tests without any hardware or Android SDK:
 
 ```sh
 ./android/test.sh
 ```
 
-The tests use in-memory streams and synthetic custom data. They check adapter prompts, errors, ISO-TP frame ordering, mode 03 code replies, stationary checks, profile matching, duplicate reads, unit conversion and comparison of saved reports. The separate browser comparator has its own tests in `node tools/etacs.test.cjs`.
+The JVM suite (`ProbeTest` + `VehicleTest`) uses in-memory streams and synthetic payloads to verify:
+- ELM327 serial framing, echo stripping, out-of-sequence/incomplete prompt protection, and Adapter Bench local AT command profiling (`AdapterProfiler`).
+- Stationary & voltage preflight gates, post-snapshot & pre-scan stationary rechecks, ISO-TP multi-frame assembly & segmented TX, KWP2000 SecurityAccess, trailer preservation, and fail-closed auto-backups (`Etacs`, `VehicleCheck`, `IsoTp`).
+- 4-step Vehicle Inspection coverage, HTML5 escaping & freeze-frame rendering (`InspectionReport`), Multi-ECU KWP/UDS scan & per-module DTC clearing (`MultiEcuScan`), Mode `03`/`07`/`0A` & Mode `01 01`/`02` readiness (`ObdReadiness`, `ReadinessAssistant`), Mode `09` ECU info (`ObdVehicleInfo`), Battery cranking/alternator grading (`BatteryTest`), and Diesel threshold alerts + monotonic CSV logging (`SensorAlerts`, `LiveSessionLog`).
+- CRC-16/X25 `.kon`/`.cuf` codec (`CodingFile`), Backup Library indexing, Direct Backup-to-Backup Diff & export isolation (`BackupLibrary`, `BackupDiff`), and SHA-256 vehicle-identity Diagnostic History (`DiagnosticHistory`).
 
-For the APK, install zip, Android SDK Platform 35 and Build Tools 35.0.0. Set `ANDROID_HOME` to the SDK root and run `./android/build.sh`. The script runs the JVM tests, packages the native activity, signs a local test build at `android/Diamond-Controller.apk` and verifies that build's signature.
+The separate offline browser decoder/comparator has its own Node.js test suite:
 
-The build uses a temporary test key unless `ASX_TEST_KEY` points to a persistent local keystore (with optional `ASX_STORE_PASS`, `ASX_KEY_PASS`, and `ASX_KEY_ALIAS`). Keep signing keys out of Git. A new key cannot update an older installation in place.
+```sh
+node tools/etacs.test.cjs
+```
 
-## What to verify on a test device (1.1.1)
+### Build & sign APK
 
-1. **Offline editor check (no car needed)**: Tap **Inspect / edit saved file offline** and load your saved `.cuf` or `.kon` backup. Confirm tapping any setting card opens the option picker, highlights modified settings, and filters via search + **Show modified settings only**.
-2. **Baseline read & backup**: Park with parking brake on, ignition ON, engine off, and healthy battery (`11.5–15.5 V`). Run **Read ETACS Variant + Custom** and export both **Save original Variant backup (`.kon`)** and **Save original Custom backup (`.cuf`)**.
-3. **Custom write (`3B B2`)**: Stage a single Custom change (e.g. `Auto fold mirror` → `Not Auto`), tap **Write Custom changes to car**, verify the staged diff dialog, confirm the diagnostic log shows `Auto-backup saved · Downloads/DiamondController/auto-…cuf` and `Custom coding written and verified by read-back.`, and test both remote lock/unlock and the cabin mirror switch.
-4. **Variant write (`3B B0`)**: Only write Variant changes after saving both `.kon` and `.cuf` backups. Verify the automatic pre-write backup lands in `Downloads/DiamondController/`, ETACS reboots (`11 01`), comes back online, confirms post-reboot Variant read-back, and use the prompt to restore your `.cuf` Custom backup if ETACS reset Custom settings.
-5. **Restore & DTC clear**: Verify **Restore backup (`.kon` / `.cuf`)** rejects corrupted CRC files, auto-backs up the live ECU state before restoring, and restores verified backups cleanly. Use **Clear ETACS trouble codes** (`14 FF 00`) if any transient communication DTC appeared during Variant coding. Keep vehicle reports, VINs, and `.kon`/`.cuf` backups private and out of Git.
+Install `zip`, **Android SDK Platform 35**, and **Build Tools 35.0.0**, set `ANDROID_HOME`, and run:
+
+```sh
+./android/build.sh
+```
+
+The script runs `./android/test.sh`, compiles all Java sources (`--release 8` / `-source 8 -target 8`), runs `d8`, aligns and signs `android/Diamond-Controller.apk` (v1/v2/v3), and verifies the APK signature and manifest metadata.
+
+The build uses a temporary local test keystore unless `ASX_TEST_KEY` points to a persistent local keystore (with optional `ASX_STORE_PASS`, `ASX_KEY_PASS`, and `ASX_KEY_ALIAS`). Keep signing keys out of Git; switching keys requires uninstalling the older APK before installing.
+
+### API-23 DEX compatibility check
+
+Because `minSdk` is `23` (Android 6.0) without desugaring libraries, verify that no API-24+ `java.util` default methods, `Optional`, or `Stream` calls are emitted into the DEX:
+
+```sh
+"$ANDROID_HOME/build-tools/35.0.0/dexdump" -d android/Diamond-Controller.apk \
+  | rg -n "java/util/(List|Map|Collection|Set|ArrayList|HashMap|LinkedHashMap)\.(sort|removeIf|getOrDefault|putIfAbsent|computeIfAbsent|forEach|replaceAll):|java/util/(Optional|stream/)"
+```
+
+Expected output: **0 matches**.
+
+## What to verify on a test device (`1.3.0`)
+
+1. **Offline editor & Backup Library check (no car needed)**:
+   - Open **Backup library** or **Inspect / edit offline** and load a `.cuf` or `.kon` backup. Confirm tapping any setting card opens the option picker, highlights modified settings, filters via search + **Show modified settings only**, and blocks editing/restoring damaged or unsupported-part files.
+   - Use **Compare with another backup…** on two same-bank backups; verify **Copy results** and **Save text report** export only the compared pair without leaking unrelated open editor captures.
+   - Switch **Theme: Auto / Dark / Light** and rotate the device to confirm retained diagnostic cards and active editor state survive cleanly.
+2. **Adapter Bench Test (ignition OFF OK)**:
+   - Run **Adapter bench test** on your paired ELM327 adapter. Verify latency (`min`/`avg`/`max` ms), `22` local `AT` command checks (including `ATCFC1`, `ATFCSD30000A`, `ATCAF0`, `ATR0`, and final `ATD` reset confirmation), and **Local Diagnostics** / **Local ETACS Write** grades.
+3. **Complete Vehicle Inspection Report & Multi-ECU Scan**:
+   - Park with parking brake ON, ignition ON, engine OFF (`0 rpm`, `0 km/h`). Run **Inspection report** and verify all 4 steps (Mode `09`, Multi-ECU Health Scan, Emissions Readiness & Freeze Frame, Engine Snapshot), masked VIN, **Export printable HTML report (.html)**, and **Compare health scan with history…**.
+4. **Live 1.8L DI-DC Diesel Telemetry & Drive-Cycle Readiness Assistant**:
+   - Run **Live sensors → 1.8L DI-DC Diesel & Turbo** with engine idling/warm; verify 2-column sensor cards, inline sparklines, `Min · Avg · Max` stats, threshold alert badges, post-stop summary card, and **Export live CSV log**.
+   - Run **Drive-cycle assist** to confirm live Mode `01 01` monitor status badges, warm-ups/distance since clear, and clean `STOPPED` finalization when tapping Stop.
+5. **Baseline ETACS read & fail-closed backups**:
+   - With ignition ON, engine OFF, and battery `11.5–15.5 V`, run **Read ETACS Variant + Custom** and save both **Variant (`.kon`)** and **Custom (`.cuf`)** backups.
+6. **Custom (`3B B2`) & Variant (`3B B0`) writes, Restore & DTC clear**:
+   - Stage a single Custom change (e.g. `Auto fold mirror` → `Not Auto`), tap **Write Custom changes to car**, review the staged diff dialog, confirm `Auto-backup saved · Downloads/DiamondController/auto-….cuf` and read-back verification, and test the physical function.
+   - Only write Variant changes after saving both `.kon` and `.cuf` backups; confirm live pre-write auto-backup, `11 01` ETACS reboot, post-reboot Variant read-back, and Custom `.cuf` restore prompt.
+   - Verify **Restore backup (`.kon` / `.cuf`)** rejects corrupted CRC/copy files and auto-backs up live ECU state first. Use **Clear ETACS DTCs** (`14 FF 00`) or per-module Clear from Health Scan cards if any transient coding DTC appeared.
+
+Keep vehicle reports, VINs, signing keys, and `.kon`/`.cuf` backups private and out of Git.

@@ -140,14 +140,26 @@ In addition to Engine OBD-II (`7E0 → 7E8`) and ETACS (`620 → 504`), **Scan a
 | SAS (Steering Angle Sensor) | `622` | `484` | — |
 | Transmission (CVT / AT) | `7E1` | `7E9` | — |
 
-Adapter initialization before ETACS communication:
+Adapter initialization before ETACS communication (`VehicleCheck.SETUP` + `Etacs.SETUP`):
 
 | Command | Purpose |
 | --- | --- |
-| `ATD`, `ATM0`, `ATTP6`, `ATCAF1`, `ATH1` | Reset defaults, silence monitor, select CAN 11/500, enable auto-formatting and CAN headers |
+| `ATD`, `ATE0`, `ATM0`, `ATTP6`, `ATCAF1`, `ATH1` | Reset defaults, disable command echo, silence monitor, select CAN 11/500, enable auto-formatting and CAN headers |
 | `ATSH620`, `ATCRA504` | Set ETACS transmit ID `620` and filter replies to `504` |
 | `ATCFC1`, `ATFCSH620`, `ATFCSD30000A`, `ATFCSM1` | Configure automatic ISO-TP flow control for multi-frame RX |
 | `ATAL`, `ATSTFF` | Allow long (>8-byte) CAN frames and set maximum receive timeout for slow EEPROM replies |
+
+### Physical OBD-II Mode `09`, Mode `04` & Per-Module DTC Clear (`v1.2.0` – `v1.3.0`)
+- **Mode `09` ECU Identification (`ObdVehicleInfo.java`)**: Switches to physical Engine addressing (`ATSH7E0`, `ATCRA7E8`, `ATAL`) so multi-frame ISO-TP replies from TCM or other ECUs never interleave, then queries `09 00` (supported bitmap), `09 02` (masked VIN), `09 04` (CALIDs), `09 06` (CVNs), and `09 0B` / `09 08` (Diesel/Spark In-Use Performance Tracking).
+- **Per-Module DTC Clear (`VehicleCheck.clearModuleDtcs`, `MultiEcuScan.clearModuleDtcs`)**: Strictly stationary (`0 rpm`, `0 km/h`) and voltage-gated (`11.5–15.5 V`). Engine clears use physical `7E0 → 7E8` Mode `04` followed by Mode `03`/`07`/`0A` read-back; CAN modules use module-specific UDS (`10 03` → `14 FF FF FF` → `19 02 FF` → `10 01`) or KWP2000 (`10 92` → `14 FF 00` → `18 00 FF 00` → `10 81`).
+
+### One-Tap Vehicle Inspection & ELM327 Adapter Bench (`v1.3.0`)
+- **Complete Vehicle Inspection (`InspectionReport.java`, `Mode.INSPECTION_REPORT`)**: Executes 4 read-only stationary steps: (1) Engine Sensor Snapshot (26 PIDs + gauge boost), (2) Emissions Readiness (`01 01`) & Freeze Frame (`02 02 00` + frozen PIDs), (3) Mode `09` ECU Info, and (4) Multi-ECU Health Scan. Aborts immediately if snapshot reports motion or loses RPM/speed, rechecks `01 0C`/`01 0D` from ECU `7E8` immediately before opening CAN module sessions, tracks coverage across all 4 steps, renders freeze-frame status and frozen values in both plain text and offline HTML5 independently of readiness availability, and stores a non-reversible SHA-256 `vehicleId` fingerprint in local Diagnostic History (never persisting raw VINs).
+- **ELM327 Local Capability & Latency Profiler (`AdapterProfiler.java`, `Mode.ADAPTER_BENCH`)**: Sends **22 local `AT` commands** (zero OBD/CAN bus frames; works with ignition OFF) sharing `VehicleCheck.SETUP`, `Etacs.SETUP` (including `ATCFC1` and `ATFCSD30000A`), `Probe.isRecognisedId`, `ATCAF0`/`ATCAF1`, `ATR0`/`ATR1`, `ATAL`, `ATST32`, `ATSTFF`, and final `ATD`. Grades local Diagnostics vs ETACS Write support, stops immediately on incomplete serial prompts, runs cleanup strictly through prompt-guarded `queryCleanup`, and flags unconfirmed resets.
+- **1.8L DI-DC Diesel Threshold Alerts & Readiness Assistant (`SensorAlerts.java`, `ReadinessAssistant.java`)**:
+  - Live threshold alerts evaluate battery voltage (`< 11.4 V` critical / `< 11.8 V` warn / `> 15.2 V` critical / `> 14.9 V` warn), coolant (`>= 108 °C` critical / `>= 102 °C` warn), gauge boost (`>= +180 kPa` critical / `>= +155 kPa` warn), EGR error (`|err| >= 30%` warn), DPF/catalyst temperature (`>= 750 °C` critical / `>= 550 °C` DPF regen info), and fuel rail pressure (`>= 180 MPa` warn).
+  - Live CSV logging (`LiveSessionLog.java`) uses a monotonic clock (`System.nanoTime()`) and tracks `totalFrames` independently of the 5,000-row CSV buffer cap so whole-session `sampleRateHz()` stays accurate.
+  - Drive-Cycle & Readiness Assistant polls `01 01`, `01 30` (warm-ups since clear), `01 31` (distance since clear), `01 21` (distance with MIL on), `01 05` (coolant), `01 0D` (speed), and `01 0C` (RPM), deriving per-monitor badges strictly from the latest poll, separating past session completions from current readiness, clearing unavailable readings, and finalizing `STOPPED` with preserved error/timeout reasons on every exit.
 
 ### KWP2000 services used on ETACS (`620` → `504`)
 
@@ -216,21 +228,23 @@ Diamond Controller reads and writes standard **1,233-byte** space-padded ASCII f
 | `715` | up to 512 | Duplicate backup copy of the coding hex payload |
 | `1227..1230` | `4` | Uppercase hex **CRC-16/X25** (`poly = 0x8408` reflected, `init = 0xFFFF`, `xorout = 0xFFFF`) computed over the primary hex string padded with ASCII spaces to `512` bytes |
 
-Diamond Controller blocks restoring any `.kon`/`.cuf` file whose CRC-16 fails or whose primary and secondary copies differ.
+Diamond Controller blocks restoring any `.kon`/`.cuf` file whose CRC-16 fails or whose primary and secondary copies differ. The standalone offline browser tool ([`tools/compare.html`](../tools/compare.html) + [`tools/etacs.js`](../tools/etacs.js)) implements the same CRC-16/X25 and dual-copy checks, decodes all 172 Variant and 40 Custom fields, accepts pasted reports or raw hex, rejects duplicate bank blocks, and surfaces copy-disagreement, missing-CRC, CRC-failure, and part-mismatch warnings even when primary payloads match.
 
 ---
 
-## 7. On-Vehicle Verification History (2012 ASX `8637A644-B`)
+## 7. Verification History (2012 ASX `8637A644-B` & Virtual-Adapter Releases)
 
 | Build | Observation | Scope |
 | --- | --- | --- |
-| `0.4` | Bluetooth Classic adapter reported `ELM327 v1.5`, `OBDII to RS232 Interpreter`, `AUTO ISO 15765-4 CAN 11/500` | Connection banner framing verified |
-| `0.5` | Engine ECU `7E8` reported `0 rpm` at ignition ON, `846 rpm` at idle, and 26 supported Mode 01 PIDs | Engine communication verified |
-| `0.6` | All 26 snapshot readings, live voltage (`ATRV` + PID `42`), and Mode `03` stored codes (none on `7E8`) | Engine OBD read-only diagnostics |
-| `0.7` | `1A 87` and `1A 9C` replied on `504` | ETACS `8637A644` / `8637A644-B` identified |
-| `0.8.0`–`0.8.1` | Duplicate `21 B2` reads returned identical 25-byte Custom payloads | Stable Custom baseline |
-| `0.9.0` | `10 92`, `1A 90` (17-char VIN), duplicate `21 B0` (`50` data + `4` trailer bytes), duplicate `21 B2` (`25` bytes), `18 00 FF 00` (`0` ETACS DTCs), clean `10 81` close; all 172 Variant + 40 Custom fields decoded cleanly and exported to CRC-verified `.kon`/`.cuf` backups | Full read-only ETACS profile & backup verified |
-| `1.0.0` | Segmented `3B B2` Custom write changed `Auto fold mirror` (`B3 &0xF0`) from `0x3` (`OPN/CLS Keyless`) to `0x0` (`Not Auto`), verified by `21 B2` read-back and physical lock/unlock + cabin switch test | End-to-end Custom write verified on-car |
+| `0.4` | Bluetooth Classic adapter reported `ELM327 v1.5`, `OBDII to RS232 Interpreter`, `AUTO ISO 15765-4 CAN 11/500` | On-vehicle connection framing verified |
+| `0.5` | Engine ECU `7E8` reported `0 rpm` at ignition ON, `846 rpm` at idle, and 26 supported Mode 01 PIDs | On-vehicle engine communication verified |
+| `0.6` | All 26 snapshot readings, live voltage (`ATRV` + PID `42`), and Mode `03` stored codes (none on `7E8`) | On-vehicle engine OBD read-only diagnostics |
+| `0.7` | `1A 87` and `1A 9C` replied on `504` | On-vehicle ETACS `8637A644` / `8637A644-B` identified |
+| `0.8.0`–`0.8.1` | Duplicate `21 B2` reads returned identical 25-byte Custom payloads | On-vehicle stable Custom baseline |
+| `0.9.0` | `10 92`, `1A 90` (17-char VIN), duplicate `21 B0` (`50` data + `4` trailer bytes), duplicate `21 B2` (`25` bytes), `18 00 FF 00` (`0` ETACS DTCs), clean `10 81` close; all 172 Variant + 40 Custom fields decoded cleanly and exported to CRC-verified `.kon`/`.cuf` backups | On-vehicle full read-only ETACS profile & backup verified |
+| `1.0.0` | Segmented `3B B2` Custom write changed `Auto fold mirror` (`B3 &0xF0`) from `0x3` (`OPN/CLS Keyless`) to `0x0` (`Not Auto`), verified by `21 B2` read-back and physical lock/unlock + cabin switch test | On-vehicle end-to-end Custom write verified |
+| `1.1.2` – `1.2.0` | Hardened ETACS write/backup/framing safety (`#1–#69`), Multi-ECU Health Scan, Per-Module DTC Clear, Mode `09` ECU Info, Readiness & Freeze Frame, Battery/Cranking/Alternator Test, Backup Library & Cherry-Pick, and Diagnostic History | Verified via automated JVM virtual-adapter tests, Node comparator tests & API-23 DEX audit |
+| `1.3.0` | Workshop & Inspection Suite (HTML5 Vehicle Inspection Report, ELM327 Adapter Bench Profiler, 1.8L DI-DC Diesel Live Alerts & Monotonic CSV stats, Direct Backup-to-Backup Diff + offline browser `.kon`/`.cuf` 172-field parity, Emissions Drive-Cycle & Readiness Assistant) and audit hardening (`#71–#81`) | Verified via automated JVM virtual-adapter tests, Node simulated-DOM tests & API-23 DEX audit |
 
 Supported Mode 01 PIDs observed on the 2012 ASX 1.8L DI-DC engine ECU (`7E8`):
 
