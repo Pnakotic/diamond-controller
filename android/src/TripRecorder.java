@@ -848,6 +848,9 @@ final class TripRecorder {
     private int gpsFixCount;
     private long movingTimeMs;
     private long idleTimeMs;
+    private long speedClassifiedTimeMs;
+    private int liveDpfExcursions;
+    private boolean inLiveDpfExcursion;
     private double gpsDistanceKm;
     private double obdDistanceKm;
     private double fusedDistanceKm;
@@ -877,7 +880,21 @@ final class TripRecorder {
     private final long[] speedZoneMs = new long[4];
     private final long[] rpmBandMs = new long[4];
 
+    static boolean isGpsProvider(String provider) {
+        if (provider == null) return false;
+        String p = provider.trim().toLowerCase(Locale.ROOT);
+        return "gps".equals(p) || "fused".equals(p);
+    }
+
+    static boolean isNetworkProvider(String provider) {
+        if (provider == null) return false;
+        String p = provider.trim().toLowerCase(Locale.ROOT);
+        return "network".equals(p) || "passive".equals(p);
+    }
+
     private GpsFix lastValidGps;
+    private GpsFix pendingReanchorGps;
+    private int pendingReanchorStreak;
     private long lastSeenGpsTimestampMs = Long.MIN_VALUE;
     private boolean gpsRealOutage;
     private long elapsedSinceLastGpsMs;
@@ -1005,17 +1022,17 @@ final class TripRecorder {
         double engineLoadPct = Double.NaN;
         double pedalDPct = Double.NaN;
         double commandedEgrPct = Double.NaN;
+        double dpfTempMaxC = Double.NaN;
         boolean sawMeasuredEgrErrorThisCycle = false;
 
-        // Validate GPS freshness and uniqueness (#104, #130):
-        //  - Reject fixes older than GPS_STALE_MS relative to sample time.
-        //  - Distinguish a recent held fix (same timestampMs while OBD polls faster than GPS)
-        //    from a genuinely new GPS fix or a true GPS outage.
+        // Validate GPS freshness, trip boundary (#207), provider arbitration (#196), and uniqueness (#104, #130):
         GpsFix freshCandidate = null;
         boolean reusedRecentGps = false;
         if (gps != null && gps.validCoords()) {
+            boolean beforeTrip = gps.timestampMs > 0L && startWallMs > 0L
+                    && gps.timestampMs < (startWallMs - 1_000L);
             long ageMs = gps.timestampMs > 0L ? (wallMs - gps.timestampMs) : 0L;
-            if (ageMs >= -5_000L && ageMs <= GPS_STALE_MS) {
+            if (!beforeTrip && ageMs >= -5_000L && ageMs <= GPS_STALE_MS) {
                 if (gps.timestampMs > lastSeenGpsTimestampMs) {
                     freshCandidate = gps;
                 } else {
@@ -1024,14 +1041,68 @@ final class TripRecorder {
             }
         }
 
-        // Reject GPS teleport spikes (> 500 m AND > 260 km/h) before recording coordinates.
+        // Arbitrate coarse/NETWORK fixes against recent accurate GPS lock (#196), and allow
+        // teleport re-anchoring when incoming GPS accuracy is markedly better or mutually consistent.
         GpsFix newValidGps = freshCandidate;
         if (newValidGps != null && lastValidGps != null) {
-            double jumpM = haversineMeters(lastValidGps.lat, lastValidGps.lon, newValidGps.lat, newValidGps.lon);
-            long jumpDtMs = Math.max(250L, newValidGps.timestampMs - lastValidGps.timestampMs);
-            double jumpKmh = (jumpM / (jumpDtMs / 1000.0)) * 3.6;
-            if (jumpM > 500.0 && jumpKmh > 260.0) {
+            long gapMs = newValidGps.timestampMs - lastValidGps.timestampMs;
+            boolean rejectCoarseOverlay = gapMs >= 0L && gapMs < 10_000L
+                    && ((isGpsProvider(lastValidGps.provider) && isNetworkProvider(newValidGps.provider))
+                    || (lastValidGps.hasAccuracy && newValidGps.hasAccuracy
+                            && lastValidGps.accuracyM <= 50f
+                            && newValidGps.accuracyM > Math.max(80f, lastValidGps.accuracyM * 3f)));
+            if (rejectCoarseOverlay) {
                 newValidGps = null;
+                reusedRecentGps = (lastValidGps.timestampMs > 0L
+                        && (wallMs - lastValidGps.timestampMs) <= GPS_STALE_MS);
+            } else {
+                double jumpM = haversineMeters(lastValidGps.lat, lastValidGps.lon, newValidGps.lat, newValidGps.lon);
+                long jumpDtMs = Math.max(250L, newValidGps.timestampMs - lastValidGps.timestampMs);
+                double jumpKmh = (jumpM / (jumpDtMs / 1000.0)) * 3.6;
+                if (jumpM > 500.0 && jumpKmh > 260.0) {
+                    boolean muchMoreAccurate = newValidGps.hasAccuracy && newValidGps.accuracyM <= 50f
+                            && (!lastValidGps.hasAccuracy || lastValidGps.accuracyM > 100f
+                                    || lastValidGps.accuracyM >= newValidGps.accuracyM * 4f);
+                    boolean gpsReplacingNetwork = isGpsProvider(newValidGps.provider)
+                            && isNetworkProvider(lastValidGps.provider)
+                            && (!newValidGps.hasAccuracy || newValidGps.accuracyM <= 50f);
+                    if (muchMoreAccurate || gpsReplacingNetwork) {
+                        // Re-anchor to accurate satellite fix without crediting the coarse jump as distance (#196).
+                        gpsRealOutage = true;
+                        pendingReanchorGps = null;
+                        pendingReanchorStreak = 0;
+                    } else {
+                        boolean consistentWithPending = false;
+                        if (pendingReanchorGps != null) {
+                            long pDt = newValidGps.timestampMs - pendingReanchorGps.timestampMs;
+                            if (pDt > 0L && pDt <= 15_000L) {
+                                double pDist = haversineMeters(pendingReanchorGps.lat, pendingReanchorGps.lon,
+                                        newValidGps.lat, newValidGps.lon);
+                                double pKmh = (pDist / (Math.max(250L, pDt) / 1000.0)) * 3.6;
+                                consistentWithPending = (pKmh <= 260.0);
+                            }
+                        }
+                        if (consistentWithPending) {
+                            pendingReanchorGps = newValidGps;
+                            pendingReanchorStreak++;
+                            if (pendingReanchorStreak >= 3) {
+                                // 3 consecutive mutually consistent fixes confirm real position shift (#196).
+                                gpsRealOutage = true;
+                                pendingReanchorGps = null;
+                                pendingReanchorStreak = 0;
+                            } else {
+                                newValidGps = null;
+                            }
+                        } else {
+                            pendingReanchorGps = newValidGps;
+                            pendingReanchorStreak = 1;
+                            newValidGps = null;
+                        }
+                    }
+                } else {
+                    pendingReanchorGps = null;
+                    pendingReanchorStreak = 0;
+                }
             }
         }
 
@@ -1078,6 +1149,11 @@ final class TripRecorder {
                             engineLoadPct = parsed;
                         } else if (ChannelKey.PEDAL_D.matches(it.label)) {
                             pedalDPct = parsed;
+                        } else if (ChannelKey.CATALYST_B1S1.matches(it.label)
+                                || ChannelKey.CATALYST_B1S2.matches(it.label)) {
+                            if (Double.isNaN(dpfTempMaxC) || parsed > dpfTempMaxC) {
+                                dpfTempMaxC = parsed;
+                            }
                         }
                     }
                     SensorAlerts.Alert al = SensorAlerts.evaluate(it.label, it.value);
@@ -1114,6 +1190,15 @@ final class TripRecorder {
                         }
                     }
                 }
+            }
+        }
+        // Track distinct >= 550 °C DPF excursions live so sample compaction never under-counts long drives (#229).
+        if (!Double.isNaN(dpfTempMaxC)) {
+            if (!inLiveDpfExcursion && dpfTempMaxC >= TripTrends.DPF_REGEN_TEMP_C) {
+                inLiveDpfExcursion = true;
+                liveDpfExcursions++;
+            } else if (inLiveDpfExcursion && dpfTempMaxC < 500.0) {
+                inLiveDpfExcursion = false;
             }
         }
         // Evaluate EGR debounce eligibility once per cycle: missing or invalid EGR error resets the streak (#141).
@@ -1185,6 +1270,8 @@ final class TripRecorder {
         // GPS analytics: count ONLY unique fresh fixes (#104), integrate across held fixes (#130),
         // prevent tunnel double-counting (#101), and track paired fuel+distance intervals (#131).
         boolean gpsSegUsedThisInterval = false;
+        long acceptedGpsSegCoverageMs = 0L;
+        double acceptedGpsSegImpliedKmh = Double.NaN;
         if (newValidGps != null) {
             lastSeenGpsTimestampMs = newValidGps.timestampMs;
             gpsFixCount++;
@@ -1244,6 +1331,8 @@ final class TripRecorder {
                         }
                         clearPendingHeld();
                         gpsSegUsedThisInterval = true;
+                        acceptedGpsSegCoverageMs = segCoverageMs;
+                        acceptedGpsSegImpliedKmh = (segKm > 0.0) ? impliedKmh : 0.0;
                     }
                 }
             }
@@ -1308,29 +1397,32 @@ final class TripRecorder {
             }
         }
 
-        // Time-based zone/band integrations: use ONLY fresh current-sample values (no expired stale fallback, #100).
+        // Time-based zone/band integrations: use ONLY fresh current-sample values (no expired stale fallback, #100),
+        // and when OBD speed is absent credit the full accepted GPS segment coverage (segCoverageMs) so slower GPS
+        // cadence never halves movingTimeMs / doubles avgMovingSpeedKmh (#206).
         double effectiveSpeed = !Double.isNaN(obdSpeed) ? obdSpeed
                 : (newValidGps != null && newValidGps.hasSpeed ? newValidGps.speedKmh : Double.NaN);
         double effectiveRpm = rpm;
 
-        if (dtMs > 0L) {
-            if (!Double.isNaN(effectiveSpeed)) {
-                if (effectiveSpeed >= 1.0) {
-                    movingTimeMs += dtMs;
-                    if (effectiveSpeed < 50.0) speedZoneMs[1] += dtMs;
-                    else if (effectiveSpeed < 90.0) speedZoneMs[2] += dtMs;
-                    else speedZoneMs[3] += dtMs;
-                } else {
-                    idleTimeMs += dtMs;
-                    speedZoneMs[0] += dtMs;
-                }
+        if (!Double.isNaN(obdSpeed)) {
+            if (dtMs > 0L) {
+                classifySpeedInterval(obdSpeed, dtMs);
             }
-            if (!Double.isNaN(effectiveRpm)) {
-                if (effectiveRpm < 1000.0) rpmBandMs[0] += dtMs;
-                else if (effectiveRpm < 2000.0) rpmBandMs[1] += dtMs;
-                else if (effectiveRpm < 3000.0) rpmBandMs[2] += dtMs;
-                else rpmBandMs[3] += dtMs;
+        } else if (gpsSegUsedThisInterval && acceptedGpsSegCoverageMs > 0L) {
+            double segSpd = (newValidGps != null && newValidGps.hasSpeed)
+                    ? newValidGps.speedKmh : acceptedGpsSegImpliedKmh;
+            if (!Double.isNaN(segSpd)) {
+                classifySpeedInterval(segSpd, acceptedGpsSegCoverageMs);
             }
+        } else if (dtMs > 0L && newValidGps != null && newValidGps.hasSpeed) {
+            classifySpeedInterval(newValidGps.speedKmh, dtMs);
+        }
+
+        if (dtMs > 0L && !Double.isNaN(effectiveRpm)) {
+            if (effectiveRpm < 1000.0) rpmBandMs[0] += dtMs;
+            else if (effectiveRpm < 2000.0) rpmBandMs[1] += dtMs;
+            else if (effectiveRpm < 3000.0) rpmBandMs[2] += dtMs;
+            else rpmBandMs[3] += dtMs;
         }
 
         Sample s = new Sample(totalSamples, elapsedMs, wallMs, isoTime, newValidGps, valMap, numMap,
@@ -1356,6 +1448,20 @@ final class TripRecorder {
                 hasRpmVal ? effectiveRpm : Double.NaN, hasRpmVal,
                 gpsStat, latestAlert, totalObservedAlerts,
                 items == null ? Collections.<VehicleCheck.TelemetryItem>emptyList() : items);
+    }
+
+    private void classifySpeedInterval(double speedKmh, long durationMs) {
+        if (durationMs <= 0L || Double.isNaN(speedKmh) || Double.isInfinite(speedKmh)) return;
+        speedClassifiedTimeMs += durationMs;
+        if (speedKmh >= 1.0) {
+            movingTimeMs += durationMs;
+            if (speedKmh < 50.0) speedZoneMs[1] += durationMs;
+            else if (speedKmh < 90.0) speedZoneMs[2] += durationMs;
+            else speedZoneMs[3] += durationMs;
+        } else {
+            idleTimeMs += durationMs;
+            speedZoneMs[0] += durationMs;
+        }
     }
 
     /**
@@ -1487,6 +1593,7 @@ final class TripRecorder {
 
         int gpsCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, gpsCoveredTimeMs * 100.0 / durationMs)) : 0;
         int distCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, effDistCoveredMs * 100.0 / durationMs)) : 0;
+        int speedCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, speedClassifiedTimeMs * 100.0 / durationMs)) : 0;
         int fuelCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, fuelCoveredTimeMs * 100.0 / durationMs)) : 0;
         int pairedCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, effPairedMs * 100.0 / durationMs)) : 0;
 
@@ -1503,7 +1610,8 @@ final class TripRecorder {
 
         double distKm = effFusedDistKm;
         double avgSpeed = (durationMs > 0L && distCovPct >= 50) ? (distKm / (durationMs / 3600000.0)) : 0.0;
-        double avgMoving = (movingTimeMs > 0L && distCovPct >= 50) ? (distKm / (movingTimeMs / 3600000.0)) : 0.0;
+        double avgMoving = (movingTimeMs > 0L && distCovPct >= 50 && speedCovPct >= 50)
+                ? (distKm / (movingTimeMs / 3600000.0)) : 0.0;
         double maxSpeed = Math.max(maxObdSpeedKmh, maxGpsSpeedKmh);
         boolean hasSpdOff = speedoOffsetCount >= 5;
         double spdOff = hasSpdOff ? (speedoOffsetSum / speedoOffsetCount) : 0.0;
@@ -1529,7 +1637,7 @@ final class TripRecorder {
                 estimatedFuelLiters, avgFuel, fSource, fuelCovPct, pairedCovPct, gpsCovPct,
                 speedZoneMs, rpmBandMs,
                 channels, alertEvents, totalObservedAlerts, samples, "", compacted, false,
-                "", "", effPairedFuelL, effPairedDistKm, countDpfExcursions(samples));
+                "", "", effPairedFuelL, effPairedDistKm, liveDpfExcursions);
     }
 
     private String buildFuelSourceLabel(int fuelCovPct, int pairedCovPct) {
@@ -1729,7 +1837,7 @@ final class TripRecorder {
         }
         Collections.sort(out, new Comparator<SavedTripEntry>() {
             @Override public int compare(SavedTripEntry a, SavedTripEntry b) {
-                int c = b.startedIso.compareTo(a.startedIso);
+                int c = compareTripTimestamp(b.startedIso, b.fileName, a.startedIso, a.fileName);
                 if (c != 0) return c;
                 return Long.compare(b.lastModified, a.lastModified);
             }
@@ -1754,6 +1862,7 @@ final class TripRecorder {
             boolean sawSamples = false;
             boolean sawEnd = false;
             int endReportedRows = -1;
+            int minSampleCols = (isV3 ? 10 : 9) + ((isV2 || isV3) ? 1 : 0);
             String line;
             while ((line = r.readLine()) != null) {
                 if ("#CHANNELS".equals(line)) { section = 1; sawChannels = true; continue; }
@@ -1773,7 +1882,9 @@ final class TripRecorder {
                 } else if (section == 2) {
                     alertCount++;
                 } else if (section == 3) {
-                    sampleRows++;
+                    if (line.split("\t", -1).length >= minSampleCols) {
+                        sampleRows++;
+                    }
                 }
                 // section == 1 (#CHANNELS) intentionally skipped so channel rows never pollute meta (#121)!
             }
@@ -1884,7 +1995,7 @@ final class TripRecorder {
                     String[] p = line.split("\t", -1);
                     if (p.length >= 11) {
                         ChannelStats cs = new ChannelStats(p[0], p[1]);
-                        cs.count = (int) parseLong(p[2], 0L);
+                        cs.count = (int) Math.max(0L, parseLong(p[2], 0L));
                         cs.min = parseDouble(p[3], 0.0);
                         cs.max = parseDouble(p[4], 0.0);
                         cs.sum = parseDouble(p[5], 0.0);
@@ -2105,6 +2216,30 @@ final class TripRecorder {
         return Long.MIN_VALUE;
     }
 
+    /**
+     * Strict total ordering for trip timestamps (oldest-first) (#185):
+     * unknown/unparseable timestamps always sort strictly before known UTC instants,
+     * followed by exact UTC epoch ms, raw ISO text, and a stable tie-breaker (tripId/fileName).
+     */
+    static int compareTripTimestamp(String isoA, String tieA, String isoB, String tieB) {
+        long ea = parseIsoEpochMs(isoA);
+        long eb = parseIsoEpochMs(isoB);
+        boolean aKnown = ea != Long.MIN_VALUE;
+        boolean bKnown = eb != Long.MIN_VALUE;
+        if (aKnown != bKnown) return aKnown ? 1 : -1;
+        if (aKnown) {
+            int c = Long.compare(ea, eb);
+            if (c != 0) return c;
+        }
+        String sa = isoA == null ? "" : isoA;
+        String sb = isoB == null ? "" : isoB;
+        int c = sa.compareTo(sb);
+        if (c != 0) return c;
+        String ta = tieA == null ? "" : tieA;
+        String tb = tieB == null ? "" : tieB;
+        return ta.compareTo(tb);
+    }
+
     static boolean deleteTrip(File f) {
         return f != null && f.isFile() && f.delete();
     }
@@ -2257,8 +2392,10 @@ final class TripRecorder {
 
     private static double parseDouble(String s, double fallback) {
         if (s == null || s.isEmpty()) return fallback;
-        try { return Double.parseDouble(s.trim()); }
-        catch (NumberFormatException e) { return fallback; }
+        try {
+            double v = Double.parseDouble(s.trim());
+            return (Double.isNaN(v) || Double.isInfinite(v)) ? fallback : v;
+        } catch (NumberFormatException e) { return fallback; }
     }
 
     private static long[] parseLongArray4(String s) {

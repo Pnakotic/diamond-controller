@@ -433,11 +433,12 @@ final class EtacsLiveData {
     }
 
     /**
-     * Opens KWP2000 10 92 (requiring exact 50 92 echo) with bounded wait on 7F 10 78 pending,
-     * and optional UDS 10 03 fallback (requiring exact 50 03 echo) ONLY on explicit non-pending NRC (#157).
+     * Opens KWP2000 10 92 (requiring exact 50 92 echo), with optional UDS 10 03 fallback
+     * (requiring exact 50 03 echo) ONLY on explicit non-pending NRC (#157, #174).
+     * Never retransmits 10 92 / 10 03 after 7F 10 78 ResponsePending.
      */
     private SessionResult openModuleSession(String rxId, boolean allowUdsFallback) throws IOException {
-        String kwpReply = querySessionWithPendingWait(rxId, "1092", "92");
+        String kwpReply = queryIsoTp(link, rxId, "1092");
         if (kwpReply == null) {
             return new SessionResult(SessionState.NO_REPLY, "No reply on CAN (not fitted or asleep).");
         }
@@ -453,7 +454,7 @@ final class EtacsLiveData {
                     "Unexpected session echo (" + kwpReply + ") for 10 92; scan stopped safely.");
         }
         if (allowUdsFallback && kwpReply.startsWith("7F10")) {
-            String udsReply = querySessionWithPendingWait(rxId, "1003", "03");
+            String udsReply = queryIsoTp(link, rxId, "1003");
             if (udsReply != null && udsReply.startsWith("5003")) {
                 return new SessionResult(SessionState.OPENED_UDS, "UDS");
             }
@@ -470,24 +471,6 @@ final class EtacsLiveData {
                             + (udsReply != null ? ", 10 03 -> " + udsReply : "") + ").");
         }
         return new SessionResult(SessionState.DECLINED, "Module declined 10 92 (" + kwpReply + ").");
-    }
-
-    private String querySessionWithPendingWait(String rxId, String cmd, String expectedSub) throws IOException {
-        String reply = queryIsoTp(link, rxId, cmd);
-        int waits = 0;
-        while (IsoTp.isPending(reply) && waits < 3 && !cancel.cancelled()) {
-            waits++;
-            try {
-                sleeper.pause(150L);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            String next = queryIsoTp(link, rxId, cmd);
-            if (next != null) reply = next;
-            if (reply != null && reply.startsWith("50" + expectedSub)) break;
-        }
-        return reply;
     }
 
     private Report runEtacsLiveWatch(String timestamp, String adapterInfo, String fallbackVin) throws IOException {
@@ -511,6 +494,7 @@ final class EtacsLiveData {
         String vin = fallbackVin == null ? "" : fallbackVin;
         boolean interrupted = false;
         Report finalReport = null;
+        Report lastEmittedReport = null;
 
         try {
             watchBody: {
@@ -524,7 +508,8 @@ final class EtacsLiveData {
                 ModuleBlock errBlock = new ModuleBlock("ETACS", tx, rx, st,
                         "", "", sr.detail, 0, Collections.<LivePid>emptyList());
                 finalReport = new Report(timestamp, adapterInfo, vin, ScanMode.ETACS_LIVE_WATCH,
-                        0, 0, false, false, sr.detail, Collections.singletonList(errBlock), toggles, 0);
+                        0, 0, false, sr.state == SessionState.UNCERTAIN, sr.detail,
+                        Collections.singletonList(errBlock), toggles, 0);
                 break watchBody;
             }
             openedKwp = true;
@@ -580,91 +565,174 @@ final class EtacsLiveData {
 
             link.query("ATST32");
             long startMono = monoClock.elapsedMs();
-            int cycle = 1;
-            int silentCycles = 0;
+            int completedCycles = 1;
+            int attemptedCycles = 1;
+            int unusableCycles = 0;
+            boolean stoppedMidCycle = false;
             ModuleBlock baseBlock = new ModuleBlock("ETACS", tx, rx, ModuleStatus.OK,
                     part, sw, "Baseline captured (" + latestByPid.size() + " live PIDs). Toggle a switch or open a door…",
                     probed, new ArrayList<>(latestByPid.values()));
             Report currentReport = new Report(timestamp, adapterInfo, vin, ScanMode.ETACS_LIVE_WATCH,
-                    cycle, latestByPid.size(), true, false, baseBlock.detail,
+                    completedCycles, latestByPid.size(), true, false, baseBlock.detail,
                     Collections.singletonList(baseBlock), toggles, totalObservedToggles);
+            lastEmittedReport = currentReport;
             emit(currentReport);
 
             String stopNote = "";
             while (!cancel.cancelled()) {
-                cycle++;
+                attemptedCycles = completedCycles + 1;
                 int freshThisCycle = 0;
-                for (Integer key : new ArrayList<>(baselineMap.keySet())) {
-                    if (cancel.cancelled()) break;
+                int refusedThisCycle = 0;
+                int errorThisCycle = 0;
+                String lastRefusalNrc = "";
+                String lastErrorReason = "";
+                boolean cycleCancelled = false;
+
+                // Stage per-cycle updates so mid-cycle cancellation publishes a consistent last complete cycle (#179).
+                Map<Integer, LivePid> stagedLatest = new LinkedHashMap<>();
+                Map<Integer, byte[]> stagedPrev = new LinkedHashMap<>(prevMap);
+                Map<Integer, Integer> stagedCounts = new LinkedHashMap<>(toggleCounts);
+                Map<Integer, Long> stagedLastFresh = new LinkedHashMap<>(lastFreshElapsedMap);
+                List<ToggleEvent> stagedToggles = new ArrayList<>();
+                int stagedTotalToggles = totalObservedToggles;
+
+                List<Integer> watchedKeys = new ArrayList<>(baselineMap.keySet());
+                for (Integer key : watchedKeys) {
+                    if (cancel.cancelled()) {
+                        cycleCancelled = true;
+                        break;
+                    }
                     int pid = key.intValue();
                     long elapsed = Math.max(0L, monoClock.elapsedMs() - startMono);
                     Mode21Reply reply = queryMode21Reply(rx, pid);
                     byte[] baseBytes = baselineMap.get(key);
-                    byte[] prevBytes = prevMap.get(key);
-                    Integer countObj = toggleCounts.get(key);
+                    byte[] prevBytes = stagedPrev.get(key);
+                    Integer countObj = stagedCounts.get(key);
                     int count = countObj == null ? 0 : countObj.intValue();
 
                     if (reply.data != null) {
                         freshThisCycle++;
-                        lastFreshElapsedMap.put(key, Long.valueOf(elapsed));
+                        stagedLastFresh.put(key, Long.valueOf(elapsed));
                         EnhancedEngineScan.ByteDiff stepDiff = EnhancedEngineScan.diffPayloads(prevBytes, reply.data);
                         if (stepDiff.hasChanges()) {
                             count++;
-                            toggleCounts.put(key, Integer.valueOf(count));
-                            prevMap.put(key, Arrays.copyOf(reply.data, reply.data.length));
+                            stagedCounts.put(key, Integer.valueOf(count));
+                            stagedPrev.put(key, Arrays.copyOf(reply.data, reply.data.length));
                             String pidHex = String.format(Locale.ROOT, "21 %02X", pid);
                             if (!stepDiff.bitTransitions.isEmpty()) {
                                 for (EnhancedEngineScan.BitTransition bt : stepDiff.bitTransitions) {
-                                    totalObservedToggles++;
-                                    if (toggles.size() >= MAX_TOGGLE_EVENTS) {
-                                        toggles.removeFirst();
+                                    stagedTotalToggles++;
+                                    String desc;
+                                    if (bt.byteIndex >= 0 && prevBytes != null
+                                            && bt.byteIndex < prevBytes.length
+                                            && bt.byteIndex < reply.data.length) {
+                                        desc = String.format(Locale.ROOT, "B[%d] bit %d: %d→%d (%02X→%02X)",
+                                                bt.byteIndex, bt.bitIndex, bt.oldBit, bt.newBit,
+                                                prevBytes[bt.byteIndex] & 0xFF, reply.data[bt.byteIndex] & 0xFF);
+                                    } else {
+                                        desc = String.format(Locale.ROOT, "B[%d] bit %d: %d→%d",
+                                                bt.byteIndex, bt.bitIndex, bt.oldBit, bt.newBit);
                                     }
-                                    String desc = String.format(Locale.ROOT, "B[%d] bit %d: %d→%d (%s)",
-                                            bt.byteIndex, bt.bitIndex, bt.oldBit, bt.newBit, stepDiff.summary);
-                                    toggles.addLast(new ToggleEvent(elapsed, "ETACS", pid, pidHex,
+                                    stagedToggles.add(new ToggleEvent(elapsed, "ETACS", pid, pidHex,
                                             bt.byteIndex, bt.bitIndex, bt.oldBit, bt.newBit, desc));
                                 }
                             } else {
-                                totalObservedToggles++;
-                                if (toggles.size() >= MAX_TOGGLE_EVENTS) {
-                                    toggles.removeFirst();
-                                }
-                                toggles.addLast(new ToggleEvent(elapsed, "ETACS", pid, pidHex,
+                                stagedTotalToggles++;
+                                stagedToggles.add(new ToggleEvent(elapsed, "ETACS", pid, pidHex,
                                         stepDiff.changedIndices[0], -1, 0, 0, stepDiff.summary));
                             }
                         }
 
                         EnhancedEngineScan.ByteDiff baseDiff = EnhancedEngineScan.diffPayloads(baseBytes, reply.data);
-                        latestByPid.put(key, new LivePid(pid, describeEtacsPid(pid), reply.data,
+                        stagedLatest.put(key, new LivePid(pid, describeEtacsPid(pid), reply.data,
                                 baseDiff.changedIndices, baseDiff.summary, count, false, "", elapsed));
                     } else {
-                        // Mark missed PID as STALE while retaining dated last good payload (#153).
-                        Long lastFreshObj = lastFreshElapsedMap.get(key);
+                        if (reply.refused) {
+                            refusedThisCycle++;
+                            lastRefusalNrc = reply.nrcHex;
+                        } else if (!"NO DATA".equals(reply.failReason)) {
+                            errorThisCycle++;
+                            lastErrorReason = reply.failReason;
+                        }
+                        Long lastFreshObj = stagedLastFresh.get(key);
                         long lastFreshMs = lastFreshObj == null ? 0L : lastFreshObj.longValue();
                         EnhancedEngineScan.ByteDiff baseDiff = EnhancedEngineScan.diffPayloads(baseBytes, prevBytes);
-                        latestByPid.put(key, new LivePid(pid, describeEtacsPid(pid), prevBytes,
+                        stagedLatest.put(key, new LivePid(pid, describeEtacsPid(pid), prevBytes,
                                 baseDiff.changedIndices, baseDiff.summary, count, true, reply.failReason, lastFreshMs));
                     }
                 }
-                if (cancel.cancelled()) break;
+                if (cycleCancelled || cancel.cancelled()) {
+                    stoppedMidCycle = (stagedLatest.size() > 0 && stagedLatest.size() < watchedKeys.size());
+                    if (!stoppedMidCycle && stagedLatest.size() == watchedKeys.size()) {
+                        completedCycles = attemptedCycles;
+                        latestByPid.clear();
+                        latestByPid.putAll(stagedLatest);
+                        prevMap.clear();
+                        prevMap.putAll(stagedPrev);
+                        toggleCounts.clear();
+                        toggleCounts.putAll(stagedCounts);
+                        lastFreshElapsedMap.clear();
+                        lastFreshElapsedMap.putAll(stagedLastFresh);
+                        for (ToggleEvent te : stagedToggles) {
+                            if (toggles.size() >= MAX_TOGGLE_EVENTS) toggles.removeFirst();
+                            toggles.addLast(te);
+                        }
+                        totalObservedToggles = stagedTotalToggles;
+                    }
+                    break;
+                }
+
+                // Commit complete cycle atomically
+                completedCycles = attemptedCycles;
+                latestByPid.clear();
+                latestByPid.putAll(stagedLatest);
+                prevMap.clear();
+                prevMap.putAll(stagedPrev);
+                toggleCounts.clear();
+                toggleCounts.putAll(stagedCounts);
+                lastFreshElapsedMap.clear();
+                lastFreshElapsedMap.putAll(stagedLastFresh);
+                for (ToggleEvent te : stagedToggles) {
+                    if (toggles.size() >= MAX_TOGGLE_EVENTS) toggles.removeFirst();
+                    toggles.addLast(te);
+                }
+                totalObservedToggles = stagedTotalToggles;
 
                 if (freshThisCycle == 0) {
-                    silentCycles++;
-                    String warnNote = "ETACS silent (" + silentCycles + "/" + SILENT_STOP_CYCLES
-                            + " cycles) — last good values marked STALE.";
+                    unusableCycles++;
+                    String warnNote;
+                    if (refusedThisCycle > 0) {
+                        warnNote = "ETACS refused live reads (NRC 0x" + lastRefusalNrc + ", " + unusableCycles
+                                + "/" + SILENT_STOP_CYCLES + " cycles) — last good values marked STALE.";
+                    } else if (errorThisCycle > 0) {
+                        warnNote = "ETACS returned unusable replies (" + lastErrorReason + ", " + unusableCycles
+                                + "/" + SILENT_STOP_CYCLES + " cycles) — last good values marked STALE.";
+                    } else {
+                        warnNote = "ETACS silent (" + unusableCycles + "/" + SILENT_STOP_CYCLES
+                                + " cycles) — last good values marked STALE.";
+                    }
                     ModuleBlock staleBlock = new ModuleBlock("ETACS", tx, rx, ModuleStatus.NO_DATA,
                             part, sw, warnNote, probed, new ArrayList<>(latestByPid.values()));
                     currentReport = new Report(timestamp, adapterInfo, vin, ScanMode.ETACS_LIVE_WATCH,
-                            cycle, 0, true, false, warnNote,
+                            completedCycles, 0, true, false, warnNote,
                             Collections.singletonList(staleBlock), toggles, totalObservedToggles);
+                    lastEmittedReport = currentReport;
                     emit(currentReport);
-                    if (silentCycles >= SILENT_STOP_CYCLES) {
-                        stopNote = "Stopped: ETACS stopped answering (" + silentCycles
-                                + " consecutive silent cycles). Last good values preserved as STALE.";
+                    if (unusableCycles >= SILENT_STOP_CYCLES) {
+                        if (refusedThisCycle > 0) {
+                            stopNote = "Stopped: ETACS refused live reads (NRC 0x" + lastRefusalNrc + " across "
+                                    + unusableCycles + " consecutive cycles). Last good values preserved as STALE.";
+                        } else if (errorThisCycle > 0) {
+                            stopNote = "Stopped: ETACS returned unusable replies (" + lastErrorReason + " across "
+                                    + unusableCycles + " consecutive cycles). Last good values preserved as STALE.";
+                        } else {
+                            stopNote = "Stopped: ETACS stopped answering (" + unusableCycles
+                                    + " consecutive silent cycles). Last good values preserved as STALE.";
+                        }
                         break;
                     }
                 } else {
-                    silentCycles = 0;
+                    unusableCycles = 0;
                     String liveNote = freshThisCycle < latestByPid.size()
                             ? ("Monitoring ETACS (" + freshThisCycle + "/" + latestByPid.size() + " fresh · "
                                 + (latestByPid.size() - freshThisCycle) + " stale).")
@@ -672,8 +740,9 @@ final class EtacsLiveData {
                     ModuleBlock liveBlock = new ModuleBlock("ETACS", tx, rx, ModuleStatus.OK,
                             part, sw, liveNote, probed, new ArrayList<>(latestByPid.values()));
                     currentReport = new Report(timestamp, adapterInfo, vin, ScanMode.ETACS_LIVE_WATCH,
-                            cycle, freshThisCycle, true, false, liveNote,
+                            completedCycles, freshThisCycle, true, false, liveNote,
                             Collections.singletonList(liveBlock), toggles, totalObservedToggles);
+                    lastEmittedReport = currentReport;
                     emit(currentReport);
                 }
 
@@ -686,7 +755,14 @@ final class EtacsLiveData {
             }
 
             if (stopNote.isEmpty()) {
-                stopNote = "Live monitor stopped after " + cycle + " cycles (" + totalObservedToggles + " toggles).";
+                if (stoppedMidCycle) {
+                    stopNote = "Live monitor stopped after " + completedCycles + " completed cycle"
+                            + (completedCycles == 1 ? "" : "s") + " (partial cycle " + attemptedCycles
+                            + " discarded; " + totalObservedToggles + " toggles).";
+                } else {
+                    stopNote = "Live monitor stopped after " + completedCycles + " cycle"
+                            + (completedCycles == 1 ? "" : "s") + " (" + totalObservedToggles + " toggles).";
+                }
             }
             List<LivePid> finalPids = new ArrayList<>(latestByPid.values());
             int finalFresh = 0;
@@ -695,7 +771,7 @@ final class EtacsLiveData {
                     finalFresh > 0 ? ModuleStatus.OK : ModuleStatus.NO_DATA,
                     part, sw, stopNote, probed, finalPids);
             finalReport = new Report(timestamp, adapterInfo, vin, ScanMode.ETACS_LIVE_WATCH,
-                    cycle, finalFresh, false, false, stopNote,
+                    completedCycles, finalFresh, false, stoppedMidCycle, stopNote,
                     Collections.singletonList(finalBlock), toggles, totalObservedToggles);
             }
         } finally {
@@ -711,6 +787,20 @@ final class EtacsLiveData {
                     finalReport = finalReport.stopped(note);
                 }
                 emit(finalReport);
+            } else if (!closedOk || lastEmittedReport != null) {
+                // #232: Preserve unconfirmed-close warning even when an IOException interrupts the run.
+                String errNote = !closedOk
+                        ? "Interrupted by transport error. ETACS session close (10 81) unconfirmed."
+                        : "Interrupted by transport error.";
+                if (lastEmittedReport != null) {
+                    emit(lastEmittedReport.stopped(errNote));
+                } else {
+                    ModuleBlock errBlock = new ModuleBlock("ETACS", tx, rx, ModuleStatus.NO_DATA,
+                            part, sw, errNote, 0, Collections.<LivePid>emptyList());
+                    emit(new Report(timestamp, adapterInfo, vin, ScanMode.ETACS_LIVE_WATCH,
+                            0, 0, false, true, errNote,
+                            Collections.singletonList(errBlock), toggles, totalObservedToggles));
+                }
             }
         }
         return finalReport;
@@ -724,10 +814,12 @@ final class EtacsLiveData {
         List<ModuleBlock> results = new ArrayList<>();
         String vin = fallbackVin == null ? "" : fallbackVin;
         boolean interrupted = false;
+        String stopReason = "";
 
         for (int i = 0; i < allSpecs.size(); i++) {
             if (cancel.cancelled()) {
                 interrupted = true;
+                stopReason = "Snapshot stopped early by user.";
                 break;
             }
             ModuleSpec spec = allSpecs.get(i);
@@ -738,9 +830,24 @@ final class EtacsLiveData {
             ModuleBlockHolder holder = scanModuleSnapshot(spec, i + 1, allSpecs.size());
             results.add(holder.block);
             if (!holder.vin.isEmpty()) vin = holder.vin;
+            if (holder.transportLost) {
+                // #173: Lost adapter prompt during session close — preserve prior results and send zero further commands.
+                interrupted = true;
+                stopReason = "Snapshot stopped: adapter prompt lost during " + spec.name
+                        + " session close. Prior results preserved.";
+                break;
+            }
+            if (holder.cancelledInModule) {
+                // #179: Propagate cancellation even when it happened inside the final module.
+                interrupted = true;
+                stopReason = "Snapshot stopped early by user.";
+                break;
+            }
         }
 
-        String note = interrupted ? "Snapshot stopped early by user." : "Read-only snapshot complete.";
+        String note = interrupted
+                ? (stopReason.isEmpty() ? "Snapshot stopped early by user." : stopReason)
+                : "Read-only snapshot complete.";
         Report report = new Report(timestamp, adapterInfo, vin, ScanMode.BODY_STATUS_SNAPSHOT,
                 1, -1, false, interrupted, note, results, Collections.<ToggleEvent>emptyList(), 0);
         emit(report);
@@ -750,9 +857,13 @@ final class EtacsLiveData {
     private static final class ModuleBlockHolder {
         final ModuleBlock block;
         final String vin;
-        ModuleBlockHolder(ModuleBlock block, String vin) {
+        final boolean transportLost;
+        final boolean cancelledInModule;
+        ModuleBlockHolder(ModuleBlock block, String vin, boolean transportLost, boolean cancelledInModule) {
             this.block = block;
             this.vin = vin == null ? "" : vin;
+            this.transportLost = transportLost;
+            this.cancelledInModule = cancelledInModule;
         }
     }
 
@@ -761,7 +872,8 @@ final class EtacsLiveData {
         String activeRx = spec.rxId;
         if (!configureChannel(activeTx, activeRx, true)) {
             return new ModuleBlockHolder(new ModuleBlock(spec.name, activeTx, activeRx,
-                    ModuleStatus.SETUP_ERROR, "", "", "Adapter rejected CAN setup.", 0, Collections.<LivePid>emptyList()), "");
+                    ModuleStatus.SETUP_ERROR, "", "", "Adapter rejected CAN setup.", 0, Collections.<LivePid>emptyList()),
+                    "", false, false);
         }
 
         SessionResult sr = openModuleSession(activeRx, spec != ETACS_SPEC);
@@ -770,18 +882,21 @@ final class EtacsLiveData {
             activeRx = spec.altRxId;
             if (!configureChannel(activeTx, activeRx, true)) {
                 return new ModuleBlockHolder(new ModuleBlock(spec.name, activeTx, activeRx,
-                        ModuleStatus.SETUP_ERROR, "", "", "Adapter rejected alternate CAN setup.", 0, Collections.<LivePid>emptyList()), "");
+                        ModuleStatus.SETUP_ERROR, "", "", "Adapter rejected alternate CAN setup.", 0, Collections.<LivePid>emptyList()),
+                        "", false, false);
             }
             sr = openModuleSession(activeRx, true);
         }
 
         if (sr.state == SessionState.NO_REPLY) {
             return new ModuleBlockHolder(new ModuleBlock(spec.name, spec.txId, spec.rxId,
-                    ModuleStatus.NO_REPLY, "", "", sr.detail, 0, Collections.<LivePid>emptyList()), "");
+                    ModuleStatus.NO_REPLY, "", "", sr.detail, 0, Collections.<LivePid>emptyList()),
+                    "", false, false);
         }
         if (sr.state == SessionState.DECLINED || sr.state == SessionState.UNCERTAIN) {
             return new ModuleBlockHolder(new ModuleBlock(spec.name, activeTx, activeRx,
-                    ModuleStatus.SESSION_ERROR, "", "", sr.detail, 0, Collections.<LivePid>emptyList()), "");
+                    ModuleStatus.SESSION_ERROR, "", "", sr.detail, 0, Collections.<LivePid>emptyList()),
+                    "", false, false);
         }
 
         boolean openedKwp = (sr.state == SessionState.OPENED_KWP);
@@ -792,6 +907,9 @@ final class EtacsLiveData {
         List<LivePid> pids = new ArrayList<>();
         int probed = 0;
         boolean closeConfirmed = true;
+        boolean closeTransportLost = false;
+        boolean cancelledInModule = false;
+        IOException bodyEx = null;
 
         try {
             part = extractPart(queryIsoTp(link, activeRx, openedUds ? "22F187" : "1A87"));
@@ -805,7 +923,10 @@ final class EtacsLiveData {
 
             if (spec.fullSweep) {
                 for (int pid = 0x00; pid <= 0xFF; pid++) {
-                    if (cancel.cancelled()) break;
+                    if (cancel.cancelled()) {
+                        cancelledInModule = true;
+                        break;
+                    }
                     if (spec == ETACS_SPEC && isEtacsCodingPid(pid)) continue;
                     probed++;
                     if (display != null && (pid % 16 == 0 || pid == 0xFF)) {
@@ -821,7 +942,10 @@ final class EtacsLiveData {
             } else {
                 link.query("ATST32");
                 for (PidSpec ps : spec.pids) {
-                    if (cancel.cancelled()) break;
+                    if (cancel.cancelled()) {
+                        cancelledInModule = true;
+                        break;
+                    }
                     probed++;
                     Mode21Reply reply = queryMode21Reply(activeRx, ps.pid);
                     if (reply.data != null) {
@@ -829,20 +953,38 @@ final class EtacsLiveData {
                     }
                 }
             }
+        } catch (IOException ex) {
+            bodyEx = ex;
+            throw ex;
         } finally {
-            if (openedKwp) {
-                closeConfirmed = closeSessionQuietly(activeRx, "1081");
-            } else if (openedUds) {
-                closeConfirmed = closeSessionQuietly(activeRx, "1001");
+            String closeCmd = openedKwp ? "1081" : (openedUds ? "1001" : null);
+            if (closeCmd != null) {
+                if (bodyEx == null) {
+                    // #173: Distinguish a valid prompt with unexpected/NRC reply from a lost transport prompt!
+                    try {
+                        closeConfirmed = closeSessionStrict(activeRx, closeCmd);
+                    } catch (IOException closeEx) {
+                        closeConfirmed = false;
+                        closeTransportLost = true;
+                    }
+                } else if (bodyEx instanceof java.io.InterruptedIOException) {
+                    closeConfirmed = closeSessionQuietly(activeRx, closeCmd);
+                }
             }
         }
 
         ModuleStatus st = pids.isEmpty() ? ModuleStatus.NO_DATA : ModuleStatus.OK;
         String proto = openedUds ? "UDS" : "KWP2000";
+        int planned = spec.fullSweep ? (spec == ETACS_SPEC ? 254 : 256) : spec.pids.size();
+        String coverageSuffix = cancelledInModule
+                ? (" (stopped early after " + probed + "/" + planned + ")") : "";
+        String closeSuffix = closeTransportLost
+                ? " (session close failed: transport lost)"
+                : (closeConfirmed ? "" : " (session close unconfirmed)");
         String detail = proto + " · " + pids.size() + " / " + probed + " Mode 21 blocks replied"
-                + (closeConfirmed ? "" : " (session close unconfirmed)");
+                + coverageSuffix + closeSuffix;
         return new ModuleBlockHolder(new ModuleBlock(spec.name, activeTx, activeRx, st,
-                part, sw, detail, probed, pids), vin);
+                part, sw, detail, probed, pids), vin, closeTransportLost, cancelledInModule);
     }
 
     private boolean configureChannel(String txId, String rxId, boolean fastTimeout) throws IOException {
@@ -866,9 +1008,13 @@ final class EtacsLiveData {
     private static final class Mode21Reply {
         final byte[] data;
         final String failReason;
-        Mode21Reply(byte[] data, String failReason) {
+        final boolean refused;
+        final String nrcHex;
+        Mode21Reply(byte[] data, String failReason, boolean refused, String nrcHex) {
             this.data = data;
             this.failReason = failReason == null ? "" : failReason;
+            this.refused = refused;
+            this.nrcHex = nrcHex == null ? "" : nrcHex;
         }
     }
 
@@ -876,39 +1022,37 @@ final class EtacsLiveData {
         String cmd = String.format(Locale.ROOT, "21%02X", pid & 0xFF);
         String payload = queryIsoTp(link, rxId, cmd);
         if (payload == null || payload.isEmpty()) {
-            return new Mode21Reply(null, "NO DATA");
+            return new Mode21Reply(null, "NO DATA", false, "");
         }
         String prefix = String.format(Locale.ROOT, "61%02X", pid & 0xFF);
         if (payload.startsWith(prefix)) {
-            byte[] data = EnhancedEngineScan.hexToBytes(payload.substring(4));
-            if (data != null) return new Mode21Reply(data, "");
-            return new Mode21Reply(null, "malformed payload");
+            String bodyHex = payload.substring(4);
+            byte[] data = EnhancedEngineScan.hexToBytes(bodyHex);
+            if (data != null && data.length > 0) return new Mode21Reply(data, "", false, "");
+            return new Mode21Reply(null, bodyHex.isEmpty() ? "empty data body" : "malformed payload", false, "");
         }
         if (payload.startsWith("7F21") && payload.length() >= 6) {
-            return new Mode21Reply(null, "NRC 0x" + payload.substring(4, 6));
+            String nrc = payload.substring(4, 6);
+            return new Mode21Reply(null, "NRC 0x" + nrc, true, nrc);
         }
-        return new Mode21Reply(null, "unexpected reply");
+        return new Mode21Reply(null, "unexpected reply", false, "");
     }
 
     private String queryIsoTp(Etacs.Exchange ex, String rxId, String cmd) throws IOException {
         String raw = ex.query(cmd);
-        if (raw == null) return null;
-        String upper = raw.toUpperCase(Locale.ROOT);
-        if (upper.contains("NO DATA") || upper.contains("STOPPED") || upper.contains("UNABLE")) {
-            return null;
-        }
-        try {
-            return IsoTp.assemble(raw, rxId, cmd);
-        } catch (IllegalArgumentException e) {
-            return IsoTp.parseRawReply(raw, rxId, cmd);
-        }
+        if (raw == null || raw.isEmpty()) return null;
+        return IsoTp.assembleOrRaw(raw, rxId, cmd);
+    }
+
+    private boolean closeSessionStrict(String rxId, String closeCmd) throws IOException {
+        String reply = queryIsoTp(cleanupLink, rxId, closeCmd);
+        String expectedSub = closeCmd.length() >= 4 ? closeCmd.substring(2, 4) : "";
+        return reply != null && reply.startsWith("50" + expectedSub);
     }
 
     private boolean closeSessionQuietly(String rxId, String closeCmd) {
         try {
-            String reply = queryIsoTp(cleanupLink, rxId, closeCmd);
-            String expectedSub = closeCmd.length() >= 4 ? closeCmd.substring(2, 4) : "";
-            return reply != null && reply.startsWith("50" + expectedSub);
+            return closeSessionStrict(rxId, closeCmd);
         } catch (IOException | SecurityException ignored) {
             return false;
         }
@@ -935,12 +1079,14 @@ final class EtacsLiveData {
 
     private static String extractPart(String payload) {
         if (payload == null) return "";
-        if (payload.startsWith("5A87") && payload.length() >= 24) {
-            String ascii = hexToPrintableAscii(payload.substring(24));
-            if (!ascii.isEmpty()) return ascii;
-        }
+        // #231: Share MultiEcuScan tail-20 parsing so shorter 16-byte companion 5A87 records are not truncated.
+        String shared = MultiEcuScan.extractPartNumber(payload);
+        if (!shared.isEmpty()) return shared;
         if (payload.startsWith("62F187") && payload.length() > 6) {
             return hexToPrintableAscii(payload.substring(6));
+        }
+        if (payload.startsWith("5A87") && payload.length() >= 24) {
+            return hexToPrintableAscii(payload.substring(payload.length() - 20));
         }
         return "";
     }
@@ -968,6 +1114,7 @@ final class EtacsLiveData {
             int lo = Character.digit(hex.charAt(i + 1), 16);
             if (hi < 0 || lo < 0) continue;
             int ch = (hi << 4) | lo;
+            if (ch == 0) break; // #231: stop at NUL terminator
             if (ch >= 0x20 && ch <= 0x7E) sb.append((char) ch);
         }
         return sb.toString().trim();

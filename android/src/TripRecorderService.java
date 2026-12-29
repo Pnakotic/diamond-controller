@@ -43,13 +43,23 @@ public final class TripRecorderService extends Service {
     private boolean locationRegistered;
     private boolean foregroundStarted;
     private boolean destroyed;
+    private int lastStartId;
     private long lastNotifMs;
+    private long lastGpsFixMs;
 
     private final LocationListener locationListener = new LocationListener() {
         @Override public void onLocationChanged(Location loc) {
             if (loc == null || destroyed) return;
             long acquiredMs = loc.getTime();
             if (acquiredMs <= 0L) return;
+            String prov = loc.getProvider();
+            if (LocationManager.GPS_PROVIDER.equalsIgnoreCase(prov)) {
+                lastGpsFixMs = acquiredMs;
+            } else if (LocationManager.NETWORK_PROVIDER.equalsIgnoreCase(prov)
+                    && lastGpsFixMs > 0L && (acquiredMs - lastGpsFixMs) < 10_000L) {
+                // Ignore coarse cell/Wi-Fi fixes while a recent GPS lock is active (#196).
+                return;
+            }
             TripRecorder.GpsFix fix = new TripRecorder.GpsFix(
                     acquiredMs,
                     loc.getLatitude(),
@@ -62,7 +72,7 @@ public final class TripRecorderService extends Service {
                     loc.hasBearing(),
                     loc.hasAccuracy() ? loc.getAccuracy() : 0f,
                     loc.hasAccuracy(),
-                    loc.getProvider());
+                    prov);
             TripSessionHost.shared().updateGpsFix(fix);
         }
 
@@ -103,6 +113,7 @@ public final class TripRecorderService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        lastStartId = startId;
         String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
             TripSessionHost.shared().requestStop();
@@ -123,7 +134,7 @@ public final class TripRecorderService extends Service {
                 stopForegroundCompat();
                 foregroundStarted = false;
             }
-            stopSelf();
+            stopSelfResult(lastStartId);
             return START_NOT_STICKY;
         }
 
@@ -133,11 +144,24 @@ public final class TripRecorderService extends Service {
             startForegroundConnectedOnly(buildNotification("Finishing trip recording…"));
             stopForegroundCompat();
             foregroundStarted = false;
-            stopSelf();
+            stopSelfResult(lastStartId);
             return START_NOT_STICKY;
         }
 
         ensureChannel();
+        // If the trip already entered SAVING before ACTION_START arrived, keep FGS alive without reverting state (#208).
+        if (TripSessionHost.shared().foregroundState() == TripSessionHost.ForegroundState.SAVING) {
+            Notification savingNotif = buildNotification("Stopping & saving trip to Trip Vault…");
+            if (!foregroundStarted) {
+                startForegroundConnectedOnly(savingNotif);
+            } else {
+                notifyNowMain(savingNotif);
+            }
+            stopLocationUpdatesMain();
+            TripSessionHost.shared().attachService(bridge);
+            return START_NOT_STICKY;
+        }
+
         boolean canUseLocation = canRegisterLocation();
         Notification notif = buildNotification(canUseLocation
                 ? "Starting continuous OBD-II + GPS trip recording…"
@@ -146,15 +170,20 @@ public final class TripRecorderService extends Service {
         if (!foregroundStarted) {
             // Foreground promotion failed completely; warn UI honestly while in-app host continues OBD recording (#127).
             TripSessionHost.shared().setForegroundState(TripSessionHost.ForegroundState.UNAVAILABLE);
-            stopSelf();
+            stopSelfResult(lastStartId);
             return START_NOT_STICKY;
         }
-        TripSessionHost.shared().setForegroundState(locationFgsActive
+        boolean gpsActive = false;
+        if (locationFgsActive) {
+            gpsActive = startLocationUpdatesMain();
+            if (!gpsActive) {
+                notifyNowMain(buildNotification("Recording OBD-only trip (no active location provider)…"));
+            }
+        }
+        // Only advertise ACTIVE_WITH_GPS after at least one location provider actually registered (#208).
+        TripSessionHost.shared().setForegroundState(gpsActive
                 ? TripSessionHost.ForegroundState.ACTIVE_WITH_GPS
                 : TripSessionHost.ForegroundState.ACTIVE_OBD_ONLY);
-        if (locationFgsActive) {
-            startLocationUpdatesMain();
-        }
         TripSessionHost.shared().attachService(bridge);
         return START_NOT_STICKY;
     }
@@ -192,13 +221,14 @@ public final class TripRecorderService extends Service {
     }
 
     private void handleTripEndedMain() {
-        if (destroyed) return;
+        // Guard against a delayed onTripEnded from Trip 1 tearing down Trip 2's foreground service (#208).
+        if (destroyed || TripSessionHost.shared().isRunning()) return;
         stopLocationUpdatesMain();
         if (foregroundStarted) {
             stopForegroundCompat();
             foregroundStarted = false;
         }
-        stopSelf();
+        stopSelfResult(lastStartId);
     }
 
     private boolean canRegisterLocation() {
@@ -282,29 +312,38 @@ public final class TripRecorderService extends Service {
         } catch (RuntimeException ignored) {}
     }
 
-    private void startLocationUpdatesMain() {
-        if (locationRegistered || destroyed) return;
+    private boolean startLocationUpdatesMain() {
+        if (locationRegistered) return true;
+        if (destroyed) return false;
+        lastGpsFixMs = 0L;
         boolean hasFine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         boolean hasCoarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-        if (!hasFine && !hasCoarse) return;
+        if (!hasFine && !hasCoarse) return false;
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-        if (locationManager == null || !isLocationEnabledCompat(locationManager)) return;
-        try {
-            if (hasFine && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 2f, locationListener, Looper.getMainLooper());
-                Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                if (last != null && last.getTime() > 0L
-                        && (System.currentTimeMillis() - last.getTime()) <= TripRecorder.GPS_STALE_MS) {
-                    locationListener.onLocationChanged(last);
+        if (locationManager == null || !isLocationEnabledCompat(locationManager)) return false;
+        long tripStartMs = TripSessionHost.shared().tripStartWallMs();
+        if (hasFine) {
+            try {
+                if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                    locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 2f, locationListener, Looper.getMainLooper());
+                    Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                    // Never seed a pre-trip cached location older than trip start (#207).
+                    if (last != null && last.getTime() > 0L
+                            && (tripStartMs <= 0L || last.getTime() >= tripStartMs - 1_000L)
+                            && (System.currentTimeMillis() - last.getTime()) <= TripRecorder.GPS_STALE_MS) {
+                        locationListener.onLocationChanged(last);
+                    }
+                    locationRegistered = true;
                 }
-                locationRegistered = true;
-            }
+            } catch (RuntimeException ignored) {}
+        }
+        try {
             if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 5f, locationListener, Looper.getMainLooper());
                 locationRegistered = true;
             }
-        } catch (RuntimeException ignored) {
-        }
+        } catch (RuntimeException ignored) {}
+        return locationRegistered;
     }
 
     private void stopLocationUpdatesMain() {
@@ -313,6 +352,7 @@ public final class TripRecorderService extends Service {
             catch (RuntimeException ignored) {}
         }
         locationRegistered = false;
+        lastGpsFixMs = 0L;
     }
 
     private void ensureChannel() {

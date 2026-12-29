@@ -105,6 +105,7 @@ final class Etacs {
     private String result = "Identification pending", mirror = "unread";
     private Capture capture;
     private WriteOutcome writeOutcome;
+    private boolean rawFormattingActive = false;
 
     Etacs(Exchange link, Probe.Display display) {
         this(link, link, display, Thread::sleep, null);
@@ -193,8 +194,8 @@ final class Etacs {
             else if (reply.matches("7F" + command.substring(0, 2) + "..")) {
                 log.append("Negative reply · ").append(reply).append('\n');
                 if (command.equals("1800FF00") || command.equals("14FF00")) return reply;
-            } else if (command.equals("1092") && reply.startsWith("50")) return reply;
-            else if (command.equals("1081") && reply.startsWith("50")) return reply;
+            } else if (command.equals("1092") && reply.startsWith("5092")) return reply;
+            else if (command.equals("1081") && reply.startsWith("5081")) return reply;
             else if (command.equals("1101") && reply.startsWith("51")) return reply;
             else if (command.equals("14FF00") && reply.startsWith("54")) return reply;
             else if (command.equals("21B0") && reply.startsWith("61B0")
@@ -819,16 +820,47 @@ final class Etacs {
 
             boolean ack = reply != null && reply.startsWith("7BB0");
             boolean landed = false;
+            String checkHex = null;
+            byte[] checkBytes = null;
             if (!ack) {
-                String checkHex = read("21B0");
-                if (checkHex != null && Arrays.equals(EtacsCatalog.parseHex(checkHex), desiredWhole)) {
-                    landed = true;
-                    log.append("Read-back 61B0 · landed without write reply\n");
+                checkHex = read("21B0");
+                if (checkHex != null) {
+                    checkBytes = EtacsCatalog.parseHex(checkHex);
+                    if (Arrays.equals(checkBytes, desiredWhole)) {
+                        landed = true;
+                        log.append("Read-back 61B0 · landed without write reply\n");
+                    }
                 }
             }
             if (!ack && !landed) {
-                return finishWrite(false, false, false, false, false,
-                        "ETACS rejected Variant write" + formatNrc(reply) + ".", null);
+                if (!tx.transmitted) {
+                    return finishWrite(false, false, false, false, false,
+                            "Adapter setup failed before Variant write was transmitted. Nothing written.", null);
+                }
+                if (checkBytes != null && checkBytes.length >= 4) {
+                    if (Arrays.equals(checkBytes, freshWhole)) {
+                        String msg = (reply != null && reply.startsWith("7F") && !IsoTp.isPending(reply))
+                                ? "ETACS rejected Variant write" + formatNrc(reply) + " — live read-back confirmed Variant is unchanged."
+                                : "ETACS did not confirm Variant write" + formatNrc(reply) + " — live read-back confirmed Variant is unchanged.";
+                        return finishWrite(false, false, false, false, false, msg, null);
+                    }
+                    byte[] actualVar = Arrays.copyOf(checkBytes, checkBytes.length - 4);
+                    byte[] actualTrailer = Arrays.copyOfRange(checkBytes, checkBytes.length - 4, checkBytes.length);
+                    result = formatCaptureSummary(result, actualVar, actualTrailer, freshCustom, null);
+                    Capture actual = new Capture(partNo, swPart, diagVersion, vin, actualVar, actualTrailer, freshCustom, null,
+                            "Live Variant (read-back mismatch)", true, true);
+                    String msg = "WARNING: Variant write was not confirmed" + formatNrc(reply)
+                            + " and live 21 B0 read-back differs from both original and target bytes. Re-read ETACS before editing.";
+                    return finishWrite(false, true, false, false, true, msg, actual);
+                }
+                boolean definitiveNrc = reply != null && reply.startsWith("7F") && !IsoTp.isPending(reply);
+                if (definitiveNrc) {
+                    return finishWrite(false, false, false, false, false,
+                            "ETACS rejected Variant write" + formatNrc(reply) + ".", null);
+                }
+                String msg = "Verification UNCERTAIN: Variant write was transmitted without final confirmation"
+                        + formatNrc(reply) + " and live 21 B0 read-back was unavailable. Re-read ETACS before editing.";
+                return finishWrite(false, tx.transmitted, false, false, true, msg, null);
             }
 
             // Re-enable DTC storage before rebooting ETACS; retry on cleanup channel if normal path fails (#18, #59, #60).
@@ -1004,13 +1036,33 @@ final class Etacs {
             extendedSession = true;
             String cleared = read("14FF00");
             boolean ok = cleared != null && cleared.startsWith("54");
+            boolean pending = IsoTp.isPending(cleared);
+            boolean definitiveNrc = cleared != null && cleared.startsWith("7F") && !pending;
             if (cleared != null) log.append("504 · ").append(cleared).append('\n');
 
             String dtcRaw = read("1800FF00");
             EtacsDtc.Result dtcs = EtacsDtc.decodePayload(dtcRaw);
-            result = (ok ? "ETACS trouble codes cleared.\n\n" : "ETACS did not confirm DTC clear.\n\n") + dtcs.summary;
+            String summaryMsg;
+            if (ok) {
+                if (!dtcs.ok) {
+                    summaryMsg = "ETACS accepted DTC clear, but verification read-back failed — re-read ETACS DTCs to confirm.";
+                } else if (!dtcs.entries.isEmpty()) {
+                    summaryMsg = "ETACS accepted DTC clear, but " + dtcs.entries.size()
+                            + " trouble code" + (dtcs.entries.size() == 1 ? "" : "s") + " remain active.";
+                } else {
+                    summaryMsg = "ETACS trouble codes cleared.";
+                }
+            } else if (definitiveNrc) {
+                summaryMsg = "ETACS rejected DTC clear" + formatNrc(cleared) + ".";
+            } else if (pending) {
+                summaryMsg = "ETACS DTC clear remained pending" + formatNrc(cleared)
+                        + " — outcome unconfirmed. Re-read ETACS DTCs to verify.";
+            } else {
+                summaryMsg = "ETACS did not confirm DTC clear (no reply) — outcome unconfirmed. Re-read ETACS DTCs to verify.";
+            }
+            result = summaryMsg + "\n\n" + dtcs.summary;
             show();
-            return ok ? "ETACS trouble codes cleared." : "ETACS rejected DTC clear" + formatNrc(cleared) + ".";
+            return summaryMsg;
         } finally {
             if (extendedSession) closeExtendedSession();
         }
@@ -1086,6 +1138,25 @@ final class Etacs {
         log.append(enable ? "Enabling DTC storage\n" : "Disabling DTC storage\n");
         List<String> errs = new ArrayList<>();
 
+        // #190: If a prior segmented write left the adapter under ATCAF0 (formatting recovery failed),
+        // explicitly restore ATCAF1 + ATR1 BEFORE transmitting 85 02 FF 00 01/02; if ATCAF1 is still
+        // rejected, send an explicit 8-byte ISO-TP PCI-framed fallback and flag the unconfirmed state.
+        boolean rawPciFallback = false;
+        if (rawFormattingActive) {
+            boolean cafOk = sendExpectOk(ex, "ATCAF1");
+            boolean r1Ok = sendExpectOk(ex, "ATR1");
+            if (cafOk && r1Ok) {
+                rawFormattingActive = false;
+            } else {
+                rawPciFallback = !cafOk;
+                errs.add("ATCAF1/ATR1 rejected before DTC " + (enable ? "re-enable" : "disable"));
+                if (rawPciFallback) {
+                    cmd = enable ? "058502FF00010000" : "058502FF00020000";
+                    log.append("WARNING: ATCAF1 rejected; using explicit ISO-TP PCI-framed DTC command\n");
+                }
+            }
+        }
+
         boolean bus1Ok = sendExpectOk(ex, "ATSH7DF");
         if (bus1Ok) {
             bus1Ok = sendExpectOk(ex, "ATCRA001");
@@ -1124,6 +1195,12 @@ final class Etacs {
             errs.add("01C setup rejected");
         }
 
+        if (rawPciFallback) {
+            // Do not claim DTC storage re-enable is confirmed while adapter formatting remains stuck in ATCAF0.
+            bus1Ok = false;
+            bus2Ok = false;
+        }
+
         boolean restored = restoreEtacsFilter(cleanup);
         if (!restored) errs.add("ETACS filter restore failed");
         StringBuilder detail = new StringBuilder();
@@ -1138,12 +1215,7 @@ final class Etacs {
         log.append("2701  ");
         show();
         String seedRaw = link.query("2701");
-        String seedReply;
-        try {
-            seedReply = IsoTp.assemble(seedRaw, "504", "2701");
-        } catch (IllegalArgumentException ex) {
-            seedReply = IsoTp.parseRawReply(seedRaw, "504", "2701");
-        }
+        String seedReply = IsoTp.assembleOrRaw(seedRaw, "504", "2701");
         if (seedReply == null || !seedReply.startsWith("6701") || seedReply.length() < 12) {
             log.append("Seed rejected").append(formatNrc(seedReply)).append('\n');
             return false;
@@ -1156,12 +1228,7 @@ final class Etacs {
         show();
         String keyCmd = "2702" + keyHex;
         String keyRaw = link.query(keyCmd);
-        String keyReply;
-        try {
-            keyReply = IsoTp.assemble(keyRaw, "504", keyCmd);
-        } catch (IllegalArgumentException ex) {
-            keyReply = IsoTp.parseRawReply(keyRaw, "504", keyCmd);
-        }
+        String keyReply = IsoTp.assembleOrRaw(keyRaw, "504", keyCmd);
         boolean granted = keyReply != null && keyReply.startsWith("6702")
                 && keyReply.length() >= 6 && keyReply.substring(4, 6).equals("34");
         log.append(granted ? "access granted\n" : "access denied" + formatNrc(keyReply) + "\n");
@@ -1178,6 +1245,7 @@ final class Etacs {
             if (!sendExpectOk(link, "ATCAF0")) {
                 log.append("Segmented TX aborted: adapter rejected ATCAF0\n");
             } else {
+                rawFormattingActive = true;
                 logAtReply(send("ATST03"));
                 if (!sendExpectOk(link, "ATR0")) {
                     log.append("Segmented TX aborted: adapter rejected ATR0\n");
@@ -1200,9 +1268,11 @@ final class Etacs {
                             String pingRaw = send("023E02");
                             String parsed = IsoTp.parseRawReply(pingRaw, "504", "023E02");
                             log.append(parsed == null ? "waiting\n" : parsed + "\n");
-                            if (parsed != null && !IsoTp.isPending(parsed)) {
+                            if (parsed != null) {
                                 answer = parsed;
-                                break;
+                                if (!IsoTp.isPending(parsed)) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1210,6 +1280,9 @@ final class Etacs {
             }
         } finally {
             formatRestored = restoreFormatting();
+            if (formatRestored) {
+                rawFormattingActive = false;
+            }
         }
 
         if (!formatRestored) {
@@ -1228,9 +1301,11 @@ final class Etacs {
                     String pingRaw = send("3E02");
                     String parsed = IsoTp.parseRawReply(pingRaw, "504", "3E02");
                     log.append(parsed == null ? "waiting\n" : parsed + "\n");
-                    if (parsed != null && !IsoTp.isPending(parsed)) {
+                    if (parsed != null) {
                         answer = parsed;
-                        break;
+                        if (!IsoTp.isPending(parsed)) {
+                            break;
+                        }
                     }
                 }
             } else {

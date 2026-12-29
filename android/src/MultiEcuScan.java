@@ -263,8 +263,7 @@ final class MultiEcuScan {
         for (int i = 0; i < totalSteps; i++) {
             ModuleSpec spec = MODULES.get(i);
             publishProgress(lastCompleted, i + 1, totalSteps, spec.name);
-            ModuleResult mod = scanModule(spec);
-            lastCompleted.add(mod);
+            scanModule(spec);
         }
 
         Report report = new Report(timestamp, lastCompleted);
@@ -282,13 +281,14 @@ final class MultiEcuScan {
         display.update(sb.toString().trim());
     }
 
-    private ModuleResult scanModule(ModuleSpec spec) throws IOException {
+    private void scanModule(ModuleSpec spec) throws IOException {
         String activeTx = spec.txId;
         String activeRx = spec.rxId;
 
         if (!configureChannel(activeTx, activeRx, true)) {
-            return new ModuleResult(spec.name, activeTx, activeRx, Status.SETUP_ERROR,
-                    "", "Adapter rejected CAN header/filter setup (not scanned).", Collections.emptyList());
+            lastCompleted.add(new ModuleResult(spec.name, activeTx, activeRx, Status.SETUP_ERROR,
+                    "", "Adapter rejected CAN header/filter setup (not scanned).", Collections.emptyList()));
+            return;
         }
 
         String sessionReply = queryIsoTp(link, activeRx, "1092");
@@ -296,8 +296,9 @@ final class MultiEcuScan {
             activeTx = spec.altTxId;
             activeRx = spec.altRxId;
             if (!configureChannel(activeTx, activeRx, true)) {
-                return new ModuleResult(spec.name, activeTx, activeRx, Status.SETUP_ERROR,
-                        "", "Adapter rejected alternate CAN header/filter setup (not scanned).", Collections.emptyList());
+                lastCompleted.add(new ModuleResult(spec.name, activeTx, activeRx, Status.SETUP_ERROR,
+                        "", "Adapter rejected alternate CAN header/filter setup (not scanned).", Collections.emptyList()));
+                return;
             }
             sessionReply = queryIsoTp(link, activeRx, "1092");
         }
@@ -308,22 +309,24 @@ final class MultiEcuScan {
 
         if (sessionReply != null) {
             responded = true;
-            if (sessionReply.startsWith("50")) {
+            if (sessionReply.startsWith("5092")) {
                 openedKwp = true;
-            } else if (sessionReply.startsWith("7F10")) {
-                // Module is present on CAN; try UDS extended session (10 03).
+            } else if (sessionReply.startsWith("7F10") && !IsoTp.isPending(sessionReply)) {
+                // Module explicitly rejected KWP 10 92; try UDS extended session (10 03).
                 String udsSess = queryIsoTp(link, activeRx, "1003");
-                if (udsSess != null && udsSess.startsWith("50")) {
+                if (udsSess != null && udsSess.startsWith("5003")) {
                     openedUds = true;
                 }
             }
         }
 
         if (!responded) {
-            return new ModuleResult(spec.name, spec.txId, spec.rxId, Status.NO_REPLY,
-                    "", "No reply on CAN (not fitted or asleep).", Collections.emptyList());
+            lastCompleted.add(new ModuleResult(spec.name, spec.txId, spec.rxId, Status.NO_REPLY,
+                    "", "No reply on CAN (not fitted or asleep).", Collections.emptyList()));
+            return;
         }
 
+        IOException bodyEx = null;
         try {
             // Switch to full timeout for multi-frame ID and DTC reads.
             link.query("ATSTFF");
@@ -338,7 +341,7 @@ final class MultiEcuScan {
                 String kwpDtc = queryIsoTp(link, activeRx, "1800FF00");
                 if (kwpDtc != null && kwpDtc.startsWith("58")) {
                     dtcResult = EtacsDtc.decodePayload(kwpDtc, spec.name);
-                } else if (kwpDtc == null || kwpDtc.startsWith("7F18")) {
+                } else if (kwpDtc == null || (kwpDtc.startsWith("7F18") && !IsoTp.isPending(kwpDtc))) {
                     // Fallback to UDS ReadDTCInformation (19 02 FF).
                     String udsDtc = queryIsoTp(link, activeRx, "1902FF");
                     if (udsDtc != null && udsDtc.startsWith("5902")) {
@@ -354,7 +357,7 @@ final class MultiEcuScan {
                 String udsDtc = queryIsoTp(link, activeRx, "1902FF");
                 if (udsDtc != null && udsDtc.startsWith("5902")) {
                     dtcResult = EtacsDtc.decodeUdsPayload(udsDtc, spec.name);
-                } else {
+                } else if (udsDtc == null || !IsoTp.isPending(udsDtc)) {
                     String kwpDtc = queryIsoTp(link, activeRx, "1800FF00");
                     if (kwpDtc != null && kwpDtc.startsWith("58")) {
                         protocol = "KWP2000";
@@ -367,22 +370,31 @@ final class MultiEcuScan {
 
             if (dtcResult == null || !dtcResult.ok) {
                 String reason = dtcResult == null ? "DTC read unavailable." : dtcResult.summary;
-                return new ModuleResult(spec.name, activeTx, activeRx, Status.ERROR,
-                        partNumber, protocol + " · " + reason, Collections.emptyList());
+                lastCompleted.add(new ModuleResult(spec.name, activeTx, activeRx, Status.ERROR,
+                        partNumber, protocol + " · " + reason, Collections.emptyList()));
+            } else {
+                Status status = dtcResult.entries.isEmpty() ? Status.OK : Status.FAULT;
+                String detail = dtcResult.entries.isEmpty()
+                        ? protocol + " · No trouble codes"
+                        : protocol + " · " + dtcResult.entries.size()
+                        + (dtcResult.entries.size() == 1 ? " trouble code" : " trouble codes");
+                lastCompleted.add(new ModuleResult(spec.name, activeTx, activeRx, status,
+                        partNumber, detail, dtcResult.entries));
             }
-
-            Status status = dtcResult.entries.isEmpty() ? Status.OK : Status.FAULT;
-            String detail = dtcResult.entries.isEmpty()
-                    ? protocol + " · No trouble codes"
-                    : protocol + " · " + dtcResult.entries.size()
-                    + (dtcResult.entries.size() == 1 ? " trouble code" : " trouble codes");
-            return new ModuleResult(spec.name, activeTx, activeRx, status,
-                    partNumber, detail, dtcResult.entries);
+        } catch (IOException ex) {
+            bodyEx = ex;
+            throw ex;
         } finally {
-            if (openedKwp) {
-                closeSessionQuietly(activeRx, "1081");
-            } else if (openedUds) {
-                closeSessionQuietly(activeRx, "1001");
+            String closeCmd = openedKwp ? "1081" : (openedUds ? "1001" : null);
+            if (closeCmd != null) {
+                if (bodyEx == null) {
+                    // Propagate transport IOException on session close so MultiEcuScan.run() halts
+                    // immediately instead of sending ATSH to the next module on a desynchronized link (#214).
+                    closeSession(activeRx, closeCmd);
+                } else if (bodyEx instanceof java.io.InterruptedIOException) {
+                    // Cooperative stop while transport is still healthy: best-effort close without masking cancellation.
+                    closeSessionQuietly(activeRx, closeCmd);
+                }
             }
         }
     }
@@ -430,6 +442,10 @@ final class MultiEcuScan {
         return true;
     }
 
+    private void closeSession(String rxId, String closeCmd) throws IOException {
+        queryIsoTp(cleanupLink, rxId, closeCmd);
+    }
+
     private void closeSessionQuietly(String rxId, String closeCmd) {
         try {
             queryIsoTp(cleanupLink, rxId, closeCmd);
@@ -440,11 +456,7 @@ final class MultiEcuScan {
     private static String queryIsoTp(Etacs.Exchange ex, String rxId, String command) throws IOException {
         String raw = ex.query(command);
         if (raw == null || raw.isEmpty()) return null;
-        try {
-            return IsoTp.assemble(raw, rxId, command);
-        } catch (IllegalArgumentException e) {
-            return IsoTp.parseRawReply(raw, rxId, command);
-        }
+        return IsoTp.assembleOrRaw(raw, rxId, command);
     }
 
     static String extractPartNumber(String hex) {
@@ -604,33 +616,33 @@ final class MultiEcuScan {
             sessReply = queryIsoTp(link, rxId, "1003");
             if (sessReply != null) {
                 respondedOnCan = true;
-                if (sessReply.startsWith("50")) {
+                if (sessReply.startsWith("5003")) {
                     openedUds = true;
-                } else {
+                } else if (sessReply.startsWith("7F10") && !IsoTp.isPending(sessReply)) {
                     String kwp = queryIsoTp(link, rxId, "1092");
                     if (kwp != null) {
                         respondedOnCan = true;
-                        if (kwp.startsWith("50")) openedKwp = true;
+                        if (kwp.startsWith("5092")) openedKwp = true;
                     }
                 }
             } else {
                 String kwp = queryIsoTp(link, rxId, "1092");
                 if (kwp != null) {
                     respondedOnCan = true;
-                    if (kwp.startsWith("50")) openedKwp = true;
+                    if (kwp.startsWith("5092")) openedKwp = true;
                 }
             }
         } else {
             sessReply = queryIsoTp(link, rxId, "1092");
             if (sessReply != null) {
                 respondedOnCan = true;
-                if (sessReply.startsWith("50")) {
+                if (sessReply.startsWith("5092")) {
                     openedKwp = true;
-                } else if (sessReply.startsWith("7F10")) {
+                } else if (sessReply.startsWith("7F10") && !IsoTp.isPending(sessReply)) {
                     String uds = queryIsoTp(link, rxId, "1003");
                     if (uds != null) {
                         respondedOnCan = true;
-                        if (uds.startsWith("50")) openedUds = true;
+                        if (uds.startsWith("5003")) openedUds = true;
                     }
                 }
             }
@@ -658,15 +670,8 @@ final class MultiEcuScan {
             if (isDefinitiveClearFormatReject(clearReply)) {
                 String altReply = queryIsoTp(link, rxId, fallbackCmd);
                 usedCmd = fallbackCmd;
-                if (altReply != null && altReply.startsWith("54")) {
-                    clearReply = altReply;
-                    protocol = "14FFFFFF".equals(fallbackCmd) ? "UDS" : "KWP2000";
-                } else if (altReply != null) {
-                    clearReply = altReply;
-                    protocol = "14FFFFFF".equals(fallbackCmd) ? "UDS" : "KWP2000";
-                } else {
-                    clearReply = null;
-                }
+                protocol = "14FFFFFF".equals(fallbackCmd) ? "UDS" : "KWP2000";
+                clearReply = altReply;
             }
 
             boolean pendingLost = IsoTp.isPending(clearReply);

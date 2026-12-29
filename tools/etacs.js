@@ -299,8 +299,17 @@ const Etacs = (() => {
     const bytes = toAsciiBytes(input);
     const hasBom = bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF;
     const shift = hasBom ? 0 : -3;
-    if (bytes.length < shift + CODING_FILE_OFFSETS.crc) {
+    const crcPos = shift + CODING_FILE_OFFSETS.crc;
+    if (bytes.length < crcPos) {
       throw new Error('Coding file is too short.');
+    }
+    if (bytes.length > shift + 1240) {
+      throw new Error('Coding file is too long.');
+    }
+    for (let i = 0; i < crcPos; i++) {
+      if (bytes[i] === 0x0A || bytes[i] === 0x0D) {
+        throw new Error('Coding file cannot contain line breaks before CRC.');
+      }
     }
     const vin = readToken(bytes, shift + CODING_FILE_OFFSETS.vin).toUpperCase();
     const part = readToken(bytes, shift + CODING_FILE_OFFSETS.part).toUpperCase();
@@ -312,7 +321,6 @@ const Etacs = (() => {
     }
     const codingBytes = primary.match(/../g).map(pair => parseInt(pair, 16));
     const computedCrc = crc16(primary);
-    const crcPos = shift + CODING_FILE_OFFSETS.crc;
     const declaredCrc = crcPos + 4 <= bytes.length
       ? readFixed(bytes, crcPos, 4).toUpperCase()
       : '';
@@ -445,16 +453,26 @@ const Etacs = (() => {
     const damagedMarker = /Integrity\s*·\s*FAILED|CRC unverified|damaged source/i.test(text);
     const primary = customMeta || variantMeta;
     const primaryBank = customMeta ? 'CUSTOM' : 'VARIANT';
+    const bankEntries = [];
+    if (variantMeta) bankEntries.push(['VARIANT', variantMeta]);
+    if (customMeta) bankEntries.push(['CUSTOM', customMeta]);
     const issues = [];
     if (damagedMarker) issues.push('Report flagged failed integrity / damaged source');
-    if (primary.crcState === 'MISMATCH') {
-      issues.push(primaryBank + ' CRC mismatch (declared ' + primary.declaredCrc + ', computed ' + primary.computedCrc + ')');
-    } else if (primary.crcState === 'MISSING') {
-      issues.push('Missing CRC (no declared CRC for ' + primaryBank + ' data)');
+    let anyMismatch = false;
+    let anyMissing = false;
+    for (const [bName, meta] of bankEntries) {
+      if (meta.crcState === 'MISMATCH') {
+        anyMismatch = true;
+        issues.push(bName + ' CRC mismatch (declared ' + meta.declaredCrc + ', computed ' + meta.computedCrc + ')');
+      } else if (meta.crcState === 'MISSING') {
+        anyMissing = true;
+        issues.push('Missing CRC (no declared CRC for ' + bName + ' data)');
+      }
     }
-    const integrityStatus = (damagedMarker || primary.crcState === 'MISMATCH')
+    const integrityStatus = (damagedMarker || anyMismatch)
       ? 'FAILED'
-      : (primary.crcState === 'MISSING' ? 'UNVERIFIED' : 'VERIFIED');
+      : (anyMissing ? 'UNVERIFIED' : 'VERIFIED');
+    const overallCrcState = anyMismatch ? 'MISMATCH' : (anyMissing ? 'MISSING' : 'OK');
 
     return {
       sourceType: 'report',
@@ -473,8 +491,8 @@ const Etacs = (() => {
       customMeta,
       damagedMarker,
       copiesMatch: true,
-      crcValid: primary.crcState === 'OK',
-      crcState: primary.crcState,
+      crcValid: overallCrcState === 'OK',
+      crcState: overallCrcState,
       integrityStatus,
       integrityValid: integrityStatus === 'VERIFIED',
       integrityIssues: issues,
@@ -551,16 +569,18 @@ const Etacs = (() => {
     const meta = bank === 'VARIANT' ? parsed.variantMeta : parsed.customMeta;
     const issues = [];
     if (parsed.damagedMarker) issues.push('Report flagged failed integrity / damaged source');
-    if (meta) {
-      if (meta.crcState === 'MISMATCH') {
-        issues.push(bank + ' CRC mismatch (declared ' + meta.declaredCrc + ', computed ' + meta.computedCrc + ')');
-      } else if (meta.crcState === 'MISSING') {
-        issues.push('Missing CRC (no declared CRC for ' + bank + ' data)');
-      }
+    if (!meta) {
+      issues.push(bank + ' data is absent from report');
+      return {status: 'FAILED', issues};
     }
-    const status = (parsed.damagedMarker || (meta && meta.crcState === 'MISMATCH'))
+    if (meta.crcState === 'MISMATCH') {
+      issues.push(bank + ' CRC mismatch (declared ' + meta.declaredCrc + ', computed ' + meta.computedCrc + ')');
+    } else if (meta.crcState === 'MISSING') {
+      issues.push('Missing CRC (no declared CRC for ' + bank + ' data)');
+    }
+    const status = (parsed.damagedMarker || meta.crcState === 'MISMATCH')
       ? 'FAILED'
-      : ((meta && meta.crcState === 'MISSING') ? 'UNVERIFIED' : 'VERIFIED');
+      : (meta.crcState === 'MISSING' ? 'UNVERIFIED' : 'VERIFIED');
     return {status, issues};
   }
 
@@ -677,8 +697,13 @@ const Etacs = (() => {
   }
 
   function compareDecoded(before, after) {
-    const a = decodeCustom(before);
-    const b = decodeCustom(after);
+    const bytesA = Array.isArray(before) ? before : parseHexOrReport(before);
+    const bytesB = Array.isArray(after) ? after : parseHexOrReport(after);
+    if (bytesA.length !== bytesB.length) {
+      throw new Error('Custom payload lengths differ (' + bytesA.length + ' vs ' + bytesB.length + ' bytes).');
+    }
+    const a = decodeBank('CUSTOM', bytesA);
+    const b = decodeBank('CUSTOM', bytesB);
     const diffs = [];
     for (let i = 0; i < a.length; i++) {
       if (a[i].code !== b[i].code) {

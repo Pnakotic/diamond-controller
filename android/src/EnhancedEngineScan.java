@@ -445,6 +445,7 @@ final class EnhancedEngineScan {
         boolean interrupted = false;
         String statusNote = "";
         Report finalReport = null;
+        Report lastEmittedReport = null;
 
         try {
             scanBody: {
@@ -470,6 +471,14 @@ final class EnhancedEngineScan {
                         openedCloseCmd = "1003".equals(sa.openedCmd) ? "1001" : "1081";
                         sessionLabel = "1003".equals(sa.openedCmd) ? "UDS Extended (10 03)" : "KWP Extended (10 92)";
                         r = probePid(spec, null, 0, 0L);
+                    } else if (sa.unresolved) {
+                        // #174: Unresolved session transition (pending-only or mismatched echo) — stop scanning
+                        // rather than sending further Mode 21 reads on an unknown ECU session state.
+                        readings.add(r);
+                        sessionLabel = "Unconfirmed (" + sa.sessionTag + ")";
+                        statusNote = sa.note;
+                        interrupted = true;
+                        break;
                     } else if (!sa.note.isEmpty()) {
                         statusNote = sa.note;
                     }
@@ -517,85 +526,166 @@ final class EnhancedEngineScan {
 
             link.query("ATST64");
             long startMono = monoClock.elapsedMs();
-            int cycle = 1;
-            int silentCycles = 0;
+            int completedCycles = 1;
+            int attemptedCycles = 1;
+            int unusableCycles = 0;
+            boolean stoppedMidCycle = false;
             Report latestReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                    effectiveScope, sessionLabel, targets.size(), cycle, watchSpecs.size(), true, false,
+                    effectiveScope, sessionLabel, targets.size(), completedCycles, watchSpecs.size(), true, false,
                     "Baseline captured (" + watchSpecs.size() + " blocks). Watching live changes…",
                     new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
+            lastEmittedReport = latestReport;
             emit(latestReport);
 
             String stopNote = "";
             while (!cancel.cancelled()) {
-                cycle++;
+                attemptedCycles = completedCycles + 1;
                 int freshThisCycle = 0;
+                int refusedThisCycle = 0;
+                int errorThisCycle = 0;
+                String lastRefusalNrc = "";
+                String lastErrorReason = "";
+                boolean cycleCancelled = false;
+
+                // Stage per-cycle updates so stopping partway through a cycle never mixes
+                // fresh cycle-N values with unpolled cycle-(N-1) values (#179).
+                Map<Integer, PidReading> stagedReadings = new LinkedHashMap<>();
+                Map<Integer, byte[]> stagedPrev = new LinkedHashMap<>(prevMap);
+                Map<Integer, Integer> stagedCounts = new LinkedHashMap<>(changeCounts);
+                Map<Integer, Long> stagedLastFresh = new LinkedHashMap<>(lastFreshElapsedMap);
+                List<ChangeEvent> stagedEvents = new ArrayList<>();
+                int stagedTotalChanges = totalObservedChanges;
+
                 for (Map.Entry<Integer, PidSpec> entry : watchSpecs.entrySet()) {
-                    if (cancel.cancelled()) break;
+                    if (cancel.cancelled()) {
+                        cycleCancelled = true;
+                        break;
+                    }
                     Integer key = entry.getKey();
                     int pid = key.intValue();
                     PidSpec spec = entry.getValue();
                     byte[] baseBytes = baselineMap.get(key);
-                    byte[] prevBytes = prevMap.get(key);
-                    Integer prevCountObj = changeCounts.get(key);
+                    byte[] prevBytes = stagedPrev.get(key);
+                    Integer prevCountObj = stagedCounts.get(key);
                     int count = prevCountObj == null ? 0 : prevCountObj.intValue();
                     long elapsed = Math.max(0L, monoClock.elapsedMs() - startMono);
 
                     PidReading cur = probePid(spec, baseBytes, count, elapsed);
                     if (cur.status == PidStatus.OK) {
                         freshThisCycle++;
-                        lastFreshElapsedMap.put(key, Long.valueOf(elapsed));
+                        stagedLastFresh.put(key, Long.valueOf(elapsed));
                         ByteDiff stepDiff = diffPayloads(prevBytes, cur.rawBytes);
                         if (stepDiff.hasChanges()) {
                             count++;
-                            changeCounts.put(key, Integer.valueOf(count));
-                            prevMap.put(key, Arrays.copyOf(cur.rawBytes, cur.rawBytes.length));
-                            totalObservedChanges++;
-                            if (changeLog.size() >= MAX_CHANGE_LOG) {
-                                changeLog.removeFirst();
-                            }
-                            changeLog.addLast(new ChangeEvent(elapsed, pid, spec.pidHex(), spec.name, stepDiff.summary));
+                            stagedCounts.put(key, Integer.valueOf(count));
+                            stagedPrev.put(key, Arrays.copyOf(cur.rawBytes, cur.rawBytes.length));
+                            stagedTotalChanges++;
+                            stagedEvents.add(new ChangeEvent(elapsed, pid, spec.pidHex(), spec.name, stepDiff.summary));
                             ByteDiff baseDiff = diffPayloads(baseBytes, cur.rawBytes);
                             cur = new PidReading(pid, spec.group, spec.name, PidStatus.OK,
                                     cur.rawBytes, "", baseDiff.changedIndices, baseDiff.summary, count, "", elapsed);
                         }
-                        latestByPid.put(key, cur);
+                        stagedReadings.put(key, cur);
                     } else {
-                        // Mark missed block STALE while preserving dated last good bytes (#153).
-                        String reason = cur.status == PidStatus.NRC
-                                ? ("NRC 0x" + cur.nrcHex)
-                                : (cur.status == PidStatus.NO_DATA ? "NO DATA" : "invalid reply");
-                        Long lastFreshObj = lastFreshElapsedMap.get(key);
+                        String reason;
+                        if (cur.status == PidStatus.NRC) {
+                            refusedThisCycle++;
+                            lastRefusalNrc = cur.nrcHex;
+                            reason = "NRC 0x" + cur.nrcHex;
+                        } else if (cur.status == PidStatus.NO_DATA) {
+                            reason = "NO DATA";
+                        } else {
+                            errorThisCycle++;
+                            reason = cur.staleReason.isEmpty() ? "invalid reply" : cur.staleReason;
+                            lastErrorReason = reason;
+                        }
+                        Long lastFreshObj = stagedLastFresh.get(key);
                         long lastFreshMs = lastFreshObj == null ? 0L : lastFreshObj.longValue();
                         ByteDiff baseDiff = diffPayloads(baseBytes, prevBytes);
-                        latestByPid.put(key, new PidReading(pid, spec.group, spec.name, PidStatus.STALE,
+                        stagedReadings.put(key, new PidReading(pid, spec.group, spec.name, PidStatus.STALE,
                                 prevBytes, cur.nrcHex, baseDiff.changedIndices, baseDiff.summary, count,
                                 reason, lastFreshMs));
                     }
                 }
-                if (cancel.cancelled()) break;
+                if (cycleCancelled || cancel.cancelled()) {
+                    stoppedMidCycle = (stagedReadings.size() > 0 && stagedReadings.size() < watchSpecs.size());
+                    if (!stoppedMidCycle && stagedReadings.size() == watchSpecs.size()) {
+                        // Full cycle completed before stop was observed; commit it cleanly.
+                        completedCycles = attemptedCycles;
+                        latestByPid.clear();
+                        latestByPid.putAll(stagedReadings);
+                        prevMap.clear();
+                        prevMap.putAll(stagedPrev);
+                        changeCounts.clear();
+                        changeCounts.putAll(stagedCounts);
+                        lastFreshElapsedMap.clear();
+                        lastFreshElapsedMap.putAll(stagedLastFresh);
+                        for (ChangeEvent ev : stagedEvents) {
+                            if (changeLog.size() >= MAX_CHANGE_LOG) changeLog.removeFirst();
+                            changeLog.addLast(ev);
+                        }
+                        totalObservedChanges = stagedTotalChanges;
+                    }
+                    break;
+                }
+
+                // Commit complete cycle atomically
+                completedCycles = attemptedCycles;
+                latestByPid.clear();
+                latestByPid.putAll(stagedReadings);
+                prevMap.clear();
+                prevMap.putAll(stagedPrev);
+                changeCounts.clear();
+                changeCounts.putAll(stagedCounts);
+                lastFreshElapsedMap.clear();
+                lastFreshElapsedMap.putAll(stagedLastFresh);
+                for (ChangeEvent ev : stagedEvents) {
+                    if (changeLog.size() >= MAX_CHANGE_LOG) changeLog.removeFirst();
+                    changeLog.addLast(ev);
+                }
+                totalObservedChanges = stagedTotalChanges;
 
                 if (freshThisCycle == 0) {
-                    silentCycles++;
-                    String warnNote = "ECU silent (" + silentCycles + "/" + SILENT_STOP_CYCLES
-                            + " cycles) — last good values marked STALE.";
+                    unusableCycles++;
+                    String warnNote;
+                    if (refusedThisCycle > 0) {
+                        warnNote = "ECU refused live reads (NRC 0x" + lastRefusalNrc + ", " + unusableCycles
+                                + "/" + SILENT_STOP_CYCLES + " cycles) — last good values marked STALE.";
+                    } else if (errorThisCycle > 0) {
+                        warnNote = "ECU returned unusable replies (" + lastErrorReason + ", " + unusableCycles
+                                + "/" + SILENT_STOP_CYCLES + " cycles) — last good values marked STALE.";
+                    } else {
+                        warnNote = "ECU silent (" + unusableCycles + "/" + SILENT_STOP_CYCLES
+                                + " cycles) — last good values marked STALE.";
+                    }
                     latestReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                            effectiveScope, sessionLabel, targets.size(), cycle, 0, true, false,
+                            effectiveScope, sessionLabel, targets.size(), completedCycles, 0, true, false,
                             warnNote, new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
+                    lastEmittedReport = latestReport;
                     emit(latestReport);
-                    if (silentCycles >= SILENT_STOP_CYCLES) {
-                        stopNote = "Stopped: ECU stopped answering (" + silentCycles
-                                + " consecutive silent cycles). Last good values preserved as STALE.";
+                    if (unusableCycles >= SILENT_STOP_CYCLES) {
+                        if (refusedThisCycle > 0) {
+                            stopNote = "Stopped: ECU refused live reads (NRC 0x" + lastRefusalNrc + " across "
+                                    + unusableCycles + " consecutive cycles). Last good values preserved as STALE.";
+                        } else if (errorThisCycle > 0) {
+                            stopNote = "Stopped: ECU returned unusable replies (" + lastErrorReason + " across "
+                                    + unusableCycles + " consecutive cycles). Last good values preserved as STALE.";
+                        } else {
+                            stopNote = "Stopped: ECU stopped answering (" + unusableCycles
+                                    + " consecutive silent cycles). Last good values preserved as STALE.";
+                        }
                         break;
                     }
                 } else {
-                    silentCycles = 0;
+                    unusableCycles = 0;
                     String liveNote = freshThisCycle < watchSpecs.size()
                             ? ("Live watch (" + freshThisCycle + "/" + watchSpecs.size() + " fresh · "
                                 + (watchSpecs.size() - freshThisCycle) + " stale).")
                             : ("Live watch running (" + watchSpecs.size() + " blocks · tap Stop to freeze & export).");
                     latestReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                            effectiveScope, sessionLabel, targets.size(), cycle, freshThisCycle, true, false,
+                            effectiveScope, sessionLabel, targets.size(), completedCycles, freshThisCycle, true, false,
                             liveNote, new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
+                    lastEmittedReport = latestReport;
                     emit(latestReport);
                 }
 
@@ -608,11 +698,17 @@ final class EnhancedEngineScan {
             }
 
             if (stopNote.isEmpty()) {
-                stopNote = "Live watch stopped after " + cycle + " cycles.";
+                if (stoppedMidCycle) {
+                    stopNote = "Live watch stopped after " + completedCycles + " completed cycle"
+                            + (completedCycles == 1 ? "" : "s") + " (partial cycle " + attemptedCycles + " discarded).";
+                } else {
+                    stopNote = "Live watch stopped after " + completedCycles + " cycle"
+                            + (completedCycles == 1 ? "" : "s") + ".";
+                }
             }
             int finalFresh = countOk(new ArrayList<>(latestByPid.values()));
             finalReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                    effectiveScope, sessionLabel, targets.size(), cycle, finalFresh, false, false,
+                    effectiveScope, sessionLabel, targets.size(), completedCycles, finalFresh, false, stoppedMidCycle,
                     stopNote, new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
             }
         } finally {
@@ -628,6 +724,18 @@ final class EnhancedEngineScan {
                     finalReport = finalReport.stopped(note);
                 }
                 emit(finalReport);
+            } else if (!closedOk || lastEmittedReport != null) {
+                // #232: Preserve unconfirmed-close warning even when an IOException interrupts the run.
+                String errNote = !closedOk
+                        ? "Interrupted by transport error. ECU session close (" + openedCloseCmd + ") unconfirmed."
+                        : "Interrupted by transport error.";
+                if (lastEmittedReport != null) {
+                    emit(lastEmittedReport.stopped(errNote));
+                } else {
+                    emit(new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
+                            effectiveScope, sessionLabel, readings.size(), 1, countOk(readings),
+                            false, true, errNote, readings, changeLog, totalObservedChanges));
+                }
             }
         }
         return finalReport;
@@ -655,55 +763,46 @@ final class EnhancedEngineScan {
 
     static final class SessionAttempt {
         final String openedCmd;
+        final boolean unresolved;
+        final String sessionTag;
         final String note;
-        SessionAttempt(String openedCmd, String note) {
+        SessionAttempt(String openedCmd, boolean unresolved, String sessionTag, String note) {
             this.openedCmd = openedCmd;
+            this.unresolved = unresolved;
+            this.sessionTag = sessionTag == null ? "" : sessionTag;
             this.note = note == null ? "" : note;
         }
     }
 
     /**
-     * Attempts read-only extended session (10 03 -> 50 03, fallback 10 92 -> 50 92 on non-pending NRC).
-     * Rejects mismatched session echoes (e.g. 50 81) and handles 7F 10 78 ResponsePending cleanly (#157).
+     * Attempts read-only extended session (10 03 -> 50 03, fallback 10 92 -> 50 92 ONLY on explicit
+     * non-pending refusal or silence). Never retransmits 10 03 / 10 92 after 7F 10 78 ResponsePending;
+     * flags pending-only and mismatched 50 xx echoes as unresolved so the caller halts (#157, #174).
      */
     private SessionAttempt tryOpenReadOnlySession() throws IOException {
-        String r1 = querySessionWithPendingWait("1003", "03");
-        if (r1 != null && r1.startsWith("5003")) return new SessionAttempt("1003", "");
+        String r1 = queryIsoTp(link, "1003");
+        if (r1 != null && r1.startsWith("5003")) return new SessionAttempt("1003", false, "", "");
         if (IsoTp.isPending(r1)) {
-            return new SessionAttempt(null, "Extended session 10 03 stayed ResponsePending (7F 10 78); remained in default session.");
+            return new SessionAttempt(null, true, "10 03 pending",
+                    "Extended session 10 03 stayed ResponsePending (7F 10 78) without final confirmation; scan stopped because ECU session state is unconfirmed.");
         }
         if (r1 != null && r1.startsWith("50")) {
-            return new SessionAttempt(null, "Unexpected session echo (" + r1 + ") for 10 03; remained in default session.");
+            return new SessionAttempt(null, true, "echo " + r1,
+                    "Unexpected session echo (" + r1 + ") for 10 03; scan stopped because ECU session state is unconfirmed.");
         }
         if (r1 == null || r1.startsWith("7F10")) {
-            String r2 = querySessionWithPendingWait("1092", "92");
-            if (r2 != null && r2.startsWith("5092")) return new SessionAttempt("1092", "");
+            String r2 = queryIsoTp(link, "1092");
+            if (r2 != null && r2.startsWith("5092")) return new SessionAttempt("1092", false, "", "");
             if (IsoTp.isPending(r2)) {
-                return new SessionAttempt(null, "Extended session 10 92 stayed ResponsePending (7F 10 78); remained in default session.");
+                return new SessionAttempt(null, true, "10 92 pending",
+                        "Extended session 10 92 stayed ResponsePending (7F 10 78) without final confirmation; scan stopped because ECU session state is unconfirmed.");
             }
             if (r2 != null && r2.startsWith("50")) {
-                return new SessionAttempt(null, "Unexpected session echo (" + r2 + ") for 10 92; remained in default session.");
+                return new SessionAttempt(null, true, "echo " + r2,
+                        "Unexpected session echo (" + r2 + ") for 10 92; scan stopped because ECU session state is unconfirmed.");
             }
         }
-        return new SessionAttempt(null, "");
-    }
-
-    private String querySessionWithPendingWait(String cmd, String expectedSubFunc) throws IOException {
-        String reply = queryIsoTp(link, cmd);
-        int waits = 0;
-        while (IsoTp.isPending(reply) && waits < 3 && !cancel.cancelled()) {
-            waits++;
-            try {
-                sleeper.pause(150L);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            String next = queryIsoTp(link, cmd);
-            if (next != null) reply = next;
-            if (reply != null && reply.startsWith("50" + expectedSubFunc)) break;
-        }
-        return reply;
+        return new SessionAttempt(null, false, "", "");
     }
 
     private boolean closeSessionQuietly(String closeCmd) {
@@ -727,9 +826,10 @@ final class EnhancedEngineScan {
         if (payload.startsWith(expectedPrefix)) {
             String bodyHex = payload.substring(4);
             byte[] data = hexToBytes(bodyHex);
-            if (data == null) {
+            if (data == null || data.length == 0) {
                 return new PidReading(spec.pid, spec.group, spec.name, PidStatus.ERROR,
-                        null, "", null, "", existingChanges, "malformed payload", elapsedMs);
+                        null, "", null, "", existingChanges,
+                        bodyHex.isEmpty() ? "empty data body" : "malformed payload", elapsedMs);
             }
             ByteDiff diff = baseline == null ? new ByteDiff(null, null, "") : diffPayloads(baseline, data);
             return new PidReading(spec.pid, spec.group, spec.name, PidStatus.OK,
@@ -746,16 +846,8 @@ final class EnhancedEngineScan {
 
     private String queryIsoTp(Etacs.Exchange ex, String cmd) throws IOException {
         String raw = ex.query(cmd);
-        if (raw == null) return null;
-        String upper = raw.toUpperCase(Locale.ROOT);
-        if (upper.contains("NO DATA") || upper.contains("STOPPED") || upper.contains("UNABLE")) {
-            return null;
-        }
-        try {
-            return IsoTp.assemble(raw, ENGINE_RX, cmd);
-        } catch (IllegalArgumentException e) {
-            return IsoTp.parseRawReply(raw, ENGINE_RX, cmd);
-        }
+        if (raw == null || raw.isEmpty()) return null;
+        return IsoTp.assembleOrRaw(raw, ENGINE_RX, cmd);
     }
 
     private void emit(Report report) {

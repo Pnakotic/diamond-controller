@@ -121,8 +121,8 @@ final class Probe {
     private static final class OutOfSequence extends IOException {}
     private static final Pattern ADDRESS = Pattern.compile("(?i)(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}");
     private static final Pattern STARTUP = Pattern.compile(
-            "(?i)(?:[+]?(?:CONNECTING|CONNECTED|NNECTED)\\b|<<|" + ADDRESS.pattern() + ")");
-    static final Pattern VOLTS = Pattern.compile("[0-9]{1,2}(\\.[0-9]{1,3})? ?V");
+            "(?i)(?:[+]?(?:CONNECTING|CONNECTED|NNECTED)\\b|<<)");
+    static final Pattern VOLTS = Pattern.compile("[0-9]{1,2}(\\.[0-9]{1,3})? ?V", Pattern.CASE_INSENSITIVE);
 
     static void settle(InputStream in) throws IOException, InterruptedException {
         Thread.sleep(1100);

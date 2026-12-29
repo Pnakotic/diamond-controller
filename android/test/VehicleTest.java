@@ -480,7 +480,7 @@ public final class VehicleTest {
                 + custom
                 + DTC_TOGGLE_OK
                 + DTC_TOGGLE_OK // finally re-enables DTC storage despite softCancel=true
-                + singleFrame("5081") + ">";
+                + singleFrame("5081") + ">OK>";
         ByteArrayOutputStream scOut = new ByteArrayOutputStream();
         VehicleCheck scCheck = new VehicleCheck(
                 new ByteArrayInputStream(varSoftCancelInput.getBytes(StandardCharsets.US_ASCII)),
@@ -501,7 +501,7 @@ public final class VehicleTest {
         String scSummary = scCheck.run(Mode.WRITE_VARIANT);
         String scCmds = new String(scOut.toByteArray(), StandardCharsets.US_ASCII);
         assert scSummary.equals("Check cancelled.") : scSummary;
-        assert scCmds.contains("8502FF0002\r") && scCmds.contains("8502FF0001\r") : scCmds;
+        assert scCmds.contains("8502FF0002\r") && scCmds.contains("8502FF0001\r") && scCmds.endsWith("ATD\r") : scCmds;
         assert !scCmds.contains("2701\r");
 
         // 18h. Defensive codec edge cases (non-hex DTC, oversized VIN, oversized diag version)
@@ -3105,7 +3105,7 @@ public final class VehicleTest {
         }
 
         // 28h. #93: Shared APP_VERSION constant matches InspectionReport output
-        assert InspectionReport.APP_VERSION.equals("1.5.0")
+        assert InspectionReport.APP_VERSION.equals("1.5.1")
                 && inspRep.appVersion.equals(InspectionReport.APP_VERSION);
 
         // 28i. #94: PDF and Markdown never label missing sensors or active warnings (11.9V, MIL ON) as OK
@@ -3560,7 +3560,9 @@ public final class VehicleTest {
         runV141AuditTests(t0);
         runV150FeatureTests(t0);
         runV150AuditTests(t0);
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), v1.4.1 calibrations, map & audit (#125-#150), and v1.5.0 features + audit (#151-#171) checks passed");
+        runV151TripBundleTests(t0);
+        runV151AuditTests(t0);
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), v1.4.1 calibrations, map & audit (#125-#150), v1.5.0 features + audit (#151-#171), v1.5.1 Trip Report ZIP bundle, and v1.5.1 full audit (#173-#233) checks passed");
     }
 
     // ========================================================================================================
@@ -4861,7 +4863,7 @@ public final class VehicleTest {
         {
             long fixTime = 1766908800_000L; // 2025-12-28T08:00:00Z
             long sampleTime = fixTime + 4_000L; // 4s later -> 08:00:04Z
-            TripRecorder rec136 = new TripRecorder(sampleTime, "2025-12-28 08:00:04 +0000", InspectionReport.APP_VERSION);
+            TripRecorder rec136 = new TripRecorder(fixTime, "2025-12-28 08:00:00 +0000", InspectionReport.APP_VERSION);
             rec136.record(sampleTime, "2025-12-28 08:00:04 +0000", Collections.singletonList(
                     new VehicleCheck.TelemetryItem("Vehicle speed", "40 km/h", "Engine", false)),
                     gpsFix(fixTime, 59.330, 18.070, 20.0, 40.0, 4.0f));
@@ -5125,6 +5127,7 @@ public final class VehicleTest {
                 final java.util.concurrent.atomic.AtomicInteger connections = new java.util.concurrent.atomic.AtomicInteger(0);
                 final byte[] validTile = new byte[64];
                 Arrays.fill(validTile, (byte) 0x55);
+                System.arraycopy(new byte[]{(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}, 0, validTile, 0, 8);
 
                 TileCacheCore core144 = new TileCacheCore(new TileCacheCore.TileFetcher() {
                     @Override
@@ -5168,6 +5171,7 @@ public final class VehicleTest {
                 final java.util.concurrent.atomic.AtomicBoolean failMode = new java.util.concurrent.atomic.AtomicBoolean(false);
                 final byte[] tileBytes = new byte[64];
                 Arrays.fill(tileBytes, (byte) 0x22);
+                System.arraycopy(new byte[]{(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}, 0, tileBytes, 0, 8);
 
                 TileCacheCore core145 = new TileCacheCore(new TileCacheCore.TileFetcher() {
                     @Override
@@ -5286,6 +5290,7 @@ public final class VehicleTest {
                 final java.util.concurrent.atomic.AtomicInteger fetches = new java.util.concurrent.atomic.AtomicInteger(0);
                 final byte[] tilePng = new byte[64];
                 Arrays.fill(tilePng, (byte) 0x7A);
+                System.arraycopy(new byte[]{(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}, 0, tilePng, 0, 8);
 
                 TileCacheCore core148 = new TileCacheCore(new TileCacheCore.TileFetcher() {
                     @Override
@@ -6053,16 +6058,14 @@ public final class VehicleTest {
             assert !c.startsWith("21") : "#157 must not probe 21xx after unresolved 7F 10 78: " + c;
         }
 
-        // 3) 1092 -> 7F 10 78 then 50 92 succeeds cleanly; explicit 7F 10 12 falls back to 1003 -> 5003
-        final int[] pendOkCount = {0};
+        // 3) 1092 -> inline 7F 10 78 then 50 92 succeeds cleanly; explicit 7F 10 12 falls back to 1003 -> 5003 (#157, #174)
         final String[] okCur = {""};
         Etacs.Exchange pendThenOkMock = cmd -> {
             if (cmd.startsWith("ATSH")) { okCur[0] = cmd.substring(4); return "OK"; }
             if (cmd.startsWith("AT")) return "OK";
             if ("620".equals(okCur[0])) {
                 if ("1092".equals(cmd)) {
-                    pendOkCount[0]++;
-                    return pendOkCount[0] == 1 ? singleFrameFor("504", "7F1078") : singleFrameFor("504", "5092");
+                    return singleFrameFor("504", "7F1078") + "\r" + singleFrameFor("504", "5092");
                 }
                 if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
                 if ("2101".equals(cmd)) return singleFrameFor("504", "6101AA");
@@ -6085,8 +6088,10 @@ public final class VehicleTest {
                 && pendThenOkRep.modules.get(1).pids.size() == 1
                 : "#157 companion 7F 10 12 -> 10 03 -> 50 03 fallback must succeed: " + pendThenOkRep.modules.get(1).detail;
 
-        // 4) EnhancedEngineScan: 1003 -> 5001 mismatch rejected; 1003 -> 7F1078 -> 5003 succeeds
+        // 4) EnhancedEngineScan: 1003 -> 5001 mismatch rejected & stops scan; 1003 -> inline 7F1078 + 5003 succeeds (#157, #174)
+        final List<String> engBadEchoTx = new ArrayList<>();
         Etacs.Exchange engBadEchoMock = cmd -> {
+            engBadEchoTx.add(cmd);
             if (cmd.startsWith("AT")) return "OK";
             if ("2110".equals(cmd)) return singleFrameFor("7E8", "7F217E");
             if ("1003".equals(cmd)) return singleFrameFor("7E8", "5001"); // wrong session echo!
@@ -6097,18 +6102,20 @@ public final class VehicleTest {
                 engBadEchoMock, engBadEchoMock, null, () -> false, NO_SLEEP, () -> 0L)
                 .run(EnhancedEngineScan.ProbeScope.CURATED_4N13, "2026-12-29 11:13:00 +0000", "ELM327", "");
         assert !engBadEchoRep.sessionUsed.contains("10 03") && !engBadEchoRep.sessionUsed.contains("10 92")
-                : "#157 mismatched 5001/5081 echo must NOT be accepted as extended session: " + engBadEchoRep.sessionUsed;
+                && engBadEchoRep.sessionUsed.contains("Unconfirmed")
+                && engBadEchoRep.interrupted
+                : "#157/#174 mismatched 5001 echo must stop scan with Unconfirmed session: " + engBadEchoRep.sessionUsed;
 
-        final int[] engPendTries = {0};
+        final boolean[] engOpened = {false};
         Etacs.Exchange engPendOkMock = cmd -> {
             if (cmd.startsWith("AT")) return "OK";
             if ("1003".equals(cmd)) {
-                engPendTries[0]++;
-                return engPendTries[0] == 1 ? singleFrameFor("7E8", "7F1078") : singleFrameFor("7E8", "5003");
+                engOpened[0] = true;
+                return singleFrameFor("7E8", "7F1078") + "\r" + singleFrameFor("7E8", "5003");
             }
             if ("1001".equals(cmd)) return singleFrameFor("7E8", "5001");
             if ("2110".equals(cmd)) {
-                return engPendTries[0] >= 2 ? singleFrameFor("7E8", "6110ABCD") : singleFrameFor("7E8", "7F217E");
+                return engOpened[0] ? singleFrameFor("7E8", "6110ABCD") : singleFrameFor("7E8", "7F217E");
             }
             return "NO DATA";
         };
@@ -6344,8 +6351,29 @@ public final class VehicleTest {
                 try (InputStream zin = new FileInputStream(bigZip)) {
                     imp500 = TripVaultArchive.importZip(zin, bigVaultDst);
                 }
-                assert imp500.importedCount == TripVaultArchive.MAX_ENTRIES && imp500.rejectedInvalid == 0 && !imp500.incomplete
-                        : "#154 500-trip archive + manifest.txt must restore all 500 trips cleanly: " + imp500.summary;
+                assert imp500.importedCount == TripVaultArchive.MAX_ENTRIES && imp500.rejectedInvalid == 0
+                        && imp500.incomplete && imp500.exportOmittedCount == 2 && !imp500.manifestVerified
+                        : "#154/#176 502-trip capped archive must restore all 500 trips and disclose 2 omitted at export: " + imp500.summary;
+
+                // Intact 500-trip vault (0 omitted) MUST round-trip with incomplete=false and manifestVerified=true (#154/#176)
+                new File(bigVaultSrc, "trip_0500.dctrip").delete();
+                new File(bigVaultSrc, "trip_0501.dctrip").delete();
+                File exact500Zip = new File(auditDir, "vault_exact500.zip");
+                File exact500Dst = java.nio.file.Files.createTempDirectory("dc-v150-exact500-dst").toFile();
+                try {
+                    TripVaultArchive.ExportResult expExact500 = TripVaultArchive.exportZipToFile(bigVaultSrc, exact500Zip);
+                    assert expExact500.exportedCount == TripVaultArchive.MAX_ENTRIES && !expExact500.incomplete
+                            : "#154 exact 500-trip export must succeed cleanly: " + expExact500.summary;
+                    TripVaultArchive.ImportResult impExact500;
+                    try (InputStream zin = new FileInputStream(exact500Zip)) {
+                        impExact500 = TripVaultArchive.importZip(zin, exact500Dst);
+                    }
+                    assert impExact500.importedCount == TripVaultArchive.MAX_ENTRIES && impExact500.rejectedInvalid == 0
+                            && !impExact500.incomplete && impExact500.manifestVerified && impExact500.exportOmittedCount == 0
+                            : "#154/#176 intact 500-trip archive + manifest.txt must restore all 500 cleanly: " + impExact500.summary;
+                } finally {
+                    deleteRec(exact500Dst);
+                }
 
                 // Handcrafted archive with 501 .dctrip entries + manifest.txt -> must cap at 500 and flag incomplete=true!
                 File zip501 = new File(auditDir, "vault_501_raw.zip");
@@ -6509,6 +6537,557 @@ public final class VehicleTest {
                 ch, Collections.<TripRecorder.AlertEvent>emptyList(), 0,
                 Collections.<TripRecorder.Sample>emptyList(), "", false, truncated, "", tags,
                 pairedFuelL, pairedDistKm, dpfExcursionCount);
+    }
+
+    // ========================================================================================================
+    // Section 35: v1.5.1 Trip Report Compressed All-Files Bundle (.zip)
+    // ========================================================================================================
+    private static void runV151TripBundleTests(long t0) throws Exception {
+        File tmpDir = java.nio.file.Files.createTempDirectory("dc-v151-bundle").toFile();
+        try {
+            // 35a. GPS trip -> compressed ZIP containing all 5 files (.html, .pdf, .md, .csv, .gpx)
+            TripRecorder trGps = new TripRecorder(t0, t0, "2026-12-29 08:00:00 +0000", "1.5.1");
+            trGps.setMetadata("ELM327 v1.5", "ETACS 8637A644", "JMBXNGA2WCZ000001", "01 05 0C 0D 3C 5E",
+                    TripRecorder.FuelType.DIESEL, true);
+            for (int i = 0; i < 6; i++) {
+                long ts = t0 + i * 5_000L;
+                trGps.record(ts, ts, "2026-12-29 08:00:00 +0000", Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "68 km/h", "Driving", false),
+                        new VehicleCheck.TelemetryItem("Engine speed", "1850 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine fuel rate", "4.2 L/h", "Fuel", false),
+                        new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "580.0 °C", "Exhaust", false)
+                ), new TripRecorder.GpsFix(ts, 59.3293 + i * 0.002, 18.0686 + i * 0.001,
+                        24.0 + i, true, 68.0, true, 0f, false, 4f, true, "gps"));
+            }
+            TripRecorder.TripSummary gpsTrip = trGps.buildSummary("Stopped by user",
+                    t0 + 25_000L, t0 + 25_000L, "2026-12-29 08:00:25 +0000")
+                    .withNotesAndTags("Morning drive\nDPF regen active", "commute, dpf-regen");
+
+            File bundleZip = new File(tmpDir, TripReport.suggestedBundleZipName(gpsTrip));
+            TripReport.BundleResult res5 = TripReport.writeBundleZip(gpsTrip, null, bundleZip);
+            assert res5.fileCount == 5 && res5.entryNames.size() == 5 && res5.zipBytes == bundleZip.length()
+                    : "Expected 5 files in GPS trip bundle, got " + res5.fileCount;
+            assert bundleZip.getName().endsWith(".zip") && !bundleZip.getName().contains("/")
+                    : "Invalid bundle zip filename: " + bundleZip.getName();
+
+            Map<String, byte[]> extracted = new LinkedHashMap<>();
+            long totalUncompressed = 0L;
+            try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new FileInputStream(bundleZip))) {
+                java.util.zip.ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    String name = ze.getName();
+                    assert !name.contains("/") && !name.contains("\\") && !name.contains("..")
+                            : "Bundle entry must be a flat safe filename: " + name;
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = zis.read(buf)) != -1) baos.write(buf, 0, n);
+                    byte[] data = baos.toByteArray();
+                    extracted.put(name, data);
+                    totalUncompressed += data.length;
+                    zis.closeEntry();
+                }
+            }
+            assert extracted.size() == 5 : "Expected 5 extracted ZIP entries, got " + extracted.size();
+            assert res5.zipBytes < totalUncompressed
+                    : "Bundle ZIP should compress report files (" + res5.zipBytes + " vs " + totalUncompressed + ")";
+
+            byte[] expHtml = TripReport.htmlBytes(gpsTrip);
+            byte[] expPdf = TripReport.pdfBytes(gpsTrip);
+            byte[] expMd = TripReport.markdownBytes(gpsTrip);
+            byte[] expCsv = TripReport.csvBytes(gpsTrip);
+            byte[] expGpx = TripReport.gpxBytes(gpsTrip);
+            assert Arrays.equals(expHtml, extracted.get(gpsTrip.suggestedFileName(".html"))) : "HTML entry mismatch";
+            assert Arrays.equals(expPdf, extracted.get(gpsTrip.suggestedFileName(".pdf"))) : "PDF entry mismatch";
+            assert Arrays.equals(expMd, extracted.get(gpsTrip.suggestedFileName(".md"))) : "Markdown entry mismatch";
+            assert Arrays.equals(expCsv, extracted.get(gpsTrip.suggestedFileName(".csv"))) : "CSV entry mismatch";
+            assert Arrays.equals(expGpx, extracted.get(gpsTrip.suggestedFileName(".gpx"))) : "GPX entry mismatch";
+            assertValidPdf(extracted.get(gpsTrip.suggestedFileName(".pdf")), 1);
+
+            for (Map.Entry<String, byte[]> e : extracted.entrySet()) {
+                String s = new String(e.getValue(), StandardCharsets.ISO_8859_1);
+                assert !s.contains("JMBXNGA2WCZ000001") : "Raw VIN leaked in bundle entry " + e.getKey();
+            }
+
+            // 35b. OBD-only trip (no GPS track) -> compressed ZIP with 4 files (.html, .pdf, .md, .csv) and no empty .gpx
+            TripRecorder trNoGps = new TripRecorder(t0, t0, "2026-12-29 09:00:00 +0000", "1.5.1");
+            trNoGps.setMetadata("ELM327 v1.5", "ETACS 8637A644", "JMBXNGA2WCZ000001", "01 05 0C 0D",
+                    TripRecorder.FuelType.DIESEL, false);
+            trNoGps.record(t0, t0, "2026-12-29 09:00:00 +0000", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "Driving", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", "1600 rpm", "Engine", false)
+            ), null);
+            TripRecorder.TripSummary noGpsTrip = trNoGps.buildSummary("Stopped by user",
+                    t0 + 10_000L, t0 + 10_000L, "2026-12-29 09:00:10 +0000");
+            File bundle4Zip = new File(tmpDir, "no_gps_bundle.zip");
+            TripReport.BundleResult res4 = TripReport.writeBundleZip(noGpsTrip, null, bundle4Zip);
+            assert res4.fileCount == 4 && res4.entryNames.size() == 4
+                    : "OBD-only trip without GPS track should package 4 files, got " + res4.fileCount;
+            assert !res4.entryNames.contains(noGpsTrip.suggestedFileName(".gpx"))
+                    : "OBD-only trip bundle should not include empty .gpx";
+
+            // 35c. Cache isolation between Trip Vault ZIP and Trip Report Bundle ZIP
+            File vaultCache = RetainedDiagnostics.pendingZipFile(tmpDir);
+            File bundleCache = RetainedDiagnostics.pendingTripBundleZipFile(tmpDir);
+            assert !vaultCache.getName().equals(bundleCache.getName()) : "Bundle & Vault ZIP cache files must be distinct";
+            java.nio.file.Files.write(vaultCache.toPath(), new byte[]{1, 2, 3});
+            TripReport.writeBundleZip(gpsTrip, null, bundleCache);
+            assert vaultCache.isFile() && bundleCache.isFile();
+            RetainedDiagnostics.clearPendingTripBundleZip(tmpDir);
+            assert !bundleCache.exists() && vaultCache.isFile()
+                    : "Clearing trip bundle cache must not remove vault backup cache";
+
+            // 35d. Interactive HTML5 embedded offline OSM map (single HTML + ZIP bundle) & API-23 Base64 mod-3 round-trip
+            MapProjection.Viewport vpHtml = MapProjection.Viewport.fit(
+                    59.329, 59.340, 18.068, 18.074, 1022.0, 372.0, 32.0, 24);
+            byte[] jpegMod1 = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10,
+                    'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, (byte) 0xFF, (byte) 0xD9};
+            byte[] jpegMod0 = Arrays.copyOf(jpegMod1, 21);
+            byte[] jpegMod2 = Arrays.copyOf(jpegMod1, 23);
+            jpegMod2[22] = (byte) 0xAB;
+            for (byte[] sampleJpeg : new byte[][]{jpegMod0, jpegMod1, jpegMod2}) {
+                PdfReportWriter.MapBackgroundImage bgHtml = new PdfReportWriter.MapBackgroundImage(sampleJpeg, 1022, 372, vpHtml);
+                String mappedHtml = TripReport.formatHtml(gpsTrip, bgHtml);
+                String expectedB64 = java.util.Base64.getEncoder().encodeToString(sampleJpeg);
+                String needle = "\"bgMap\":{\"img\":\"data:image/jpeg;base64," + expectedB64 + "\",\"w\":1022,\"h\":372,\"z\":" + vpHtml.zoom;
+                assert mappedHtml.contains(needle)
+                        : "HTML missing exact embedded bgMap payload for len=" + sampleJpeg.length;
+                assert mappedHtml.contains(",\"ox\":") && mappedHtml.contains(",\"oy\":") && mappedHtml.contains(",\"zs\":")
+                        : "HTML bgMap missing viewport coordinates";
+            }
+            PdfReportWriter.MapBackgroundImage bgBundle = new PdfReportWriter.MapBackgroundImage(jpegMod1, 1022, 372, vpHtml);
+            File mappedBundleZip = new File(tmpDir, "mapped_bundle.zip");
+            TripReport.BundleResult mappedRes = TripReport.writeBundleZip(gpsTrip, bgBundle, mappedBundleZip);
+            assert mappedRes.fileCount == 5 : "Expected 5 entries in mapped bundle, got " + mappedRes.fileCount;
+            Map<String, byte[]> mappedEntries = new LinkedHashMap<>();
+            try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new FileInputStream(mappedBundleZip))) {
+                java.util.zip.ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = zis.read(buf)) != -1) baos.write(buf, 0, n);
+                    mappedEntries.put(ze.getName(), baos.toByteArray());
+                    zis.closeEntry();
+                }
+            }
+            String bundledMappedHtml = new String(mappedEntries.get(gpsTrip.suggestedFileName(".html")), StandardCharsets.UTF_8);
+            String bundledMappedPdf = assertValidPdf(mappedEntries.get(gpsTrip.suggestedFileName(".pdf")), 2);
+            assert bundledMappedHtml.contains("\"bgMap\":{\"img\":\"data:image/jpeg;base64,"
+                    + java.util.Base64.getEncoder().encodeToString(jpegMod1) + "\"")
+                    : "Bundled HTML should embed offline bgMap";
+            assert bundledMappedPdf.contains("/Subtype /Image") && bundledMappedPdf.contains("/Filter /DCTDecode")
+                    : "Bundled PDF should embed offline bgMap";
+
+            // 35e. Interactive HTML5 OSM policy compatibility & fixed-slot HUD layout invariants
+            String standaloneHtml = TripReport.formatHtml(gpsTrip);
+            assert !standaloneHtml.contains("\"bgMap\":") : "Standalone HTML without bgMap must omit bgMap JSON";
+            assert standaloneHtml.contains("<meta name=\"referrer\" content=\"no-referrer-when-downgrade\">")
+                    : "HTML missing referrer policy meta tag";
+            assert !standaloneHtml.contains("crossOrigin='anonymous'") && !standaloneHtml.contains("crossOrigin=\"anonymous\"")
+                    : "HTML tile loader must not set crossOrigin='anonymous' (triggers Origin: null 403 on file://)";
+            assert standaloneHtml.contains("tile.openstreetmap.de")
+                    && standaloneHtml.contains("tile.openstreetmap.fr/osmfr")
+                    && standaloneHtml.contains("OSM Road Map: On (Embedded Offline)")
+                    : "HTML missing file:// OSM tile provider fallback or embedded offline mode";
+            assert standaloneHtml.contains("hudCards")
+                    && standaloneHtml.contains("heldVals")
+                    && standaloneHtml.contains(".hud-item.held")
+                    && standaloneHtml.contains("min-height:48px")
+                    && standaloneHtml.contains("min-width:72px")
+                    && standaloneHtml.contains("min-width:190px")
+                    : "HTML missing fixed-slot HUD layout and sample-and-hold stabilization";
+        } finally {
+            deleteRec(tmpDir);
+        }
+    }
+
+    // ========================================================================================================
+    // 36. v1.5.1 Comprehensive Post-Merge Audit Regression Suite (#173-#233)
+    // ========================================================================================================
+    private static void runV151AuditTests(long t0) throws Exception {
+        // 36a (#218). CodingFile.decode rejects oversized files and embedded CR/LF before CRC
+        {
+            byte[] validCustom = new byte[120];
+            validCustom[0] = 0x11;
+            byte[] encoded = CodingFile.encode("JMBXNGA2WCZ000001", "8637A644", validCustom);
+            CodingFile.Record okRec = CodingFile.decode(encoded);
+            assert okRec != null && okRec.crcValid && okRec.copiesMatch : "#218 valid coding file must decode";
+
+            byte[] oversized = Arrays.copyOf(encoded, encoded.length + 500);
+            boolean threwOversize = false;
+            try { CodingFile.decode(oversized); } catch (IllegalArgumentException e) { threwOversize = true; }
+            assert threwOversize : "#218 oversized coding file (> shift + 1240) must be rejected";
+
+            byte[] withCr = Arrays.copyOf(encoded, encoded.length);
+            withCr[20] = '\n';
+            boolean threwNewline = false;
+            try { CodingFile.decode(withCr); } catch (IllegalArgumentException e) { threwNewline = true; }
+            assert threwNewline : "#218 embedded newline before CRC must be rejected";
+        }
+
+        // 36b (#210, #212). Case-insensitive ATRV voltage & MAC redaction when adapter mentions ADDRESS
+        {
+            String macStream = "ELM327 v1.5>"
+                    + "BT ADDRESS 00:1D:A5:68:98:8B>"
+                    + "AUTO>"
+                    + "12.6v>";
+            Probe.Result pr = Probe.run(
+                    new ByteArrayInputStream(macStream.getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), text -> {}, () -> false);
+            String pRep = pr.report();
+            assert pr.recognised() && pr.readings.size() >= 4 && pr.readings.get(3).note.isEmpty()
+                    && "12.6v".equalsIgnoreCase(pr.readings.get(3).value)
+                    : "#210 Probe must accept lowercase 12.6v: " + pRep + " | " + pr.summary();
+            assert !pRep.contains("00:1D:A5:68:98:8B") && pRep.contains("[address]")
+                    : "#212 MAC address in AT@1 containing ADDRESS must be redacted: " + pRep;
+        }
+
+        // 36c (#191, #216). IsoTp preserves 7F xx 78 before trailing NO DATA, and assembleOrRaw rejects truncated headed MF
+        {
+            String pendingThenNoData = "504 03 7F 21 78\rNO DATA";
+            String pend = IsoTp.assemble(pendingThenNoData, "504", "21");
+            assert "7F2178".equals(pend)
+                    : "#191 IsoTp.assemble must preserve 7F xx 78 before trailing NO DATA, got " + pend;
+
+            String truncatedHeaded = "504 10 14 61 B2 11 22 33 44\r504 21 55 66 77 88 99 AA BB";
+            assert IsoTp.assembleOrRaw(truncatedHeaded, "504", "21") == null
+                    : "#216 truncated headed multi-frame must NOT fall back to parseRawReply";
+
+            String tpmsHeaderless = IsoTp.parseRawReply("50 03 00 32 01 F4", "500", "10");
+            assert "5003003201F4".equals(tpmsHeaderless)
+                    : "#216 headerless 50 03 on TPMS 500 must not be mis-stripped as CAN header, got " + tpmsHeaderless;
+        }
+
+        // 36d (#180, #178, #186). Compact per-bit EtacsLiveData events (200-byte flip stays small) + empty Mode 21 rejected
+        {
+            byte[] blockA = new byte[200];
+            byte[] blockB = new byte[200];
+            for (int i = 0; i < 200; i++) {
+                blockA[i] = 0x00;
+                blockB[i] = 0x01; // 1 bit flipped in every byte (200 bit transitions!)
+            }
+            final String frameA = framesFor("504", "6105" + EtacsCatalog.toHex(blockA));
+            final String frameB = framesFor("504", "6105" + EtacsCatalog.toHex(blockB));
+            final int[] poll05 = {0};
+            final boolean[] stop180 = {false};
+            final long[] mono180 = {1000L};
+            Etacs.Exchange mock180 = cmd -> {
+                if (cmd.startsWith("AT")) return "OK";
+                if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+                if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+                if ("2105".equals(cmd)) {
+                    poll05[0]++;
+                    if (poll05[0] == 1) return frameA;
+                    mono180[0] += 500L;
+                    stop180[0] = true;
+                    return frameB;
+                }
+                if ("2106".equals(cmd)) return singleFrameFor("504", "6106"); // Empty Mode 21 body (#178!)
+                if (cmd.startsWith("21")) return singleFrameFor("504", "7F2112");
+                return "NO DATA";
+            };
+            EtacsLiveData eld = new EtacsLiveData(mock180, mock180, null,
+                    () -> stop180[0], ms -> {}, () -> mono180[0]);
+            EtacsLiveData.Report rep180 = eld.run(
+                    EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29 12:00:00 +0000", "ELM327 v1.5", "");
+            assert rep180 != null && rep180.toggles.size() == 200
+                    : "#180 expected 200 bit toggles, got " + (rep180 == null ? -1 : rep180.toggles.size());
+            assert rep180.text.length() < 40_000
+                    : "#180 compact per-bit ToggleEvents must keep report far below 1 MiB Binder cap, got " + rep180.text.length();
+            for (EtacsLiveData.LivePid lp : rep180.modules.get(0).pids) {
+                assert lp.pid != 0x06 : "#178 empty Mode 21 body (61 06) must be rejected";
+            }
+        }
+
+        // 36e (#201, #203, #225). MapProjection unwrapped pan + TileCacheCore Cache-Control & PNG validation
+        {
+            MapProjection.Viewport vp = MapProjection.Viewport.fitRoute(
+                    Arrays.asList(new double[]{59.33, 179.5}, new double[]{59.34, -179.5}), 400, 300, 20, 17);
+            MapProjection.Viewport panned = vp.transformed(1.0, -500.0, 0.0, 17);
+            assert Math.abs(panned.projectX(panned.centerLon) - 200.0) < 1.0
+                    : "#201 centerLon must stay aligned with worldX after large pan";
+
+            File cacheDir = java.nio.file.Files.createTempDirectory("dc-v151-tile").toFile();
+            java.util.concurrent.ExecutorService ex151 = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                final byte[] pngBytes = new byte[64];
+                System.arraycopy(new byte[]{(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}, 0, pngBytes, 0, 8);
+                final byte[] htmlErr = "<html><body>503 Service Unavailable - tile server error</body></html>".getBytes(StandardCharsets.UTF_8);
+                TileCacheCore core = new TileCacheCore(
+                        (z, x, y, etag, ims, ct, rt) -> {
+                            if (x == 1) return new TileCacheCore.FetchResponse(200, pngBytes, "max-age=3600, no-store", "", "", "");
+                            if (x == 2) return new TileCacheCore.FetchResponse(200, htmlErr, "max-age=3600", "", "", "");
+                            return new TileCacheCore.FetchResponse(200, pngBytes, "max-age=999999999999999999", "", "\"e\"", "");
+                        },
+                        new TileCacheCore.Clock() {
+                            @Override public long nowMs() { return 1_700_000_000_000L; }
+                            @Override public long monoMs() { return 10_000L; }
+                        },
+                        ex151, 600, 16L * 1024 * 1024, 7L * 86400_000L, 30_000L);
+                core.setRoadMapEnabled(true);
+                File tileDir = new File(cacheDir, TileCacheCore.TILE_DIR_NAME);
+                core.fetchTileSync(cacheDir, 10, 1, 1, true, 13_000L);
+                assert !new File(tileDir, "10_1_1.png").exists() && !new File(tileDir, "10_1_1.meta").exists()
+                        : "#203 Cache-Control: max-age=3600, no-store must NOT persist to disk";
+                TileCacheCore.TileData badTile = core.fetchTileSync(cacheDir, 10, 2, 1, true, 13_000L);
+                assert badTile == null && !new File(tileDir, "10_2_1.png").exists()
+                        : "#193 non-PNG response bytes must be rejected";
+                TileCacheCore.TileData okTile = core.fetchTileSync(cacheDir, 10, 3, 1, true, 13_000L);
+                assert okTile != null && new File(tileDir, "10_3_1.png").exists()
+                        : "#203 overflowing max-age must clamp safely and cache valid PNG";
+            } finally {
+                ex151.shutdownNow();
+                deleteRec(cacheDir);
+            }
+        }
+
+        // 36f (#175, #176, #182, #185). Vault export/import consistency, EOCD truncation, temp cleanup, total ordering
+        {
+            // #185: All 6 permutations of DST fall-back + unparseable timestamp MUST yield identical sorted order
+            String[][] raw = {
+                    {"2025-11-02 01:55:00 -0400", "A"}, // 05:55 UTC (earlier!)
+                    {"2025-11-02 01:05:00 -0500", "B"}, // 06:05 UTC (later!)
+                    {"2025-11-02 01:30:00", "C"}        // unknown offset -> strictly before known instants
+            };
+            int[][] perms = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+            for (int[] perm : perms) {
+                List<String[]> list = new ArrayList<>();
+                for (int idx : perm) list.add(raw[idx]);
+                Collections.sort(list, (x, y) -> TripRecorder.compareTripTimestamp(x[0], x[1], y[0], y[1]));
+                assert "C".equals(list.get(0)[1]) && "A".equals(list.get(1)[1]) && "B".equals(list.get(2)[1])
+                        : "#185 comparator must be a strict total order across all permutations";
+            }
+
+            File tmp = java.nio.file.Files.createTempDirectory("dc-v151-vault").toFile();
+            try {
+                File src = new File(tmp, "src");
+                src.mkdirs();
+                String goodTrip = "#DCTRIP-3\ntripId\tGOOD-1\nappVersion\t1.5.1\nstartedIso\t2026-12-01 08:00:00 +0000\n"
+                        + "endedIso\t2026-12-01 08:05:00 +0000\nstopReason\tStopped\nprofileKey\tETACS 8637A644\n"
+                        + "fuelType\tdiesel\ndurationMs\t300000\ndistanceKm\t5.000\ntotalSamples\t1\nretainedSamples\t1\n"
+                        + "#CHANNELS\n#ALERTS\n#SAMPLES\tVehicle speed\n"
+                        + "1\t1000\t1764576001000\t2026-12-01 08:00:01 +0000\t\t\t\t\t\t\t\t50 km/h\n#END\t1\n";
+                String badRowTrip = "#DCTRIP-3\ntripId\tBAD-1\nappVersion\t1.5.1\nstartedIso\t2026-12-01 09:00:00 +0000\n"
+                        + "endedIso\t2026-12-01 09:05:00 +0000\nstopReason\tStopped\nprofileKey\tETACS 8637A644\n"
+                        + "fuelType\tdiesel\ndurationMs\t300000\ndistanceKm\t5.000\ntotalSamples\t1\nretainedSamples\t1\n"
+                        + "#CHANNELS\n#ALERTS\n#SAMPLES\tVehicle speed\n"
+                        + "incomplete\n#END\t1\n";
+                java.nio.file.Files.write(new File(src, "good.dctrip").toPath(), goodTrip.getBytes(StandardCharsets.UTF_8));
+                java.nio.file.Files.write(new File(src, "bad.dctrip").toPath(), badRowTrip.getBytes(StandardCharsets.UTF_8));
+
+                File zipOut = new File(tmp, "export.zip");
+                TripVaultArchive.ExportResult exp = TripVaultArchive.exportZipToFile(src, zipOut);
+                assert exp.exportedCount == 1 && exp.skippedDamagedCount == 1 && exp.incomplete
+                        : "#175 damaged sample row must be excluded at export and reported: " + exp.summary;
+
+                // #176: Truncating EOCD off the ZIP must be detected as incomplete!
+                byte[] fullZip = java.nio.file.Files.readAllBytes(zipOut.toPath());
+                byte[] noEocd = Arrays.copyOf(fullZip, Math.max(0, fullZip.length - 30));
+                File dstTrunc = new File(tmp, "dst_trunc");
+                TripVaultArchive.ImportResult impTrunc = TripVaultArchive.importZip(new ByteArrayInputStream(noEocd), dstTrunc);
+                assert impTrunc.incomplete : "#176 ZIP missing EOCD trailer must report incomplete=true: " + impTrunc.summary;
+
+                // #182: Cutting mid-entry must return partial ImportResult and leave zero .tmp files
+                byte[] midCut = Arrays.copyOf(fullZip, Math.min(fullZip.length, 64));
+                File dstCut = new File(tmp, "dst_cut");
+                TripVaultArchive.ImportResult impCut = TripVaultArchive.importZip(new ByteArrayInputStream(midCut), dstCut);
+                assert impCut.incomplete : "#182 mid-stream cut must report incomplete=true";
+                File[] remCut = dstCut.listFiles();
+                if (remCut != null) {
+                    for (File f : remCut) assert !f.getName().endsWith(".tmp") : "#182 leftover .tmp file: " + f.getName();
+                }
+            } finally {
+                deleteRec(tmp);
+            }
+        }
+
+        // 36g (#183, #184, #205, #206, #209, #228, #229, #230). TripRecorder analytics, NaN guard, live DPF, TripTrends, GPX/HTML
+        {
+            // #206: 2 Hz OBD without speed + 1 Hz GPS at 60 km/h -> movingTimeMs ~ durationMs, avgMoving ~ 60 km/h
+            long baseWall = t0;
+            TripRecorder rec206 = new TripRecorder(baseWall, baseWall, "2026-12-29 08:00:00 +0000", "1.5.1");
+            double lat = 59.330000;
+            for (int step = 0; step <= 120; step++) { // 60 s at 2 Hz
+                long ts = baseWall + step * 500L;
+                boolean newFix = (step % 2 == 0);
+                if (newFix && step > 0) {
+                    // 60 km/h = 16.6667 m/s -> ~0.0001499 deg lat per second
+                    lat += 0.0001499;
+                }
+                long gpsTs = baseWall + (step / 2) * 1000L;
+                TripRecorder.GpsFix fix = gpsFix(gpsTs, lat, 18.070, 20.0, 60.0, 4.0f);
+                rec206.record(ts, ts, "2026-12-29 08:00:00 +0000",
+                        Collections.singletonList(new VehicleCheck.TelemetryItem("Engine speed", "1800 rpm", "Engine", false)),
+                        fix);
+            }
+            TripRecorder.TripSummary sum206 = rec206.buildSummary("Done", baseWall + 60_000L, baseWall + 60_000L, "2026-12-29 08:01:00 +0000");
+            assert sum206.movingTimeMs >= 58_000L && sum206.avgMovingSpeedKmh > 50.0 && sum206.avgMovingSpeedKmh < 70.0
+                    : "#206 GPS-only speed classification must credit full segCoverageMs: moving="
+                    + sum206.movingTimeMs + " avgMoving=" + sum206.avgMovingSpeedKmh;
+
+            // #205: NaN in .dctrip must NOT poison TripTrends totals or PdfReportWriter
+            File dir205 = java.nio.file.Files.createTempDirectory("dc-v151-nan").toFile();
+            try {
+                String nanTrip = "#DCTRIP-3\ntripId\tNAN-1\nappVersion\t1.5.1\nstartedIso\t2026-12-01 08:00:00 +0000\n"
+                        + "endedIso\t2026-12-01 08:05:00 +0000\nstopReason\tStopped\nprofileKey\tETACS 8637A644\n"
+                        + "fuelType\tdiesel\ndurationMs\t300000\ndistanceKm\tNaN\npairedDistanceKm\tInfinity\n"
+                        + "totalSamples\t0\nretainedSamples\t0\n#CHANNELS\nSpeed\tkm/h\t-5\t0\t100\t50\t0\t0\tfalse\t0\t0\n"
+                        + "#ALERTS\n#SAMPLES\n#END\t0\n";
+                File nf = new File(dir205, "nan.dctrip");
+                java.nio.file.Files.write(nf.toPath(), nanTrip.getBytes(StandardCharsets.UTF_8));
+                TripRecorder.TripSummary loadedNan = TripRecorder.loadSummaryOnly(nf);
+                assert loadedNan != null && !Double.isNaN(loadedNan.distanceKm) && loadedNan.channels.get("Speed").count == 0
+                        : "#205 parseDouble must reject NaN/Infinity and clamp negative channel count";
+                TripTrends.Report trNan = TripTrends.analyze(Arrays.asList(loadedNan, sum206), "", "");
+                assert !Double.isNaN(trNan.totalDistanceKm) && trNan.totalDistanceKm > 0.5
+                        : "#205 TripTrends totalDistanceKm must not be poisoned by NaN";
+            } finally {
+                deleteRec(dir205);
+            }
+
+            // #183, #209, #228: Unassigned "OBD Vehicle" DPF ambiguity, tag case dedup, and tag-filtered vehicle DPF count
+            TripRecorder.TripSummary obdDpf1 = new TripRecorder.TripSummary(
+                    "U1", "1.5.1", "2026-12-01 08:00:00 +0000", "2026-12-01 08:30:00 +0000", "Done",
+                    "ELM", "OBD Vehicle", "", "", "", "", TripRecorder.FuelType.DIESEL,
+                    1_800_000L, 1_500_000L, 300_000L, 100, 100, 1.0, 20.0, 20.0, 20.0, "GPS",
+                    40.0, 48.0, 90.0, 90.0, false, 0.0, false, 0, 0, 0, 0,
+                    1.2, 6.0, "MAF", 100, 100, 100, new long[4], new long[4],
+                    Collections.<String, TripRecorder.ChannelStats>emptyMap(), Collections.<TripRecorder.AlertEvent>emptyList(),
+                    0, Collections.<TripRecorder.Sample>emptyList(), "", false, false, "", "Commute", 1.2, 20.0, 1);
+            TripRecorder.TripSummary obdDpf2 = new TripRecorder.TripSummary(
+                    "U2", "1.5.1", "2026-12-02 08:00:00 +0000", "2026-12-02 08:30:00 +0000", "Done",
+                    "ELM", "OBD Vehicle", "", "", "", "", TripRecorder.FuelType.DIESEL,
+                    1_800_000L, 1_500_000L, 300_000L, 100, 100, 1.0, 25.0, 25.0, 25.0, "GPS",
+                    50.0, 60.0, 100.0, 100.0, false, 0.0, false, 0, 0, 0, 0,
+                    0.0, 0.0, "MAF", 100, 100, 100, new long[4], new long[4],
+                    Collections.<String, TripRecorder.ChannelStats>emptyMap(), Collections.<TripRecorder.AlertEvent>emptyList(),
+                    0, Collections.<TripRecorder.Sample>emptyList(), "", false, false, "", "commute", 0.0, 25.0, 1);
+            TripTrends.Report trUnassigned = TripTrends.analyze(Arrays.asList(obdDpf1, obdDpf2), "", "");
+            assert trUnassigned.dpfIntervalsAmbiguous && trUnassigned.dpfIntervalsUnassigned
+                    : "#183 generic OBD Vehicle DPF intervals must be marked ambiguous/unassigned";
+            assert trUnassigned.availableTags.size() == 1
+                    : "#228 tags differing only in case must be deduplicated: " + trUnassigned.availableTags;
+            assert trUnassigned.hasFuelEconomy && Math.abs(trUnassigned.overallFuelL100Km - (1.2 / 45.0) * 100.0) < 0.05
+                    : "#184 recorded 0.0 L overrun distance must be included in fleet L/100 km: " + trUnassigned.overallFuelL100Km;
+
+            // #230: HTML fallback zoom=4 and GPX control char stripping
+            String html230 = TripReport.formatHtml(sum206);
+            assert html230.contains("let zoom=4;") : "#230 HTML map fallback zoom must initialize to 4";
+            TripRecorder.TripSummary ctrlTrip = new TripRecorder.TripSummary(
+                    "C1", "1.5.1\u0007", "2026-12-01 08:00:00 +0000", "2026-12-01 08:01:00 +0000", "Done\u0000\u001F",
+                    "ELM", "ETACS\u0008 8637A644", "", "", "", "", TripRecorder.FuelType.DIESEL,
+                    60_000L, 60_000L, 0L, 0, 0, 0, 0, 0, 0, "GPS", 0, 0, 0, 0,
+                    false, 0, false, 0, 0, 0, 0, 0, 0, "", 0, 0, 0, new long[4], new long[4],
+                    Collections.<String, TripRecorder.ChannelStats>emptyMap(), Collections.<TripRecorder.AlertEvent>emptyList(),
+                    0, Collections.<TripRecorder.Sample>emptyList(), "", false, false, "", "", 0, 0, 0);
+            String gpx230 = TripReport.formatGpx(ctrlTrip);
+            assert !gpx230.contains("\u0000") && !gpx230.contains("\u0007") && !gpx230.contains("\u0008") && !gpx230.contains("\u001F")
+                    : "#230 GPX escapeXml must strip illegal XML 1.0 control characters";
+        }
+
+        // 36h (#196, #207). Pre-trip GPS rejection, NETWORK overlay filtering, and cold-start GPS re-anchor
+        {
+            long startMs = t0 + 100_000L;
+            TripRecorder rec196 = new TripRecorder(startMs, startMs, "2026-12-29 09:00:00 +0000", "1.5.1");
+            // Pre-trip cached fix from 12s before start must be rejected (#207)
+            rec196.record(startMs + 1000L, startMs + 1000L, "2026-12-29 09:00:01 +0000",
+                    Collections.<VehicleCheck.TelemetryItem>emptyList(),
+                    new TripRecorder.GpsFix(startMs - 12_000L, 59.300, 18.070, 20.0, true, 100.0, true, 0f, false, 5f, true, "gps"));
+            assert rec196.buildSummary("check", startMs + 1000L, startMs + 1000L, "").gpsFixCount == 0
+                    : "#207 pre-trip getLastKnownLocation fix must be rejected";
+
+            // Cold start anchored by coarse 1500m NETWORK fix, then 4m GPS fixes 2 km away must re-anchor (#196)
+            rec196.record(startMs + 2000L, startMs + 2000L, "2026-12-29 09:00:02 +0000",
+                    Collections.<VehicleCheck.TelemetryItem>emptyList(),
+                    new TripRecorder.GpsFix(startMs + 2000L, 59.300, 18.070, 20.0, true, 0.0, false, 0f, false, 1500f, true, "network"));
+            rec196.record(startMs + 3000L, startMs + 3000L, "2026-12-29 09:00:03 +0000",
+                    Collections.<VehicleCheck.TelemetryItem>emptyList(),
+                    new TripRecorder.GpsFix(startMs + 3000L, 59.320, 18.070, 20.0, true, 50.0, true, 0f, false, 4f, true, "gps"));
+            // Subsequent 200m NETWORK fix 1s later during active GPS lock must be ignored (#196)
+            rec196.record(startMs + 4000L, startMs + 4000L, "2026-12-29 09:00:04 +0000",
+                    Collections.<VehicleCheck.TelemetryItem>emptyList(),
+                    new TripRecorder.GpsFix(startMs + 4000L, 59.350, 18.100, 20.0, true, 0.0, false, 0f, false, 200f, true, "network"));
+            TripRecorder.TripSummary sum196 = rec196.buildSummary("Done", startMs + 4000L, startMs + 4000L, "");
+            assert sum196.gpsFixCount == 2 && sum196.gpsDistanceKm < 0.01
+                    : "#196 must re-anchor from coarse network fix to 4m GPS (without counting 2km jump) and reject subsequent coarse network overlay: count="
+                    + sum196.gpsFixCount + " dist=" + sum196.gpsDistanceKm;
+        }
+
+        // 36i (#181, #197, #198, #208). Unique staged ZIP files + RuntimeException resilience + deferCompletion handoff
+        {
+            File tmpZipDir = java.nio.file.Files.createTempDirectory("dc-v151-zipop").toFile();
+            try {
+                File zA = RetainedDiagnostics.createPendingZipFile(tmpZipDir, 1L);
+                File zB = RetainedDiagnostics.createPendingZipFile(tmpZipDir, 2L);
+                assert !zA.getName().equals(zB.getName()) : "#181 distinct ops must get unique ZIP paths";
+                java.nio.file.Files.write(zA.toPath(), new byte[]{1, 2});
+                java.nio.file.Files.write(zB.toPath(), new byte[]{3, 4});
+                RetainedDiagnostics.cleanupStalePendingZips(tmpZipDir, zB, null);
+                assert !zA.exists() && zB.exists() : "#181 cleanup must preserve actively owned ZIP B";
+            } finally {
+                deleteRec(tmpZipDir);
+            }
+
+            // #197 + #198: WriteSessionHost recovers from RuntimeException and hands off deferCompletion to new listener
+            WriteSessionHost wsh = new WriteSessionHost();
+            final java.util.concurrent.CountDownLatch done197 = new java.util.concurrent.CountDownLatch(1);
+            final WriteSessionHost.Completion[] got197 = {null};
+            WriteSessionHost.Listener lOld = new WriteSessionHost.Listener() {
+                @Override public void onStatus(String t) {}
+                @Override public void onProgress(String s) {}
+                @Override public void onCompleted(WriteSessionHost.Completion c) {
+                    got197[0] = c;
+                    done197.countDown();
+                }
+            };
+            WriteSessionHost.Transport boomTransport = new WriteSessionHost.Transport() {
+                @Override public void connect() { throw new IllegalStateException("simulated binder crash"); }
+                @Override public InputStream input() { return null; }
+                @Override public OutputStream output() { return null; }
+                @Override public void settle(InputStream in) {}
+                @Override public void close() {}
+            };
+            assert wsh.start(VehicleCheck.Mode.WRITE_CUSTOM, "now", boomTransport, null, null, null, 2000L, lOld);
+            assert done197.await(3, java.util.concurrent.TimeUnit.SECONDS) && !wsh.isRunning() && got197[0] != null
+                    : "#197 RuntimeException in WriteSessionHost must never wedge isRunning()";
+
+            // #198: deferCompletion from old listener hands off immediately to newer attached listener
+            final WriteSessionHost.Completion[] handedOff = {null};
+            WriteSessionHost.Listener lNew = new WriteSessionHost.Listener() {
+                @Override public void onStatus(String t) {}
+                @Override public void onProgress(String s) {}
+                @Override public void onCompleted(WriteSessionHost.Completion c) { handedOff[0] = c; }
+            };
+            wsh.attach(lNew);
+            wsh.deferCompletion(lOld, got197[0]);
+            assert handedOff[0] == got197[0] : "#198 deferCompletion must deliver immediately to newer attached listener";
+
+            // #197 + #198 + #208: TripSessionHost recovers from RuntimeException and hands off deferCompletion
+            TripSessionHost tsh = new TripSessionHost();
+            final java.util.concurrent.CountDownLatch tripDone = new java.util.concurrent.CountDownLatch(1);
+            final TripSessionHost.Completion[] tripComp = {null};
+            TripSessionHost.Listener tlOld = new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String t) {}
+                @Override public void onTripProgress(TripRecorder.LiveState s, String sum) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion c) {
+                    tripComp[0] = c;
+                    tripDone.countDown();
+                }
+            };
+            assert tsh.start(boomTransport, new File(System.getProperty("java.io.tmpdir")), "ETACS 8637A644", "", tlOld);
+            assert tripDone.await(3, java.util.concurrent.TimeUnit.SECONDS) && !tsh.isRunning() && tripComp[0] != null
+                    : "#197 RuntimeException in TripSessionHost must never wedge isRunning()";
+            final TripSessionHost.Completion[] tripHanded = {null};
+            TripSessionHost.Listener tlNew = new TripSessionHost.Listener() {
+                @Override public void onTripStatus(String t) {}
+                @Override public void onTripProgress(TripRecorder.LiveState s, String sum) {}
+                @Override public void onTripCompleted(TripSessionHost.Completion c) { tripHanded[0] = c; }
+            };
+            tsh.attach(tlNew);
+            tsh.deferCompletion(tlOld, tripComp[0]);
+            assert tripHanded[0] == tripComp[0] : "#198 TripSessionHost.deferCompletion must hand off to newer listener";
+        }
     }
 
     private static String singleFrameFor(String rxId, String payload) {

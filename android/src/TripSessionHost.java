@@ -95,6 +95,7 @@ final class TripSessionHost {
     private boolean running;
     private long sessionSeq;
     private long activeSessionSeq;
+    private long tripStartWallMs;
     private boolean stopRequested;
     private boolean timedOut;
     private long exchangeTimeoutMs = DEFAULT_EXCHANGE_TIMEOUT_MS;
@@ -102,6 +103,7 @@ final class TripSessionHost {
     private long exchangeDeadlineNs;
     private TripRecorder.GpsFix latestGps;
     private WriteSessionHost.Transport activeTransport;
+    private Runnable activeCloseTransport;
     private String currentStatus = "";
     private String currentSummary = "";
     private TripRecorder.LiveState currentLiveState;
@@ -127,6 +129,12 @@ final class TripSessionHost {
         }
     }
 
+    long tripStartWallMs() {
+        synchronized (lock) {
+            return running ? tripStartWallMs : 0L;
+        }
+    }
+
     ForegroundState foregroundState() {
         synchronized (lock) {
             return foregroundState;
@@ -138,6 +146,8 @@ final class TripSessionHost {
         ForegroundState next = state == null ? ForegroundState.UNAVAILABLE : state;
         synchronized (lock) {
             if (!running) return;
+            // Never revert out of SAVING back to ACTIVE/STARTING while stopping & persisting (#208).
+            if (foregroundState == ForegroundState.SAVING && next != ForegroundState.SAVING) return;
             if (foregroundState == next) return;
             foregroundState = next;
             l = listener;
@@ -163,12 +173,30 @@ final class TripSessionHost {
         }
     }
 
-    /** Accepts only valid, in-order GPS fixes while a trip is actively running (#104). */
+    /**
+     * Accepts only valid, in-order, trip-scoped GPS fixes with provider & accuracy arbitration (#104, #196, #207):
+     * ignores pre-trip cached fixes, ignores NETWORK_PROVIDER while a recent (< 10 s) GPS fix is active,
+     * and rejects materially coarser fixes while an accurate fix is active.
+     */
     void updateGpsFix(TripRecorder.GpsFix fix) {
         if (fix == null || !fix.validCoords() || fix.timestampMs <= 0L) return;
         synchronized (lock) {
             if (!running) return;
-            if (latestGps != null && fix.timestampMs < latestGps.timestampMs) return;
+            if (tripStartWallMs > 0L && fix.timestampMs < tripStartWallMs - 1_000L) return;
+            if (latestGps != null) {
+                if (fix.timestampMs < latestGps.timestampMs) return;
+                long gapMs = fix.timestampMs - latestGps.timestampMs;
+                if (gapMs < 10_000L) {
+                    if (TripRecorder.isGpsProvider(latestGps.provider) && TripRecorder.isNetworkProvider(fix.provider)) {
+                        return;
+                    }
+                    if (latestGps.hasAccuracy && fix.hasAccuracy
+                            && latestGps.accuracyM <= 50f
+                            && fix.accuracyM > Math.max(80f, latestGps.accuracyM * 3f)) {
+                        return;
+                    }
+                }
+            }
             latestGps = fix;
         }
     }
@@ -218,13 +246,29 @@ final class TripSessionHost {
     }
 
     void deferCompletion(Completion c) {
+        deferCompletion(null, c);
+    }
+
+    /**
+     * Re-buffers a completion rejected by a destroyed/stopped Activity, or hands it immediately to a
+     * newer attached listener so recreation races never strand completion (#198, #208).
+     */
+    void deferCompletion(Listener from, Completion c) {
+        if (c == null) return;
+        Listener handoff = null;
         synchronized (lock) {
-            if (deferredCompletion == null) deferredCompletion = c;
+            if (running) return; // Never let a stale prior trip overwrite state while a new trip runs (#208).
+            if (listener != null && listener != from) {
+                handoff = listener;
+            } else if (deferredCompletion == null) {
+                deferredCompletion = c;
+            }
         }
+        if (handoff != null) handoff.onTripCompleted(c);
     }
 
     void requestStop() {
-        final WriteSessionHost.Transport tr;
+        final Runnable closer;
         final Listener l;
         final ServiceBridge sb;
         synchronized (lock) {
@@ -232,7 +276,7 @@ final class TripSessionHost {
             stopRequested = true;
             foregroundState = ForegroundState.SAVING;
             currentStatus = "Stopping & saving trip to Trip Vault…";
-            tr = activeTransport;
+            closer = activeCloseTransport;
             l = listener;
             sb = serviceBridge;
             lock.notifyAll();
@@ -244,8 +288,10 @@ final class TripSessionHost {
         if (sb != null) {
             sb.onNotificationUpdate("Stopping & saving trip to Trip Vault…");
         }
-        if (tr != null) {
-            new Thread(tr::close, "trip-stop-close").start();
+        if (closer != null) {
+            Thread t = new Thread(closer, "trip-stop-close");
+            t.setDaemon(true);
+            t.start();
         }
     }
 
@@ -253,10 +299,17 @@ final class TripSessionHost {
                   String profileKey, String maskedVin, Listener initialListener) {
         final long mySeq;
         final long timeoutMs;
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        final Runnable closeThisTransport = () -> {
+            if (closed.compareAndSet(false, true)) {
+                try { transport.close(); } catch (RuntimeException ignored) {}
+            }
+        };
         synchronized (lock) {
             if (running) return false;
             mySeq = ++sessionSeq;
             activeSessionSeq = mySeq;
+            tripStartWallMs = System.currentTimeMillis();
             running = true;
             stopRequested = false;
             timedOut = false;
@@ -270,15 +323,9 @@ final class TripSessionHost {
             currentSummary = "";
             if (initialListener != null) this.listener = initialListener;
             this.activeTransport = transport;
+            this.activeCloseTransport = closeThisTransport;
             timeoutMs = this.exchangeTimeoutMs;
         }
-
-        final AtomicBoolean closed = new AtomicBoolean(false);
-        final Runnable closeThisTransport = () -> {
-            if (closed.compareAndSet(false, true)) {
-                try { transport.close(); } catch (RuntimeException ignored) {}
-            }
-        };
 
         Thread watchdog = new Thread(() -> runWatchdog(mySeq, timeoutMs, closeThisTransport),
                 "diamond-trip-watchdog-" + mySeq);
@@ -350,7 +397,7 @@ final class TripSessionHost {
 
     private void runTrip(long mySeq, WriteSessionHost.Transport transport, Runnable closeThisTransport,
                          File tripsDir, String profileKey, String maskedVin) {
-        String message;
+        String message = "Trip recording ended unexpectedly.";
         TripRecorder.TripSummary summary = null;
         File savedFile = null;
         boolean persisted = false;
@@ -360,121 +407,142 @@ final class TripSessionHost {
         synchronized (lock) { timeoutMs = this.exchangeTimeoutMs; }
 
         try {
-            emitStatus(mySeq, "Connecting Bluetooth adapter for trip recording…");
-            armDeadline(mySeq, timeoutMs);
             try {
-                transport.connect();
-            } finally {
-                clearDeadline(mySeq);
-            }
-            linked = true;
-            if (isStopRequested(mySeq)) {
-                message = "Trip cancelled before start.";
-            } else if (isTimedOut(mySeq)) {
-                message = "Trip stopped: communication timeout while connecting.";
-            } else {
-                emitStatus(mySeq, "Waiting for adapter startup…");
-                InputStream in = transport.input();
+                emitStatus(mySeq, "Connecting Bluetooth adapter for trip recording…");
                 armDeadline(mySeq, timeoutMs);
                 try {
-                    transport.settle(in);
+                    transport.connect();
                 } finally {
                     clearDeadline(mySeq);
                 }
-                OutputStream out = transport.output();
-                VehicleCheck check = new VehicleCheck(in, out, text -> {
-                    synchronized (lock) {
-                        if (activeSessionSeq == mySeq) currentSummary = text;
-                    }
-                }, () -> isStopRequested(mySeq));
-                check.setTimedOutCheck(() -> isTimedOut(mySeq));
-                check.setExchangeObserver(new VehicleCheck.ExchangeObserver() {
-                    @Override public void onExchangeStart(String command) {
-                        armDeadline(mySeq, timeoutMs);
-                    }
-                    @Override public void onExchangeEnd(String command) {
+                linked = true;
+                if (isStopRequested(mySeq)) {
+                    message = "Trip cancelled before start.";
+                } else if (isTimedOut(mySeq)) {
+                    message = "Trip stopped: communication timeout while connecting.";
+                } else {
+                    emitStatus(mySeq, "Waiting for adapter startup…");
+                    InputStream in = transport.input();
+                    armDeadline(mySeq, timeoutMs);
+                    try {
+                        transport.settle(in);
+                    } finally {
                         clearDeadline(mySeq);
                     }
-                });
-                check.setTripProfile(profileKey, maskedVin);
-                check.setMonotonicClock(monotonicClock);
-                check.setGpsProvider(this::currentGpsFix);
-                check.setTripListener(state -> {
-                    String line = state.notificationLine();
-                    String sumSnap;
-                    synchronized (lock) {
-                        if (activeSessionSeq != mySeq) return;
-                        currentLiveState = state;
-                        currentStatus = "Trip recording · " + line;
-                        sumSnap = currentSummary;
+                    OutputStream out = transport.output();
+                    VehicleCheck check = new VehicleCheck(in, out, text -> {
+                        synchronized (lock) {
+                            if (activeSessionSeq == mySeq) currentSummary = text;
+                        }
+                    }, () -> isStopRequested(mySeq));
+                    check.setTimedOutCheck(() -> isTimedOut(mySeq));
+                    check.setExchangeObserver(new VehicleCheck.ExchangeObserver() {
+                        @Override public void onExchangeStart(String command) {
+                            armDeadline(mySeq, timeoutMs);
+                        }
+                        @Override public void onExchangeEnd(String command) {
+                            clearDeadline(mySeq);
+                        }
+                    });
+                    check.setTripProfile(profileKey, maskedVin);
+                    check.setMonotonicClock(monotonicClock);
+                    check.setGpsProvider(this::currentGpsFix);
+                    check.setTripListener(state -> {
+                        String line = state.notificationLine();
+                        String sumSnap;
+                        synchronized (lock) {
+                            if (activeSessionSeq != mySeq) return;
+                            currentLiveState = state;
+                            currentStatus = "Trip recording · " + line;
+                            sumSnap = currentSummary;
+                        }
+                        emitProgress(mySeq, state, sumSnap, line);
+                    });
+                    emitStatus(mySeq, "Discovering all supported Mode 01 PIDs…");
+                    message = check.run(VehicleCheck.Mode.TRIP_RECORD);
+                    summary = check.lastTripSummary();
+                }
+            } catch (SecurityException e) {
+                message = "Trip stopped: Bluetooth permission denied or revoked.";
+            } catch (IOException e) {
+                if (isTimedOut(mySeq)) {
+                    message = "Trip stopped: communication timeout (adapter prompt missing).";
+                } else if (isStopRequested(mySeq)) {
+                    message = "Trip stopped by user.";
+                } else {
+                    message = linked ? "Trip ended: Bluetooth connection lost."
+                            : "Could not open Bluetooth connection for trip recording.";
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                message = "Trip recording interrupted.";
+            } catch (RuntimeException e) {
+                message = "Trip stopped: unexpected error (" + e.getClass().getSimpleName() + ").";
+            } finally {
+                clearDeadline(mySeq);
+                closeThisTransport.run();
+            }
+
+            // Persist ONLY after worker finished and announce "Trip saved" ONLY if write succeeded (#97).
+            // Foreground service stays alive (running == true) until save finishes (#127).
+            try {
+                if (summary != null && summary.totalSamples > 0) {
+                    setForegroundState(ForegroundState.SAVING);
+                    emitStatus(mySeq, "Saving trip to Trip Vault…");
+                    savedFile = TripRecorder.saveToDirectory(tripsDir, summary);
+                    if (savedFile != null) {
+                        persisted = true;
+                        summary = summary.withSavedFileName(savedFile.getName());
+                        message = "Trip saved: " + summary.headline() + " (" + summary.stopReason + ")";
+                    } else {
+                        saveFailed = true;
+                        RetainedDiagnostics.shared().setUnsavedTripRecovery(summary);
+                        message = "Trip UNSAVED (vault write failed): " + summary.headline()
+                                + " (" + summary.stopReason + "). Use Export or Retry save now.";
                     }
-                    emitProgress(mySeq, state, sumSnap, line);
-                });
-                emitStatus(mySeq, "Discovering all supported Mode 01 PIDs…");
-                message = check.run(VehicleCheck.Mode.TRIP_RECORD);
-                summary = check.lastTripSummary();
+                } else {
+                    if (isTimedOut(mySeq)) {
+                        message = "Trip stopped: communication timeout (adapter prompt missing). No samples recorded.";
+                    } else if (summary != null) {
+                        message = "Trip finished with 0 samples (" + summary.stopReason + "). Nothing saved.";
+                    }
+                }
+            } catch (RuntimeException e) {
+                if (summary != null && summary.totalSamples > 0) {
+                    saveFailed = true;
+                    RetainedDiagnostics.shared().setUnsavedTripRecovery(summary);
+                    message = "Trip UNSAVED (unexpected save error: " + e.getClass().getSimpleName()
+                            + "). Use Export or Retry save now.";
+                } else {
+                    message = "Trip ended with unexpected error (" + e.getClass().getSimpleName() + ").";
+                }
             }
-        } catch (SecurityException e) {
-            message = "Trip stopped: Bluetooth permission denied or revoked.";
-        } catch (IOException e) {
-            if (isTimedOut(mySeq)) {
-                message = "Trip stopped: communication timeout (adapter prompt missing).";
-            } else if (isStopRequested(mySeq)) {
-                message = "Trip stopped by user.";
-            } else {
-                message = linked ? "Trip ended: Bluetooth connection lost."
-                        : "Could not open Bluetooth connection for trip recording.";
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            message = "Trip recording interrupted.";
         } finally {
-            clearDeadline(mySeq);
-            closeThisTransport.run();
-        }
-
-        // Persist ONLY after worker finished and announce "Trip saved" ONLY if write succeeded (#97).
-        // Foreground service stays alive (running == true) until save finishes (#127).
-        if (summary != null && summary.totalSamples > 0) {
-            setForegroundState(ForegroundState.SAVING);
-            emitStatus(mySeq, "Saving trip to Trip Vault…");
-            savedFile = TripRecorder.saveToDirectory(tripsDir, summary);
-            if (savedFile != null) {
-                persisted = true;
-                summary = summary.withSavedFileName(savedFile.getName());
-                message = "Trip saved: " + summary.headline() + " (" + summary.stopReason + ")";
-            } else {
-                saveFailed = true;
-                RetainedDiagnostics.shared().setUnsavedTripRecovery(summary);
-                message = "Trip UNSAVED (vault write failed): " + summary.headline()
-                        + " (" + summary.stopReason + "). Use Export or Retry save now.";
+            Completion completion = new Completion(message, summary, savedFile, persisted, saveFailed);
+            Listener l;
+            ServiceBridge sb;
+            synchronized (lock) {
+                running = false;
+                tripStartWallMs = 0L;
+                exchangeActive = false;
+                activeTransport = null;
+                activeCloseTransport = null;
+                latestGps = null; // Reset fix at trip boundary (#104).
+                currentStatus = message;
+                l = listener;
+                sb = serviceBridge;
+                if (l == null) {
+                    deferredCompletion = completion;
+                }
+                lock.notifyAll();
             }
-        } else {
-            if (isTimedOut(mySeq)) {
-                message = "Trip stopped: communication timeout (adapter prompt missing). No samples recorded.";
-            } else if (summary != null) {
-                message = "Trip finished with 0 samples (" + summary.stopReason + "). Nothing saved.";
+            if (sb != null) {
+                try { sb.onTripEnded(); } catch (RuntimeException ignored) {}
+            }
+            if (l != null) {
+                try { l.onTripCompleted(completion); } catch (RuntimeException ignored) {}
             }
         }
-
-        Completion completion = new Completion(message, summary, savedFile, persisted, saveFailed);
-        Listener l;
-        ServiceBridge sb;
-        synchronized (lock) {
-            running = false;
-            exchangeActive = false;
-            activeTransport = null;
-            latestGps = null; // Reset fix at trip boundary (#104).
-            currentStatus = message;
-            l = listener;
-            sb = serviceBridge;
-            if (l == null) {
-                deferredCompletion = completion;
-            }
-            lock.notifyAll();
-        }
-        if (sb != null) sb.onTripEnded();
-        if (l != null) l.onTripCompleted(completion);
     }
 
     private void emitStatus(long mySeq, String text) {

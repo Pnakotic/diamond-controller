@@ -127,6 +127,7 @@ final class TripMapView extends View {
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
             }
         });
+        scaleDetector.setQuickScaleEnabled(false);
 
         gestureDetector = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) {

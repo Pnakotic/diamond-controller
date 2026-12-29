@@ -38,11 +38,20 @@ final class TripVaultUi {
         boolean isAlive();
     }
 
+    interface DialogTracker {
+        void onDialogShown(AlertDialog dialog);
+    }
+
     private TripVaultUi() {}
 
     static void showNotesTagsDialog(Context ctx, UiTheme theme, TripRecorder.TripSummary trip,
                                     NotesSaveCallback onSave) {
-        if (ctx == null || theme == null || trip == null || onSave == null) return;
+        showNotesTagsDialog(ctx, theme, trip, onSave, null);
+    }
+
+    static AlertDialog showNotesTagsDialog(Context ctx, UiTheme theme, TripRecorder.TripSummary trip,
+                                           NotesSaveCallback onSave, DialogTracker tracker) {
+        if (ctx == null || theme == null || trip == null || onSave == null) return null;
         LinearLayout body = new LinearLayout(ctx);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(ctx, 18), dp(ctx, 12), dp(ctx, 18), dp(ctx, 8));
@@ -81,7 +90,7 @@ final class TripVaultUi {
         noteInput.setHintTextColor(theme.textSecondary);
         body.addView(noteInput);
 
-        new AlertDialog.Builder(ctx, theme.dialogTheme())
+        AlertDialog dlg = new AlertDialog.Builder(ctx, theme.dialogTheme())
                 .setTitle("Trip Notes & Tags")
                 .setView(body)
                 .setNegativeButton("Cancel", null)
@@ -91,10 +100,17 @@ final class TripVaultUi {
                     onSave.onSave(newNotes, newTags);
                 })
                 .show();
+        if (tracker != null) tracker.onDialogShown(dlg);
+        return dlg;
     }
 
     static void showTrendsDialog(Context ctx, UiTheme theme, File tripsDir,
                                  UiGuard guard, ExportMarkdownCallback onExportMd) {
+        showTrendsDialog(ctx, theme, tripsDir, guard, onExportMd, null);
+    }
+
+    static void showTrendsDialog(Context ctx, UiTheme theme, File tripsDir,
+                                 UiGuard guard, ExportMarkdownCallback onExportMd, DialogTracker tracker) {
         if (ctx == null || theme == null || tripsDir == null) return;
         Handler ui = new Handler(Looper.getMainLooper());
         new Thread(() -> {
@@ -103,7 +119,7 @@ final class TripVaultUi {
             TripTrends.Report initial = TripTrends.analyze(allSummaries, "", "");
             ui.post(() -> {
                 if (guard != null && !guard.isAlive()) return;
-                presentTrendsDialog(ctx, theme, allSummaries, initial, guard, onExportMd);
+                presentTrendsDialog(ctx, theme, allSummaries, initial, guard, onExportMd, tracker);
             });
         }, "trip-trends-load").start();
     }
@@ -112,7 +128,8 @@ final class TripVaultUi {
                                             List<TripRecorder.TripSummary> allSummaries,
                                             TripTrends.Report initial,
                                             UiGuard guard,
-                                            ExportMarkdownCallback onExportMd) {
+                                            ExportMarkdownCallback onExportMd,
+                                            DialogTracker tracker) {
         if (guard != null && !guard.isAlive()) return;
         ScrollView scroll = new ScrollView(ctx);
         LinearLayout root = new LinearLayout(ctx);
@@ -188,7 +205,8 @@ final class TripVaultUi {
                 }
             });
         }
-        b.show();
+        AlertDialog dlg = b.show();
+        if (tracker != null) tracker.onDialogShown(dlg);
     }
 
     private static void renderTrendsContent(Context ctx, UiTheme theme, LinearLayout box, TripTrends.Report r) {
@@ -224,10 +242,15 @@ final class TripVaultUi {
         if (r.totalElevationGainM > 0.5) {
             details.append(String.format(Locale.ROOT, " · Climb +%.0f m", r.totalElevationGainM));
         }
-        if (r.overallFuelL100Km > 0.1) {
-            details.append(String.format(Locale.ROOT, "\nFuel: %.1f L/100 km avg%s (Best %.1f · Worst %.1f · %.1f L total)",
+        if (r.hasFuelEconomy) {
+            details.append(String.format(Locale.ROOT, "\nFuel: %.1f L/100 km avg%s (%.1f/%.1f km measured · %.1f L total",
                     r.overallFuelL100Km, r.fuelAggregateEstimated ? " [est.]" : "",
-                    r.bestFuelL100Km, r.worstFuelL100Km, r.totalFuelLiters));
+                    r.fuelCoveredDistanceKm, r.totalDistanceKm, r.totalFuelLiters));
+            if (r.fuelSeries.length > 0) {
+                details.append(String.format(Locale.ROOT, " · Best %.1f · Worst %.1f",
+                        r.bestFuelL100Km, r.worstFuelL100Km));
+            }
+            details.append(")");
         }
         if (r.excludedPartialCount > 0) {
             details.append("\nExcluded ").append(r.excludedPartialCount)
@@ -268,36 +291,47 @@ final class TripVaultUi {
         LinearLayout dpfCard = new LinearLayout(ctx);
         dpfCard.setOrientation(LinearLayout.VERTICAL);
         dpfCard.setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10));
+        boolean highlightDpf = r.dpfRegenCount > 0 || (!r.dpfIntervalsAmbiguous && r.vehicleDpfRegenCount > 0);
         dpfCard.setBackground(theme.borderedPanel(
-                r.dpfRegenCount > 0 ? theme.amberBg : theme.surface,
-                r.dpfRegenCount > 0 ? theme.amberText : theme.border, dp(ctx, 10), dp(ctx, 1)));
+                highlightDpf ? theme.amberBg : theme.surface,
+                highlightDpf ? theme.amberText : theme.border, dp(ctx, 10), dp(ctx, 1)));
 
         TextView dt = new TextView(ctx);
         dt.setText("Diesel DPF High-Temp Candidate Analytics (>= 550 °C)");
         dt.setTextSize(13);
         dt.setTypeface(Typeface.DEFAULT_BOLD);
-        dt.setTextColor(r.dpfRegenCount > 0 ? theme.amberText : theme.textPrimary);
+        dt.setTextColor(highlightDpf ? theme.amberText : theme.textPrimary);
         dpfCard.addView(dt);
 
         StringBuilder dpfTxt = new StringBuilder();
-        if (r.dpfTripsMonitored == 0) {
+        if (r.dpfTripsMonitored == 0 && r.vehicleDpfRegenCount == 0) {
             dpfTxt.append("No diesel trips with Catalyst / DPF temperature recorded in matching trips.");
         } else {
-            dpfTxt.append(String.format(Locale.ROOT,
-                    "Diesel trips monitored: %d · Peak DPF temp: %.0f °C\nQualifying candidate trips: %d",
-                    r.dpfTripsMonitored, r.peakDpfTempC, r.dpfRegenCount));
-            if (r.dpfExcursionTotal > r.dpfRegenCount) {
-                dpfTxt.append(" (").append(r.dpfExcursionTotal).append(" separate excursions)");
+            if (r.dpfTripsMonitored > 0) {
+                dpfTxt.append(String.format(Locale.ROOT,
+                        "Diesel trips monitored: %d · Peak DPF temp: %.0f °C\nQualifying candidate trips: %d",
+                        r.dpfTripsMonitored, r.peakDpfTempC, r.dpfRegenCount));
+                if (r.dpfExcursionTotal > r.dpfRegenCount) {
+                    dpfTxt.append(" (").append(r.dpfExcursionTotal).append(" separate excursions)");
+                }
             }
             if (r.dpfIntervalsAmbiguous) {
-                dpfTxt.append("\nDistance intervals omitted across multiple vehicles — filter to one vehicle.");
-            } else {
-                if (r.dpfRegenCount >= 2 && r.avgKmBetweenRegens > 0.1) {
-                    dpfTxt.append(String.format(Locale.ROOT, "\nAvg interval (full vehicle km): %.1f km", r.avgKmBetweenRegens));
+                if (dpfTxt.length() > 0) dpfTxt.append('\n');
+                if (r.dpfIntervalsUnassigned) {
+                    dpfTxt.append("Distance intervals omitted for unassigned \"OBD Vehicle\" — assign a vehicle profile when starting a trip to enable per-vehicle mileage.");
+                } else {
+                    dpfTxt.append("Distance intervals omitted across multiple vehicles — filter to one vehicle.");
                 }
-                if (r.dpfRegenCount >= 1) {
-                    dpfTxt.append(String.format(Locale.ROOT, "\nDistance since last qualifying trip: %.1f km (ended: %s)",
-                            r.kmSinceLastRegen, r.lastRegenIso));
+            } else {
+                String scopeLbl = r.tagFilter.isEmpty() ? "full vehicle km" : "full vehicle km across all tags";
+                if (r.vehicleDpfRegenCount >= 2 && r.avgKmBetweenRegens > 0.1) {
+                    if (dpfTxt.length() > 0) dpfTxt.append('\n');
+                    dpfTxt.append(String.format(Locale.ROOT, "Avg interval (%s): %.1f km", scopeLbl, r.avgKmBetweenRegens));
+                }
+                if (r.vehicleDpfRegenCount >= 1 && !r.lastRegenIso.isEmpty()) {
+                    if (dpfTxt.length() > 0) dpfTxt.append('\n');
+                    dpfTxt.append(String.format(Locale.ROOT, "Distance since last qualifying trip (%s): %.1f km (ended: %s)",
+                            scopeLbl, r.kmSinceLastRegen, r.lastRegenIso));
                 }
             }
         }
