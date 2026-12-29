@@ -51,6 +51,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_SAVE_VAULT_ZIP = 15;
     private static final int REQ_IMPORT_VAULT_ZIP = 16;
     private static final int REQ_SAVE_TRENDS_MD = 17;
+    private static final int REQ_SAVE_TRIP_BUNDLE_ZIP = 18;
     private static final int REQ_TRIP_PERMS = 102;
     private static final int TAB_SUMMARY = 0, TAB_CUSTOM = 1, TAB_VARIANT = 2;
 
@@ -809,6 +810,7 @@ public final class MainActivity extends Activity {
         RetainedDiagnostics.clearPendingGpx(getCacheDir());
         RetainedDiagnostics.clearPendingText(getCacheDir());
         RetainedDiagnostics.clearPendingZip(getCacheDir());
+        RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
     }
 
     private boolean canPresentDialog() {
@@ -1239,11 +1241,22 @@ public final class MainActivity extends Activity {
             banner.addView(twoColRow(retrySaveBtn, discardBtn, 10));
         }
 
-        Button exportTripBtn = makeButton(
-                "Export Trip Report (Interactive HTML / PDF / MD / CSV / GPX)…",
-                theme.accent, theme.accentText, v -> showTripExportPicker(trip));
+        Button downloadAllBtn = makeButton(
+                trip.hasGpsTrack()
+                        ? "Download All 5 Report Files (.zip)"
+                        : "Download All 4 Report Files (.zip)",
+                theme.accent, theme.accentText, v -> exportTripBundleZip(trip));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.topMargin = dp(unsaved ? 6 : 10);
+        banner.addView(downloadAllBtn, dlp);
+
+        Button exportTripBtn = makeOutlinedButton(
+                "Export Single Format (HTML / PDF / MD / CSV / GPX)…",
+                theme.surface, theme.border, theme.textPrimary, v -> showTripExportPicker(trip));
+        exportTripBtn.setTextSize(13);
+        exportTripBtn.setMinHeight(dp(40));
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
-        elp.topMargin = dp(unsaved ? 6 : 10);
+        elp.topMargin = dp(6);
         banner.addView(exportTripBtn, elp);
 
         Button vaultBtn = makeOutlinedButton(
@@ -3814,6 +3827,12 @@ public final class MainActivity extends Activity {
         if (trip == null || !canPresentDialog() || isSessionActive()) return;
         final List<String> options = new ArrayList<>();
         final List<Runnable> actions = new ArrayList<>();
+        if (trip.hasGpsTrack()) {
+            options.add("All 5 Files Archive (.zip) — HTML, PDF, MD, CSV & GPX in one download");
+        } else {
+            options.add("All 4 Files Archive (.zip) — HTML, PDF, MD & CSV in one download");
+        }
+        actions.add(() -> exportTripBundleZip(trip));
         options.add("Interactive HTML5 Trip Report (.html) — map, heatmaps, charts & scrubber");
         actions.add(() -> exportTripHtml(trip));
         if (tripRoadMapEnabled && trip.hasGpsTrack()) {
@@ -3840,6 +3859,50 @@ public final class MainActivity extends Activity {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private void exportTripBundleZip(TripRecorder.TripSummary trip) {
+        if (trip == null || !canPresentDialog() || isSessionActive()) return;
+        final int opToken = ++libraryScanToken;
+        final boolean useRoadMap = tripRoadMapEnabled && trip.hasGpsTrack();
+        final int expectedFiles = trip.hasGpsTrack() ? 5 : 4;
+        setStatusText(useRoadMap
+                ? "Packaging all " + expectedFiles + " trip report files (.zip) with road map…"
+                : "Packaging all " + expectedFiles + " trip report files (.zip)…");
+        final Context appCtx = getApplicationContext();
+        final File bundleCache = RetainedDiagnostics.pendingTripBundleZipFile(getCacheDir());
+        new Thread(() -> {
+            try {
+                PdfReportWriter.MapBackgroundImage bgMap = useRoadMap
+                        ? OsmTileCache.buildPdfMapImage(appCtx, trip, true) : null;
+                TripReport.BundleResult res = TripReport.writeBundleZip(trip, bgMap, bundleCache);
+                ui.post(() -> {
+                    if (opToken != libraryScanToken || !canPresentDialog() || isSessionActive()) {
+                        RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+                        return;
+                    }
+                    String fileName = TripReport.suggestedBundleZipName(trip);
+                    pendingBytes = null;
+                    pendingExportOriginal = false;
+                    pendingExportReq = REQ_SAVE_TRIP_BUNDLE_ZIP;
+                    pendingExportFileName = fileName;
+                    String sizeLabel = res.zipBytes >= 1024L * 1024L
+                            ? String.format(Locale.ROOT, "%.1f MB", res.zipBytes / (1024.0 * 1024.0))
+                            : String.format(Locale.ROOT, "%.0f KB", Math.max(1.0, res.zipBytes / 1024.0));
+                    setStatusText("Ready (" + res.fileCount + " files · " + sizeLabel
+                            + ") — choose where to save " + fileName + "…");
+                    createDocument(REQ_SAVE_TRIP_BUNDLE_ZIP, "application/zip", fileName);
+                });
+            } catch (IOException e) {
+                RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+                ui.post(() -> {
+                    if (opToken != libraryScanToken || isFinishing() || isDestroyed()) return;
+                    setStatusText("Failed to package trip report archive.");
+                    Toast.makeText(this, "Could not package trip report archive: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "trip-report-bundle-zip").start();
     }
 
     private void exportTripHtml(TripRecorder.TripSummary trip) {
@@ -4034,6 +4097,7 @@ public final class MainActivity extends Activity {
             if (reqCode == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
             if (reqCode == REQ_SAVE_ENHANCED_TXT) RetainedDiagnostics.clearPendingText(getCacheDir());
             if (reqCode == REQ_SAVE_VAULT_ZIP) RetainedDiagnostics.clearPendingZip(getCacheDir());
+            if (reqCode == REQ_SAVE_TRIP_BUNDLE_ZIP) RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
             Toast.makeText(this, "No file picker available. Use Copy results.", Toast.LENGTH_LONG).show();
         }
     }
@@ -4097,6 +4161,7 @@ public final class MainActivity extends Activity {
             if (request == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
             if (request == REQ_SAVE_ENHANCED_TXT) RetainedDiagnostics.clearPendingText(getCacheDir());
             if (request == REQ_SAVE_VAULT_ZIP) RetainedDiagnostics.clearPendingZip(getCacheDir());
+            if (request == REQ_SAVE_TRIP_BUNDLE_ZIP) RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
             return;
         }
         boolean isSaveReq = request == REQ_SAVE_REPORT || request == REQ_SAVE_KON
@@ -4104,8 +4169,10 @@ public final class MainActivity extends Activity {
                 || request == REQ_SAVE_CSV || request == REQ_SAVE_HTML
                 || request == REQ_SAVE_PDF || request == REQ_SAVE_MD
                 || request == REQ_SAVE_TRENDS_MD || request == REQ_SAVE_GPX
-                || request == REQ_SAVE_ENHANCED_TXT || request == REQ_SAVE_VAULT_ZIP;
-        if (isSaveReq && request != REQ_SAVE_VAULT_ZIP && exportData == null) {
+                || request == REQ_SAVE_ENHANCED_TXT || request == REQ_SAVE_VAULT_ZIP
+                || request == REQ_SAVE_TRIP_BUNDLE_ZIP;
+        boolean isStreamedZip = request == REQ_SAVE_VAULT_ZIP || request == REQ_SAVE_TRIP_BUNDLE_ZIP;
+        if (isSaveReq && !isStreamedZip && exportData == null) {
             exportData = rebuildExportBytes(request, wasOriginal);
             if (exportData == null) {
                 Toast.makeText(this, "Could not save file: session data expired. Please retry.", Toast.LENGTH_LONG).show();
@@ -4121,11 +4188,13 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 if (isSaveReq) {
-                    if (request == REQ_SAVE_VAULT_ZIP) {
+                    if (isStreamedZip) {
                         // Stream directly from cache file to SAF OutputStream off the UI thread (#163).
-                        File zipCache = RetainedDiagnostics.pendingZipFile(getCacheDir());
+                        File zipCache = (request == REQ_SAVE_TRIP_BUNDLE_ZIP)
+                                ? RetainedDiagnostics.pendingTripBundleZipFile(getCacheDir())
+                                : RetainedDiagnostics.pendingZipFile(getCacheDir());
                         if (zipCache == null || !zipCache.isFile() || zipCache.length() == 0) {
-                            notifyUser("Could not save backup: archive expired. Please retry.");
+                            notifyUser("Could not save archive: session file expired. Please retry.");
                             return;
                         }
                         try (InputStream zin = new FileInputStream(zipCache);
@@ -4138,8 +4207,14 @@ public final class MainActivity extends Activity {
                             }
                             out.flush();
                         }
-                        RetainedDiagnostics.clearPendingZip(getCacheDir());
-                        notifyUser("Trip Vault backup (.zip) saved");
+                        if (request == REQ_SAVE_TRIP_BUNDLE_ZIP) {
+                            RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+                            ui.post(() -> setStatusText("Saved compressed Trip Report archive (.zip)."));
+                            notifyUser("Trip Report archive (.zip) saved");
+                        } else {
+                            RetainedDiagnostics.clearPendingZip(getCacheDir());
+                            notifyUser("Trip Vault backup (.zip) saved");
+                        }
                         return;
                     }
                     try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
@@ -4301,6 +4376,7 @@ public final class MainActivity extends Activity {
                 else if (request == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
                 else if (request == REQ_SAVE_ENHANCED_TXT) RetainedDiagnostics.clearPendingText(getCacheDir());
                 else if (request == REQ_SAVE_VAULT_ZIP) RetainedDiagnostics.clearPendingZip(getCacheDir());
+                else if (request == REQ_SAVE_TRIP_BUNDLE_ZIP) RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
             }
         }, "report-file").start();
     }
@@ -4853,7 +4929,8 @@ public final class MainActivity extends Activity {
         if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
         String[] opts = new String[]{
                 "Open Trip Report (Map, Heatmap & Analytics)",
-                "Export Trip Report (HTML / PDF / MD / CSV / GPX)…",
+                "Download All Report Files (.zip)",
+                "Export Single Format (HTML / PDF / MD / CSV / GPX)…",
                 "Edit notes / tags…",
                 "Delete saved trip"
         };
@@ -4861,8 +4938,9 @@ public final class MainActivity extends Activity {
                 .setTitle(entry.startedIso + (entry.truncated ? " [PARTIAL]" : ""))
                 .setItems(opts, (d, which) -> {
                     if (scanToken != libraryScanToken || isSessionActive()) return;
-                    if (which == 0 || which == 1) {
-                        final boolean exportAfter = (which == 1);
+                    if (which == 0 || which == 1 || which == 2) {
+                        final boolean bundleAfter = (which == 1);
+                        final boolean exportAfter = (which == 2);
                         setStatusText("Loading trip " + entry.fileName + "…");
                         new Thread(() -> {
                             TripRecorder.TripSummary loaded = TripRecorder.loadFromFile(entry.file);
@@ -4886,10 +4964,11 @@ public final class MainActivity extends Activity {
                                 activeTab = TAB_SUMMARY;
                                 setStatusText((loaded.truncated ? "Loaded partial trip · " : "Loaded trip · ") + loaded.headline());
                                 renderReportView();
-                                if (exportAfter) showTripExportPicker(loaded);
+                                if (bundleAfter) exportTripBundleZip(loaded);
+                                else if (exportAfter) showTripExportPicker(loaded);
                             });
                         }, "trip-vault-load").start();
-                    } else if (which == 2) {
+                    } else if (which == 3) {
                         new Thread(() -> {
                             TripRecorder.TripSummary loaded = TripRecorder.loadFromFile(entry.file);
                             ui.post(() -> {
@@ -4901,7 +4980,7 @@ public final class MainActivity extends Activity {
                                 openEditTripNotes(loaded);
                             });
                         }, "trip-notes-load").start();
-                    } else if (which == 3) {
+                    } else if (which == 4) {
                         dialog()
                                 .setTitle("Delete saved trip?")
                                 .setMessage("Permanently remove " + entry.fileName + " (" + entry.headline + ") from the Trip Vault?")
@@ -5373,6 +5452,7 @@ public final class MainActivity extends Activity {
             RetainedDiagnostics.clearPendingGpx(getCacheDir());
             RetainedDiagnostics.clearPendingText(getCacheDir());
             RetainedDiagnostics.clearPendingZip(getCacheDir());
+            RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
         }
         super.onDestroy();
     }

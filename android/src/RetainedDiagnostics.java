@@ -27,6 +27,7 @@ final class RetainedDiagnostics {
     static final String PENDING_TXT_FILE = "pending_diag_export.txt";
     static final String PENDING_TRENDS_MD_FILE = "pending_trip_trends.md";
     static final String PENDING_ZIP_FILE = "pending_vault_backup.zip";
+    static final String PENDING_TRIP_BUNDLE_ZIP_FILE = "pending_trip_bundle.zip";
     private static final String CACHE_MAGIC = "DC_CACHE_V1:";
 
     static final class Snapshot {
@@ -340,6 +341,18 @@ final class RetainedDiagnostics {
     }
     static void clearPendingZip(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_ZIP_FILE);
+    }
+
+    /**
+     * Returns the cache file path used to stream single-trip report bundles (.zip) directly to/from
+     * disk off the UI thread, isolated from the multi-trip vault backup archive.
+     */
+    static File pendingTripBundleZipFile(File cacheDir) {
+        if (cacheDir == null) return null;
+        return new File(cacheDir, PENDING_TRIP_BUNDLE_ZIP_FILE);
+    }
+    static void clearPendingTripBundleZip(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_TRIP_BUNDLE_ZIP_FILE);
     }
 
     /**

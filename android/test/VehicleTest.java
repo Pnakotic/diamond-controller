@@ -3105,7 +3105,7 @@ public final class VehicleTest {
         }
 
         // 28h. #93: Shared APP_VERSION constant matches InspectionReport output
-        assert InspectionReport.APP_VERSION.equals("1.5.0")
+        assert InspectionReport.APP_VERSION.equals("1.5.1")
                 && inspRep.appVersion.equals(InspectionReport.APP_VERSION);
 
         // 28i. #94: PDF and Markdown never label missing sensors or active warnings (11.9V, MIL ON) as OK
@@ -3560,7 +3560,8 @@ public final class VehicleTest {
         runV141AuditTests(t0);
         runV150FeatureTests(t0);
         runV150AuditTests(t0);
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), v1.4.1 calibrations, map & audit (#125-#150), and v1.5.0 features + audit (#151-#171) checks passed");
+        runV151TripBundleTests(t0);
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), v1.4.1 calibrations, map & audit (#125-#150), v1.5.0 features + audit (#151-#171), and v1.5.1 Trip Report ZIP bundle checks passed");
     }
 
     // ========================================================================================================
@@ -6509,6 +6510,108 @@ public final class VehicleTest {
                 ch, Collections.<TripRecorder.AlertEvent>emptyList(), 0,
                 Collections.<TripRecorder.Sample>emptyList(), "", false, truncated, "", tags,
                 pairedFuelL, pairedDistKm, dpfExcursionCount);
+    }
+
+    // ========================================================================================================
+    // Section 35: v1.5.1 Trip Report Compressed All-Files Bundle (.zip)
+    // ========================================================================================================
+    private static void runV151TripBundleTests(long t0) throws Exception {
+        File tmpDir = java.nio.file.Files.createTempDirectory("dc-v151-bundle").toFile();
+        try {
+            // 35a. GPS trip -> compressed ZIP containing all 5 files (.html, .pdf, .md, .csv, .gpx)
+            TripRecorder trGps = new TripRecorder(t0, t0, "2026-12-29 08:00:00 +0000", "1.5.1");
+            trGps.setMetadata("ELM327 v1.5", "ETACS 8637A644", "JMBXNGA2WCZ000001", "01 05 0C 0D 3C 5E",
+                    TripRecorder.FuelType.DIESEL, true);
+            for (int i = 0; i < 6; i++) {
+                long ts = t0 + i * 5_000L;
+                trGps.record(ts, ts, "2026-12-29 08:00:00 +0000", Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "68 km/h", "Driving", false),
+                        new VehicleCheck.TelemetryItem("Engine speed", "1850 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine fuel rate", "4.2 L/h", "Fuel", false),
+                        new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "580.0 °C", "Exhaust", false)
+                ), new TripRecorder.GpsFix(ts, 59.3293 + i * 0.002, 18.0686 + i * 0.001,
+                        24.0 + i, true, 68.0, true, 0f, false, 4f, true, "gps"));
+            }
+            TripRecorder.TripSummary gpsTrip = trGps.buildSummary("Stopped by user",
+                    t0 + 25_000L, t0 + 25_000L, "2026-12-29 08:00:25 +0000")
+                    .withNotesAndTags("Morning drive\nDPF regen active", "commute, dpf-regen");
+
+            File bundleZip = new File(tmpDir, TripReport.suggestedBundleZipName(gpsTrip));
+            TripReport.BundleResult res5 = TripReport.writeBundleZip(gpsTrip, null, bundleZip);
+            assert res5.fileCount == 5 && res5.entryNames.size() == 5 && res5.zipBytes == bundleZip.length()
+                    : "Expected 5 files in GPS trip bundle, got " + res5.fileCount;
+            assert bundleZip.getName().endsWith(".zip") && !bundleZip.getName().contains("/")
+                    : "Invalid bundle zip filename: " + bundleZip.getName();
+
+            Map<String, byte[]> extracted = new LinkedHashMap<>();
+            long totalUncompressed = 0L;
+            try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new FileInputStream(bundleZip))) {
+                java.util.zip.ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    String name = ze.getName();
+                    assert !name.contains("/") && !name.contains("\\") && !name.contains("..")
+                            : "Bundle entry must be a flat safe filename: " + name;
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = zis.read(buf)) != -1) baos.write(buf, 0, n);
+                    byte[] data = baos.toByteArray();
+                    extracted.put(name, data);
+                    totalUncompressed += data.length;
+                    zis.closeEntry();
+                }
+            }
+            assert extracted.size() == 5 : "Expected 5 extracted ZIP entries, got " + extracted.size();
+            assert res5.zipBytes < totalUncompressed
+                    : "Bundle ZIP should compress report files (" + res5.zipBytes + " vs " + totalUncompressed + ")";
+
+            byte[] expHtml = TripReport.htmlBytes(gpsTrip);
+            byte[] expPdf = TripReport.pdfBytes(gpsTrip);
+            byte[] expMd = TripReport.markdownBytes(gpsTrip);
+            byte[] expCsv = TripReport.csvBytes(gpsTrip);
+            byte[] expGpx = TripReport.gpxBytes(gpsTrip);
+            assert Arrays.equals(expHtml, extracted.get(gpsTrip.suggestedFileName(".html"))) : "HTML entry mismatch";
+            assert Arrays.equals(expPdf, extracted.get(gpsTrip.suggestedFileName(".pdf"))) : "PDF entry mismatch";
+            assert Arrays.equals(expMd, extracted.get(gpsTrip.suggestedFileName(".md"))) : "Markdown entry mismatch";
+            assert Arrays.equals(expCsv, extracted.get(gpsTrip.suggestedFileName(".csv"))) : "CSV entry mismatch";
+            assert Arrays.equals(expGpx, extracted.get(gpsTrip.suggestedFileName(".gpx"))) : "GPX entry mismatch";
+            assertValidPdf(extracted.get(gpsTrip.suggestedFileName(".pdf")), 1);
+
+            for (Map.Entry<String, byte[]> e : extracted.entrySet()) {
+                String s = new String(e.getValue(), StandardCharsets.ISO_8859_1);
+                assert !s.contains("JMBXNGA2WCZ000001") : "Raw VIN leaked in bundle entry " + e.getKey();
+            }
+
+            // 35b. OBD-only trip (no GPS track) -> compressed ZIP with 4 files (.html, .pdf, .md, .csv) and no empty .gpx
+            TripRecorder trNoGps = new TripRecorder(t0, t0, "2026-12-29 09:00:00 +0000", "1.5.1");
+            trNoGps.setMetadata("ELM327 v1.5", "ETACS 8637A644", "JMBXNGA2WCZ000001", "01 05 0C 0D",
+                    TripRecorder.FuelType.DIESEL, false);
+            trNoGps.record(t0, t0, "2026-12-29 09:00:00 +0000", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "Driving", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", "1600 rpm", "Engine", false)
+            ), null);
+            TripRecorder.TripSummary noGpsTrip = trNoGps.buildSummary("Stopped by user",
+                    t0 + 10_000L, t0 + 10_000L, "2026-12-29 09:00:10 +0000");
+            File bundle4Zip = new File(tmpDir, "no_gps_bundle.zip");
+            TripReport.BundleResult res4 = TripReport.writeBundleZip(noGpsTrip, null, bundle4Zip);
+            assert res4.fileCount == 4 && res4.entryNames.size() == 4
+                    : "OBD-only trip without GPS track should package 4 files, got " + res4.fileCount;
+            assert !res4.entryNames.contains(noGpsTrip.suggestedFileName(".gpx"))
+                    : "OBD-only trip bundle should not include empty .gpx";
+
+            // 35c. Cache isolation between Trip Vault ZIP and Trip Report Bundle ZIP
+            File vaultCache = RetainedDiagnostics.pendingZipFile(tmpDir);
+            File bundleCache = RetainedDiagnostics.pendingTripBundleZipFile(tmpDir);
+            assert !vaultCache.getName().equals(bundleCache.getName()) : "Bundle & Vault ZIP cache files must be distinct";
+            java.nio.file.Files.write(vaultCache.toPath(), new byte[]{1, 2, 3});
+            TripReport.writeBundleZip(gpsTrip, null, bundleCache);
+            assert vaultCache.isFile() && bundleCache.isFile();
+            RetainedDiagnostics.clearPendingTripBundleZip(tmpDir);
+            assert !bundleCache.exists() && vaultCache.isFile()
+                    : "Clearing trip bundle cache must not remove vault backup cache";
+        } finally {
+            deleteRec(tmpDir);
+        }
     }
 
     private static String singleFrameFor(String rxId, String payload) {

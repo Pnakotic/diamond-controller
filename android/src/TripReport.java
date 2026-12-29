@@ -1,8 +1,17 @@
 package app.asx.adaptercheck;
 
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.zip.Deflater;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Pure-JVM multi-format Trip Report generator for TripRecorder.TripSummary.
@@ -15,8 +24,23 @@ import java.util.*;
  *  3. Markdown Trip Report (.md) — strictly escaped GFM summary, breakdown, alerts & all-sensor table.
  *  4. Merged OBD + GPS CSV (.csv) — RFC-4180 escaped full telemetry + GPS coordinates.
  *  5. Standard GPX 1.1 Track (.gpx) — XML track with elevation, UTC timestamps & OBD telemetry extensions.
+ *  6. All-in-one compressed Trip Report Bundle (.zip) — packages all applicable report files in one action.
  */
 final class TripReport {
+    static final class BundleResult {
+        final int fileCount;
+        final long zipBytes;
+        final List<String> entryNames;
+
+        BundleResult(int fileCount, long zipBytes, List<String> entryNames) {
+            this.fileCount = fileCount;
+            this.zipBytes = zipBytes;
+            this.entryNames = entryNames == null
+                    ? Collections.<String>emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(entryNames));
+        }
+    }
+
     private static final String[] SPEED_ZONE_LABELS = {
             "Idle (< 1 km/h)", "City (1–50 km/h)", "Rural (50–90 km/h)", "Highway (90+ km/h)"
     };
@@ -54,6 +78,95 @@ final class TripReport {
 
     static byte[] gpxBytes(TripRecorder.TripSummary trip) {
         return formatGpx(trip).getBytes(StandardCharsets.UTF_8);
+    }
+
+    static String suggestedBundleZipName(TripRecorder.TripSummary trip) {
+        if (trip == null) return "Diamond-Trip-Report.zip";
+        return trip.suggestedFileName(".zip");
+    }
+
+    static byte[] bundleZipBytes(TripRecorder.TripSummary trip) throws IOException {
+        return bundleZipBytes(trip, null);
+    }
+
+    static byte[] bundleZipBytes(TripRecorder.TripSummary trip,
+                                 PdfReportWriter.MapBackgroundImage bgMap) throws IOException {
+        if (trip == null) throw new IOException("No trip report available.");
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(32768);
+        writeBundleZipToStream(trip, bgMap, baos);
+        return baos.toByteArray();
+    }
+
+    /**
+     * Atomically writes a compressed ZIP bundle containing all applicable formats of a single trip
+     * report (.html, .pdf, .md, .csv, and .gpx when GPS track exists) directly to disk so Android
+     * can stream it to SAF off the UI thread without duplicating the archive in heap.
+     */
+    static BundleResult writeBundleZip(TripRecorder.TripSummary trip,
+                                       PdfReportWriter.MapBackgroundImage bgMap,
+                                       File destFile) throws IOException {
+        if (trip == null || destFile == null) {
+            throw new IOException("Trip report or destination file missing.");
+        }
+        File parent = destFile.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new IOException("Could not create cache directory.");
+        }
+        if (destFile.exists()) destFile.delete();
+        File tmp = new File(parent, "." + destFile.getName() + "." + System.nanoTime() + ".tmp");
+        List<String> entries;
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp);
+                 BufferedOutputStream bos = new BufferedOutputStream(fos, 8192)) {
+                entries = writeBundleZipToStream(trip, bgMap, bos);
+                bos.flush();
+            }
+            if (!tmp.renameTo(destFile)) {
+                tmp.delete();
+                throw new IOException("Could not finalize trip report archive.");
+            }
+            return new BundleResult(entries.size(), destFile.length(), entries);
+        } catch (IOException | RuntimeException e) {
+            if (tmp.exists()) tmp.delete();
+            if (destFile.exists()) destFile.delete();
+            throw (e instanceof IOException) ? (IOException) e : new IOException(e.getMessage(), e);
+        }
+    }
+
+    private static List<String> writeBundleZipToStream(TripRecorder.TripSummary trip,
+                                                       PdfReportWriter.MapBackgroundImage bgMap,
+                                                       OutputStream out) throws IOException {
+        long entryTimeMs = TripRecorder.parseIsoEpochMs(trip.endedIso);
+        if (entryTimeMs <= 0L) entryTimeMs = TripRecorder.parseIsoEpochMs(trip.startedIso);
+        if (entryTimeMs <= 0L) entryTimeMs = System.currentTimeMillis();
+
+        List<String> names = new ArrayList<>(5);
+        ZipOutputStream zos = new ZipOutputStream(out);
+        zos.setLevel(Deflater.DEFAULT_COMPRESSION);
+        try {
+            addBundleEntry(zos, trip.suggestedFileName(".html"), htmlBytes(trip), entryTimeMs, names);
+            addBundleEntry(zos, trip.suggestedFileName(".pdf"), pdfBytes(trip, bgMap), entryTimeMs, names);
+            addBundleEntry(zos, trip.suggestedFileName(".md"), markdownBytes(trip), entryTimeMs, names);
+            addBundleEntry(zos, trip.suggestedFileName(".csv"), csvBytes(trip), entryTimeMs, names);
+            if (trip.hasGpsTrack()) {
+                addBundleEntry(zos, trip.suggestedFileName(".gpx"), gpxBytes(trip), entryTimeMs, names);
+            }
+            zos.finish();
+            zos.flush();
+        } finally {
+            zos.close();
+        }
+        return names;
+    }
+
+    private static void addBundleEntry(ZipOutputStream zos, String name, byte[] bytes,
+                                       long timeMs, List<String> names) throws IOException {
+        ZipEntry ze = new ZipEntry(name);
+        ze.setTime(timeMs);
+        zos.putNextEntry(ze);
+        zos.write(bytes);
+        zos.closeEntry();
+        names.add(name);
     }
 
     // =========================================================================

@@ -49,13 +49,14 @@ Because `minSdk` is `23` (Android 6.0) without desugaring libraries, verify that
 
 Expected output: **0 matches**.
 
-## What to verify on a test device (`1.5.0`)
+## What to verify on a test device (`1.5.1`)
 
 1. **4N13 Enhanced Mode `21` & ETACS / Body Live Data (read-only)**:
    - With ignition ON, run **4N13 Enhanced PIDs → Curated 4N13 Diesel Snapshot** or **4N13 Live Byte/Bit Watch**; press clutch, brake, or accelerator pedal and confirm changed bytes/bits highlight live (`Δ B[i]: xx→yy`) and export cleanly as VIN-masked `.txt`.
    - Run **ETACS & Body Live → ETACS Live Switch & Input Monitor**; open a door or flip lights/wiper stalk and confirm live bit toggles appear in real time while `21 B0`/`21 B2` coding blocks remain excluded. Also run **ETACS & Body Modules Snapshot** to inspect ETACS, Combination Meter, A/C, TPMS, and ABS/ASC responses.
-2. **Continuous Trip Recorder, Interactive Map, Trends & `.zip` Vault**:
+2. **Continuous Trip Recorder, Interactive Map, All-Files Bundle, Trends & `.zip` Vault**:
    - Record a short OBD + GPS trip, open it in **Saved trips (Trip Vault)**, and verify **pinch-to-zoom (`1x–8x`)**, **drag panning**, **double-tap / Reset pill**, and **tap-to-inspect point HUD** on the native route map.
+   - Tap **Download All 5 Report Files (`.zip`)** directly on the Trip Report card (or from Saved Trips / Export picker) and verify the saved `.zip` archive extracts cleanly with all 5 files (`.html`, `.pdf`, `.md`, `.csv`, `.gpx`).
    - Tap **Add notes / tags…**, save tags (e.g. `commute, dpf-regen`) and notes, re-open the trip, and confirm tags/notes appear in the Trip Report card and exported PDF/HTML/Markdown.
    - Open **Trip trends & DPF** to verify cross-trip totals, fuel economy sparkline, DPF regen stats, and Markdown export; test **Vault ZIP backup → Export / Import `.zip`** to verify clean round-trip and duplicate skipping.
 3. **Offline editor & Backup Library check (no car needed)**:

@@ -12,7 +12,7 @@ import java.util.*;
  * Always masks VINs and strictly escapes HTML/Markdown entities.
  */
 final class InspectionReport {
-    static final String APP_VERSION = "1.5.0";
+    static final String APP_VERSION = "1.5.1";
 
     static final class SensorStatus {
         final String label;
