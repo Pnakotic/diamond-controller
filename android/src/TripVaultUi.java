@@ -23,6 +23,7 @@ import java.util.Map;
 
 /**
  * Modular Android UI dialogs for Trip Notes & Tags editing and Multi-Trip Trends / DPF Regen Analytics.
+ * Uses streaming summary-only loading (#156) and lifecycle/session guards (#161).
  */
 final class TripVaultUi {
     interface NotesSaveCallback {
@@ -31,6 +32,10 @@ final class TripVaultUi {
 
     interface ExportMarkdownCallback {
         void onExport(String markdown, String fileName);
+    }
+
+    interface UiGuard {
+        boolean isAlive();
     }
 
     private TripVaultUi() {}
@@ -89,24 +94,26 @@ final class TripVaultUi {
     }
 
     static void showTrendsDialog(Context ctx, UiTheme theme, File tripsDir,
-                                 ExportMarkdownCallback onExportMd) {
+                                 UiGuard guard, ExportMarkdownCallback onExportMd) {
         if (ctx == null || theme == null || tripsDir == null) return;
         Handler ui = new Handler(Looper.getMainLooper());
         new Thread(() -> {
-            List<TripRecorder.TripSummary> allTrips = new ArrayList<>();
-            for (TripRecorder.SavedTripEntry entry : TripRecorder.listSaved(tripsDir)) {
-                TripRecorder.TripSummary s = TripRecorder.loadFromFile(entry.file);
-                if (s != null) allTrips.add(s);
-            }
-            TripTrends.Report initial = TripTrends.analyze(allTrips, "", "");
-            ui.post(() -> presentTrendsDialog(ctx, theme, allTrips, initial, onExportMd));
+            // Stream compact summaries only — zero Sample arrays retained in heap (#156).
+            List<TripRecorder.TripSummary> allSummaries = TripTrends.loadDirectorySummaries(tripsDir);
+            TripTrends.Report initial = TripTrends.analyze(allSummaries, "", "");
+            ui.post(() -> {
+                if (guard != null && !guard.isAlive()) return;
+                presentTrendsDialog(ctx, theme, allSummaries, initial, guard, onExportMd);
+            });
         }, "trip-trends-load").start();
     }
 
     private static void presentTrendsDialog(Context ctx, UiTheme theme,
-                                            List<TripRecorder.TripSummary> allTrips,
+                                            List<TripRecorder.TripSummary> allSummaries,
                                             TripTrends.Report initial,
+                                            UiGuard guard,
                                             ExportMarkdownCallback onExportMd) {
+        if (guard != null && !guard.isAlive()) return;
         ScrollView scroll = new ScrollView(ctx);
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -120,7 +127,6 @@ final class TripVaultUi {
         LinearLayout contentBox = new LinearLayout(ctx);
         contentBox.setOrientation(LinearLayout.VERTICAL);
 
-        // Optional Vehicle & Tag filter pickers
         if (initial.availableProfiles.size() > 1 || !initial.availableTags.isEmpty()) {
             LinearLayout filterBar = new LinearLayout(ctx);
             filterBar.setOrientation(LinearLayout.VERTICAL);
@@ -136,7 +142,7 @@ final class TripVaultUi {
                 profSpin.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                         activeProfile[0] = pos == 0 ? "" : profOpts.get(pos);
-                        latestReport[0] = TripTrends.analyze(allTrips, activeProfile[0], activeTag[0]);
+                        latestReport[0] = TripTrends.analyze(allSummaries, activeProfile[0], activeTag[0]);
                         renderTrendsContent(ctx, theme, contentBox, latestReport[0]);
                     }
                     @Override public void onNothingSelected(AdapterView<?> p) {}
@@ -153,7 +159,7 @@ final class TripVaultUi {
                 tagSpin.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                         activeTag[0] = pos == 0 ? "" : tagOpts.get(pos);
-                        latestReport[0] = TripTrends.analyze(allTrips, activeProfile[0], activeTag[0]);
+                        latestReport[0] = TripTrends.analyze(allSummaries, activeProfile[0], activeTag[0]);
                         renderTrendsContent(ctx, theme, contentBox, latestReport[0]);
                     }
                     @Override public void onNothingSelected(AdapterView<?> p) {}
@@ -175,6 +181,7 @@ final class TripVaultUi {
                 .setNegativeButton("Close", null);
         if (onExportMd != null && initial.tripCount > 0) {
             b.setPositiveButton("Export Markdown (.md)", (d, w) -> {
+                if (guard != null && !guard.isAlive()) return;
                 TripTrends.Report rep = latestReport[0];
                 if (rep != null && rep.tripCount > 0) {
                     onExportMd.onExport(rep.formatMarkdownReport(), rep.suggestedFileName());
@@ -188,14 +195,15 @@ final class TripVaultUi {
         box.removeAllViews();
         if (r == null || r.tripCount == 0) {
             TextView tv = new TextView(ctx);
-            tv.setText("No saved trips match the selected filter.");
+            tv.setText(r != null && r.excludedPartialCount > 0
+                    ? ("No complete trips match the selected filter (" + r.excludedPartialCount + " partial/truncated trip(s) excluded).")
+                    : "No saved trips match the selected filter.");
             tv.setTextSize(13);
             tv.setTextColor(theme.textSecondary);
             box.addView(tv);
             return;
         }
 
-        // Totals card
         LinearLayout kpiCard = new LinearLayout(ctx);
         kpiCard.setOrientation(LinearLayout.VERTICAL);
         kpiCard.setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10));
@@ -217,8 +225,13 @@ final class TripVaultUi {
             details.append(String.format(Locale.ROOT, " · Climb +%.0f m", r.totalElevationGainM));
         }
         if (r.overallFuelL100Km > 0.1) {
-            details.append(String.format(Locale.ROOT, "\nFuel: %.1f L/100 km avg (Best %.1f · Worst %.1f · %.1f L total)",
-                    r.overallFuelL100Km, r.bestFuelL100Km, r.worstFuelL100Km, r.totalFuelLiters));
+            details.append(String.format(Locale.ROOT, "\nFuel: %.1f L/100 km avg%s (Best %.1f · Worst %.1f · %.1f L total)",
+                    r.overallFuelL100Km, r.fuelAggregateEstimated ? " [est.]" : "",
+                    r.bestFuelL100Km, r.worstFuelL100Km, r.totalFuelLiters));
+        }
+        if (r.excludedPartialCount > 0) {
+            details.append("\nExcluded ").append(r.excludedPartialCount)
+                   .append(r.excludedPartialCount == 1 ? " partial/truncated trip." : " partial/truncated trips.");
         }
         TextView detView = new TextView(ctx);
         detView.setText(details.toString());
@@ -228,7 +241,6 @@ final class TripVaultUi {
         kpiCard.addView(detView);
         box.addView(kpiCard);
 
-        // Fuel economy sparkline
         if (r.fuelSeries.length >= 2) {
             LinearLayout sparkCard = new LinearLayout(ctx);
             sparkCard.setOrientation(LinearLayout.VERTICAL);
@@ -253,7 +265,6 @@ final class TripVaultUi {
             box.addView(sparkCard, lp);
         }
 
-        // DPF Regeneration Analytics card
         LinearLayout dpfCard = new LinearLayout(ctx);
         dpfCard.setOrientation(LinearLayout.VERTICAL);
         dpfCard.setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10));
@@ -262,7 +273,7 @@ final class TripVaultUi {
                 r.dpfRegenCount > 0 ? theme.amberText : theme.border, dp(ctx, 10), dp(ctx, 1)));
 
         TextView dt = new TextView(ctx);
-        dt.setText("DPF Regeneration Analytics (>= 550 °C)");
+        dt.setText("Diesel DPF High-Temp Candidate Analytics (>= 550 °C)");
         dt.setTextSize(13);
         dt.setTypeface(Typeface.DEFAULT_BOLD);
         dt.setTextColor(r.dpfRegenCount > 0 ? theme.amberText : theme.textPrimary);
@@ -270,18 +281,29 @@ final class TripVaultUi {
 
         StringBuilder dpfTxt = new StringBuilder();
         if (r.dpfTripsMonitored == 0) {
-            dpfTxt.append("No Catalyst / DPF temperature channels recorded in matching trips yet.");
+            dpfTxt.append("No diesel trips with Catalyst / DPF temperature recorded in matching trips.");
         } else {
             dpfTxt.append(String.format(Locale.ROOT,
-                    "Monitored trips: %d · Peak DPF temp: %.0f °C\nRegens detected: %d",
+                    "Diesel trips monitored: %d · Peak DPF temp: %.0f °C\nQualifying candidate trips: %d",
                     r.dpfTripsMonitored, r.peakDpfTempC, r.dpfRegenCount));
-            if (r.dpfRegenCount >= 2 && r.avgKmBetweenRegens > 0.1) {
-                dpfTxt.append(String.format(Locale.ROOT, "\nAvg interval: %.1f km between regens", r.avgKmBetweenRegens));
+            if (r.dpfExcursionTotal > r.dpfRegenCount) {
+                dpfTxt.append(" (").append(r.dpfExcursionTotal).append(" separate excursions)");
             }
-            if (r.dpfRegenCount >= 1) {
-                dpfTxt.append(String.format(Locale.ROOT, "\nSince last regen: %.1f km (last: %s)",
-                        r.kmSinceLastRegen, r.lastRegenIso));
+            if (r.dpfIntervalsAmbiguous) {
+                dpfTxt.append("\nDistance intervals omitted across multiple vehicles — filter to one vehicle.");
+            } else {
+                if (r.dpfRegenCount >= 2 && r.avgKmBetweenRegens > 0.1) {
+                    dpfTxt.append(String.format(Locale.ROOT, "\nAvg interval (full vehicle km): %.1f km", r.avgKmBetweenRegens));
+                }
+                if (r.dpfRegenCount >= 1) {
+                    dpfTxt.append(String.format(Locale.ROOT, "\nDistance since last qualifying trip: %.1f km (ended: %s)",
+                            r.kmSinceLastRegen, r.lastRegenIso));
+                }
             }
+        }
+        if (r.unknownFuelDpfCandidates > 0) {
+            dpfTxt.append("\n").append(r.unknownFuelDpfCandidates)
+                  .append(" unknown-fuel trip(s) >= 550 °C excluded from diesel DPF stats.");
         }
         TextView dv = new TextView(ctx);
         dv.setText(dpfTxt.toString());
@@ -294,7 +316,6 @@ final class TripVaultUi {
         dlp.topMargin = dp(ctx, 8);
         box.addView(dpfCard, dlp);
 
-        // Alert breakdown card
         if (r.totalAlerts > 0) {
             LinearLayout alCard = new LinearLayout(ctx);
             alCard.setOrientation(LinearLayout.VERTICAL);

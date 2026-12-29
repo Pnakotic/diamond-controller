@@ -1,11 +1,11 @@
 package app.asx.adaptercheck;
 
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -16,10 +16,11 @@ import java.util.Map;
  *
  * Honesty & safety discipline:
  * - Never sends write (3B/2E), routine/actuator (30/31), or SecurityAccess (27) commands.
- * - Reports exact raw payload bytes, byte lengths, and ISO-14229/KWP2000 NRC codes without
- *   fabricating unverified unit scalings for the target ECU calibration.
- * - Highlights live byte and bit transitions against baseline so switches, pedals, boost,
- *   EGR, rail, and DPF blocks can be verified directly on the vehicle and exported VIN-masked.
+ * - Requires exact session positive echoes (50 03 / 50 92) and handles 7F 10 78 pending cleanly (#157).
+ * - Reports exact raw payload bytes, byte lengths, and ISO-14229/KWP2000 NRC codes verbatim.
+ * - Tracks live freshness per block, marks missed blocks STALE with last good hex preserved, and
+ *   auto-stops after sustained ECU silence (#153).
+ * - Retains the newest transitions in a rolling ring buffer while counting all observed changes (#159).
  */
 final class EnhancedEngineScan {
     enum ProbeScope {
@@ -31,7 +32,7 @@ final class EnhancedEngineScan {
         ProbeScope(String title) { this.title = title; }
     }
 
-    enum PidStatus { OK, NRC, NO_DATA, ERROR }
+    enum PidStatus { OK, STALE, NRC, NO_DATA, ERROR }
 
     interface UpdateListener {
         void onUpdate(Report report);
@@ -85,7 +86,7 @@ final class EnhancedEngineScan {
         ByteDiff(int[] changedIndices, List<BitTransition> bitTransitions, String summary) {
             this.changedIndices = changedIndices == null ? new int[0] : changedIndices;
             this.bitTransitions = bitTransitions == null
-                    ? Collections.emptyList()
+                    ? Collections.<BitTransition>emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(bitTransitions));
             this.summary = summary == null ? "" : summary;
         }
@@ -124,9 +125,17 @@ final class EnhancedEngineScan {
         final int[] changedBytes;
         final String diffSummary;
         final int changeCount;
+        final String staleReason;
+        final long lastFreshElapsedMs;
 
         PidReading(int pid, String group, String name, PidStatus status,
                    byte[] rawBytes, String nrcHex, int[] changedBytes, String diffSummary, int changeCount) {
+            this(pid, group, name, status, rawBytes, nrcHex, changedBytes, diffSummary, changeCount, "", 0L);
+        }
+
+        PidReading(int pid, String group, String name, PidStatus status,
+                   byte[] rawBytes, String nrcHex, int[] changedBytes, String diffSummary, int changeCount,
+                   String staleReason, long lastFreshElapsedMs) {
             this.pid = pid & 0xFF;
             this.pidHex = String.format(Locale.ROOT, "21 %02X", this.pid);
             this.group = group == null ? "Discovery" : group;
@@ -139,6 +148,8 @@ final class EnhancedEngineScan {
             this.changedBytes = changedBytes == null ? new int[0] : Arrays.copyOf(changedBytes, changedBytes.length);
             this.diffSummary = diffSummary == null ? "" : diffSummary;
             this.changeCount = Math.max(0, changeCount);
+            this.staleReason = staleReason == null ? "" : staleReason;
+            this.lastFreshElapsedMs = Math.max(0L, lastFreshElapsedMs);
         }
 
         int byteCount() {
@@ -147,6 +158,14 @@ final class EnhancedEngineScan {
 
         boolean ok() {
             return status == PidStatus.OK;
+        }
+
+        boolean stale() {
+            return status == PidStatus.STALE;
+        }
+
+        boolean hasData() {
+            return status == PidStatus.OK || status == PidStatus.STALE;
         }
 
         boolean changed() {
@@ -164,19 +183,33 @@ final class EnhancedEngineScan {
         final String sessionUsed;
         final int totalProbed;
         final int respondingCount;
+        final int staleCount;
         final int nrcCount;
         final int cycleCount;
+        final int freshReplyCount;
+        final boolean hadFreshReplies;
         final boolean liveActive;
         final boolean interrupted;
         final String statusNote;
         final List<PidReading> readings;
         final List<ChangeEvent> changeLog;
+        final int totalObservedChanges;
         final String text;
 
         Report(String timestamp, String adapterInfo, String maskedVin,
                String txId, String rxId, ProbeScope scope, String sessionUsed,
                int totalProbed, int cycleCount, boolean liveActive, boolean interrupted,
                String statusNote, List<PidReading> readings, List<ChangeEvent> changeLog) {
+            this(timestamp, adapterInfo, maskedVin, txId, rxId, scope, sessionUsed,
+                    totalProbed, cycleCount, -1, liveActive, interrupted, statusNote,
+                    readings, changeLog, changeLog == null ? 0 : changeLog.size());
+        }
+
+        Report(String timestamp, String adapterInfo, String maskedVin,
+               String txId, String rxId, ProbeScope scope, String sessionUsed,
+               int totalProbed, int cycleCount, int freshReplyCount, boolean liveActive, boolean interrupted,
+               String statusNote, List<PidReading> readings, List<ChangeEvent> changeLog,
+               int totalObservedChanges) {
             this.timestamp = timestamp == null ? "" : timestamp;
             this.adapterInfo = adapterInfo == null ? "" : adapterInfo;
             this.maskedVin = maskedVin == null ? "" : BackupLibrary.maskVin(maskedVin);
@@ -190,45 +223,62 @@ final class EnhancedEngineScan {
             this.interrupted = interrupted;
             this.statusNote = statusNote == null ? "" : statusNote;
             this.readings = readings == null
-                    ? Collections.emptyList()
+                    ? Collections.<PidReading>emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(readings));
             this.changeLog = changeLog == null
-                    ? Collections.emptyList()
+                    ? Collections.<ChangeEvent>emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(changeLog));
+            this.totalObservedChanges = Math.max(this.changeLog.size(), totalObservedChanges);
             int ok = 0;
+            int stale = 0;
             int nrc = 0;
             for (PidReading r : this.readings) {
                 if (r.status == PidStatus.OK) ok++;
+                else if (r.status == PidStatus.STALE) stale++;
                 else if (r.status == PidStatus.NRC) nrc++;
             }
             this.respondingCount = ok;
+            this.staleCount = stale;
             this.nrcCount = nrc;
+            this.freshReplyCount = freshReplyCount >= 0 ? freshReplyCount : ok;
+            this.hadFreshReplies = this.freshReplyCount > 0;
             this.text = formatTextReport();
         }
 
         Report stopped() {
-            if (!liveActive) return this;
-            return new Report(timestamp, adapterInfo, maskedVin, txId, rxId, scope, sessionUsed,
-                    totalProbed, cycleCount, false, interrupted,
-                    "Live watch stopped (" + cycleCount + " cycles).", readings, changeLog);
+            return stopped("Live watch stopped (" + cycleCount + " cycles).");
         }
 
+        Report stopped(String note) {
+            if (!liveActive && (note == null || note.isEmpty())) return this;
+            String effNote = (note != null && !note.isEmpty()) ? note
+                    : (statusNote.isEmpty() ? "Live watch stopped (" + cycleCount + " cycles)." : statusNote);
+            return new Report(timestamp, adapterInfo, maskedVin, txId, rxId, scope, sessionUsed,
+                    totalProbed, cycleCount, freshReplyCount, false, interrupted, effNote,
+                    readings, changeLog, totalObservedChanges);
+        }
+
+        /** Returns both currently OK and STALE (previously responding) readings for display/export. */
         List<PidReading> respondingReadings() {
             List<PidReading> out = new ArrayList<>();
             for (PidReading r : readings) {
-                if (r.status == PidStatus.OK) out.add(r);
+                if (r.hasData()) out.add(r);
             }
             return out;
         }
 
         String headline() {
             StringBuilder sb = new StringBuilder();
-            sb.append(respondingCount).append(" / ").append(totalProbed).append(" Mode 21 blocks responded");
             if (scope == ProbeScope.LIVE_WATCH) {
-                sb.append(" · ").append(cycleCount).append(cycleCount == 1 ? " cycle" : " cycles");
-                if (!changeLog.isEmpty()) {
-                    sb.append(" · ").append(changeLog.size()).append(changeLog.size() == 1 ? " change" : " changes");
+                sb.append(respondingCount).append(" fresh");
+                if (staleCount > 0) sb.append(" · ").append(staleCount).append(" stale");
+                sb.append(" Mode 21 blocks · ").append(cycleCount).append(cycleCount == 1 ? " cycle" : " cycles");
+                if (totalObservedChanges > 0) {
+                    sb.append(" · ").append(totalObservedChanges)
+                      .append(totalObservedChanges == 1 ? " change" : " changes");
                 }
+            } else {
+                sb.append(respondingCount).append(" / ").append(totalProbed).append(" Mode 21 blocks responded");
             }
             if (interrupted) sb.append(" · partial");
             return sb.toString();
@@ -258,19 +308,26 @@ final class EnhancedEngineScan {
             sb.append("\nNOTE: Raw payload bytes are reported verbatim (header 61 <PID> stripped).\n");
             sb.append("No write, actuator, or security commands were transmitted.\n");
 
-            List<PidReading> okList = respondingReadings();
-            if (okList.isEmpty()) {
+            List<PidReading> dataList = respondingReadings();
+            if (dataList.isEmpty()) {
                 sb.append("\nNo Mode 21 blocks returned positive (61 xx) replies.\n");
             } else {
-                sb.append("\n=== Responding Mode 21 Blocks (").append(okList.size()).append(") ===\n");
+                sb.append("\n=== Mode 21 Blocks (").append(respondingCount).append(" fresh");
+                if (staleCount > 0) sb.append(", ").append(staleCount).append(" stale");
+                sb.append(") ===\n");
                 String lastGroup = "";
-                for (PidReading r : okList) {
+                for (PidReading r : dataList) {
                     if (!r.group.equals(lastGroup)) {
                         sb.append("\n[").append(r.group).append("]\n");
                         lastGroup = r.group;
                     }
                     sb.append(String.format(Locale.ROOT, "  %s  %-34s (%2d B)  %s",
                             r.pidHex, r.name, r.byteCount(), r.rawHex));
+                    if (r.stale()) {
+                        sb.append(String.format(Locale.ROOT, "   [STALE: %s · last good +%.1fs]",
+                                r.staleReason.isEmpty() ? "no reply" : r.staleReason,
+                                r.lastFreshElapsedMs / 1000.0));
+                    }
                     if (!r.diffSummary.isEmpty()) {
                         sb.append("   | Δ ").append(r.diffSummary);
                     }
@@ -279,7 +336,14 @@ final class EnhancedEngineScan {
             }
 
             if (!changeLog.isEmpty()) {
-                sb.append("\n=== Live Byte/Bit Transitions (").append(changeLog.size()).append(") ===\n");
+                sb.append("\n=== Live Byte/Bit Transitions (");
+                if (totalObservedChanges > changeLog.size()) {
+                    sb.append("latest ").append(changeLog.size()).append(" of ")
+                      .append(totalObservedChanges).append(" observed");
+                } else {
+                    sb.append(changeLog.size());
+                }
+                sb.append(") ===\n");
                 for (ChangeEvent ev : changeLog) {
                     sb.append(String.format(Locale.ROOT, "  +%6.1fs  %s  %-26s  %s\n",
                             ev.elapsedMs / 1000.0, ev.pidHex, ev.name, ev.detail));
@@ -303,12 +367,7 @@ final class EnhancedEngineScan {
         }
     }
 
-    /**
-     * Curated read-only Mitsubishi 4N13 / ASX Engine ECU Mode 21 local identifiers.
-     * Functional groupings guide on-car verification; raw payload bytes are always shown verbatim.
-     */
     static final List<PidSpec> CURATED_4N13_PIDS = Collections.unmodifiableList(Arrays.asList(
-            // DPF & Exhaust aftertreatment
             new PidSpec(0x10, "DPF & Exhaust", "Exhaust / DPF block 21 10", "DPF temperatures & status"),
             new PidSpec(0x11, "DPF & Exhaust", "Exhaust / DPF block 21 11", "DPF pressure / soot group"),
             new PidSpec(0x15, "DPF & Exhaust", "DPF regen / ash block 21 15", "Regen state / distance group"),
@@ -316,13 +375,11 @@ final class EnhancedEngineScan {
             new PidSpec(0x17, "DPF & Exhaust", "DPF load / diff block 21 17", "Differential pressure group"),
             new PidSpec(0x18, "DPF & Exhaust", "DPF counter block 21 18", "Regen counter group"),
             new PidSpec(0x19, "DPF & Exhaust", "Aftertreatment block 21 19", "Aftertreatment status group"),
-            // Air, Boost & EGR
             new PidSpec(0x02, "Air, Boost & EGR", "Air & boost block 21 02", "Intake / boost / MAF group"),
             new PidSpec(0x03, "Air, Boost & EGR", "Turbo / EGR block 21 03", "VGT & EGR group"),
             new PidSpec(0x47, "Air, Boost & EGR", "Boost / intake block 21 47", "Intake actuator / MAP group"),
             new PidSpec(0xC3, "Air, Boost & EGR", "Boost / EGR control 21 C3", "Control loop group A"),
             new PidSpec(0xC4, "Air, Boost & EGR", "Boost / EGR control 21 C4", "Control loop group B"),
-            // Injectors & Common Rail
             new PidSpec(0x42, "Injectors & Rail", "Fuel rail block 21 42", "Rail pressure & target group"),
             new PidSpec(0x43, "Injectors & Rail", "Fuel injection block 21 43", "Injection quantity group"),
             new PidSpec(0x49, "Injectors & Rail", "Injector trim block 21 49", "Per-cylinder correction A"),
@@ -330,7 +387,6 @@ final class EnhancedEngineScan {
             new PidSpec(0x4C, "Injectors & Rail", "Injector learning 21 4C", "Small-injection learning"),
             new PidSpec(0x51, "Injectors & Rail", "Fuel SCV / pump block 21 51", "Suction control valve group"),
             new PidSpec(0xC2, "Injectors & Rail", "Injection status 21 C2", "Fuel system status group"),
-            // Switches, Relays & Engine Status
             new PidSpec(0x01, "Switches & Status", "Engine general block 21 01", "Primary engine state block"),
             new PidSpec(0x1A, "Switches & Status", "Pedal / clutch switches 21 1A", "Brake, clutch & switch bits"),
             new PidSpec(0x1D, "Switches & Status", "Glow & relay status 21 1D", "Glow plugs & relay outputs"),
@@ -342,6 +398,7 @@ final class EnhancedEngineScan {
     ));
 
     static final int MAX_CHANGE_LOG = 150;
+    static final int SILENT_STOP_CYCLES = 4;
     private static final String ENGINE_TX = "7E0";
     private static final String ENGINE_RX = "7E8";
 
@@ -368,17 +425,13 @@ final class EnhancedEngineScan {
         this.updateListener = listener;
     }
 
-    /**
-     * Runs either a single curated 4N13 snapshot, a full 21 00–21 FF read-only discovery sweep,
-     * or a continuous live byte/bit-diff watch across responding 4N13 Mode 21 blocks.
-     */
     Report run(ProbeScope scope, String timestamp, String adapterInfo, String vin) throws IOException {
         ProbeScope effectiveScope = scope == null ? ProbeScope.CURATED_4N13 : scope;
         if (!configureEngineChannel(effectiveScope == ProbeScope.FULL_SWEEP)) {
             Report fail = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                    effectiveScope, "Default", 0, 0, false, true,
+                    effectiveScope, "Default", 0, 0, 0, false, true,
                     "Adapter rejected physical Engine CAN setup (7E0 -> 7E8).",
-                    Collections.<PidReading>emptyList(), Collections.<ChangeEvent>emptyList());
+                    Collections.<PidReading>emptyList(), Collections.<ChangeEvent>emptyList(), 0);
             emit(fail);
             return fail;
         }
@@ -387,13 +440,14 @@ final class EnhancedEngineScan {
         String sessionLabel = "Default";
         List<PidSpec> targets = buildTargetList(effectiveScope);
         List<PidReading> readings = new ArrayList<>();
-        List<ChangeEvent> changeLog = new ArrayList<>();
+        LinkedList<ChangeEvent> changeLog = new LinkedList<>();
+        int totalObservedChanges = 0;
         boolean interrupted = false;
         String statusNote = "";
+        Report finalReport = null;
 
         try {
-            // Probe first target in default session; if ECU explicitly asks for an extended session
-            // (NRC 7E / 22 / 11), try read-only UDS 10 03 or KWP 10 92 and always close in finally.
+            scanBody: {
             boolean triedExtended = false;
             int total = targets.size();
             for (int i = 0; i < total; i++) {
@@ -408,102 +462,142 @@ final class EnhancedEngineScan {
                             + "Probing " + spec.pidHex() + " (" + (i + 1) + " / " + total + ") · "
                             + countOk(readings) + " responding…");
                 }
-                PidReading r = probePid(spec, null, 0);
+                PidReading r = probePid(spec, null, 0, 0L);
                 if (!triedExtended && r.status == PidStatus.NRC && isSessionRequiredNrc(r.nrcHex)) {
                     triedExtended = true;
-                    String opened = tryOpenReadOnlySession();
-                    if (opened != null) {
-                        openedCloseCmd = "1003".equals(opened) ? "1001" : "1081";
-                        sessionLabel = "1003".equals(opened) ? "UDS Extended (10 03)" : "KWP Extended (10 92)";
-                        r = probePid(spec, null, 0);
+                    SessionAttempt sa = tryOpenReadOnlySession();
+                    if (sa.openedCmd != null) {
+                        openedCloseCmd = "1003".equals(sa.openedCmd) ? "1001" : "1081";
+                        sessionLabel = "1003".equals(sa.openedCmd) ? "UDS Extended (10 03)" : "KWP Extended (10 92)";
+                        r = probePid(spec, null, 0, 0L);
+                    } else if (!sa.note.isEmpty()) {
+                        statusNote = sa.note;
                     }
                 }
                 readings.add(r);
             }
 
             if (effectiveScope != ProbeScope.LIVE_WATCH || interrupted) {
-                Report report = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                        effectiveScope, sessionLabel, readings.size(), 1, false, interrupted,
-                        statusNote, readings, changeLog);
-                emit(report);
-                return report;
+                finalReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
+                        effectiveScope, sessionLabel, readings.size(), 1, countOk(readings),
+                        false, interrupted, statusNote, readings, changeLog, totalObservedChanges);
+                break scanBody;
             }
 
-            // Live watch phase: monitor all responding Mode 21 PIDs and highlight byte/bit transitions.
             Map<Integer, PidSpec> watchSpecs = new LinkedHashMap<>();
             Map<Integer, byte[]> baselineMap = new LinkedHashMap<>();
             Map<Integer, byte[]> prevMap = new LinkedHashMap<>();
             Map<Integer, Integer> changeCounts = new LinkedHashMap<>();
+            Map<Integer, Long> lastFreshElapsedMap = new LinkedHashMap<>();
             Map<Integer, PidReading> latestByPid = new LinkedHashMap<>();
 
             for (int i = 0; i < readings.size(); i++) {
                 PidReading r = readings.get(i);
                 if (r.status == PidStatus.OK) {
                     PidSpec spec = findSpec(targets, r.pid);
-                    watchSpecs.put(Integer.valueOf(r.pid), spec);
-                    baselineMap.put(Integer.valueOf(r.pid), Arrays.copyOf(r.rawBytes, r.rawBytes.length));
-                    prevMap.put(Integer.valueOf(r.pid), Arrays.copyOf(r.rawBytes, r.rawBytes.length));
-                    changeCounts.put(Integer.valueOf(r.pid), Integer.valueOf(0));
-                    latestByPid.put(Integer.valueOf(r.pid), r);
+                    Integer key = Integer.valueOf(r.pid);
+                    watchSpecs.put(key, spec);
+                    baselineMap.put(key, Arrays.copyOf(r.rawBytes, r.rawBytes.length));
+                    prevMap.put(key, Arrays.copyOf(r.rawBytes, r.rawBytes.length));
+                    changeCounts.put(key, Integer.valueOf(0));
+                    lastFreshElapsedMap.put(key, Long.valueOf(0L));
+                    latestByPid.put(key, r);
                 }
             }
 
             if (watchSpecs.isEmpty()) {
-                Report none = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                        effectiveScope, sessionLabel, readings.size(), 1, false, false,
-                        "No curated 4N13 Mode 21 blocks responded. Try Full Discovery (21 00–21 FF).",
-                        readings, changeLog);
-                emit(none);
-                return none;
+                finalReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
+                        effectiveScope, sessionLabel, readings.size(), 1, 0, false, false,
+                        statusNote.isEmpty()
+                                ? "No curated 4N13 Mode 21 blocks responded. Try Full Discovery (21 00–21 FF)."
+                                : statusNote,
+                        readings, changeLog, totalObservedChanges);
+                break scanBody;
             }
 
-            // Switch to normal timeout for steady multi-frame live reads.
             link.query("ATST64");
             long startMono = monoClock.elapsedMs();
             int cycle = 1;
+            int silentCycles = 0;
             Report latestReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                    effectiveScope, sessionLabel, targets.size(), cycle, true, false,
+                    effectiveScope, sessionLabel, targets.size(), cycle, watchSpecs.size(), true, false,
                     "Baseline captured (" + watchSpecs.size() + " blocks). Watching live changes…",
-                    new ArrayList<>(latestByPid.values()), changeLog);
+                    new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
             emit(latestReport);
 
+            String stopNote = "";
             while (!cancel.cancelled()) {
                 cycle++;
+                int freshThisCycle = 0;
                 for (Map.Entry<Integer, PidSpec> entry : watchSpecs.entrySet()) {
                     if (cancel.cancelled()) break;
-                    int pid = entry.getKey().intValue();
+                    Integer key = entry.getKey();
+                    int pid = key.intValue();
                     PidSpec spec = entry.getValue();
-                    byte[] baseBytes = baselineMap.get(entry.getKey());
-                    byte[] prevBytes = prevMap.get(entry.getKey());
-                    Integer prevCountObj = changeCounts.get(entry.getKey());
+                    byte[] baseBytes = baselineMap.get(key);
+                    byte[] prevBytes = prevMap.get(key);
+                    Integer prevCountObj = changeCounts.get(key);
                     int count = prevCountObj == null ? 0 : prevCountObj.intValue();
+                    long elapsed = Math.max(0L, monoClock.elapsedMs() - startMono);
 
-                    PidReading cur = probePid(spec, baseBytes, count);
+                    PidReading cur = probePid(spec, baseBytes, count, elapsed);
                     if (cur.status == PidStatus.OK) {
+                        freshThisCycle++;
+                        lastFreshElapsedMap.put(key, Long.valueOf(elapsed));
                         ByteDiff stepDiff = diffPayloads(prevBytes, cur.rawBytes);
                         if (stepDiff.hasChanges()) {
                             count++;
-                            changeCounts.put(entry.getKey(), Integer.valueOf(count));
-                            prevMap.put(entry.getKey(), Arrays.copyOf(cur.rawBytes, cur.rawBytes.length));
-                            long elapsed = Math.max(0L, monoClock.elapsedMs() - startMono);
-                            if (changeLog.size() < MAX_CHANGE_LOG) {
-                                changeLog.add(new ChangeEvent(elapsed, pid, spec.pidHex(), spec.name, stepDiff.summary));
+                            changeCounts.put(key, Integer.valueOf(count));
+                            prevMap.put(key, Arrays.copyOf(cur.rawBytes, cur.rawBytes.length));
+                            totalObservedChanges++;
+                            if (changeLog.size() >= MAX_CHANGE_LOG) {
+                                changeLog.removeFirst();
                             }
-                            // Rebuild with updated cumulative diff & changeCount
+                            changeLog.addLast(new ChangeEvent(elapsed, pid, spec.pidHex(), spec.name, stepDiff.summary));
                             ByteDiff baseDiff = diffPayloads(baseBytes, cur.rawBytes);
                             cur = new PidReading(pid, spec.group, spec.name, PidStatus.OK,
-                                    cur.rawBytes, "", baseDiff.changedIndices, baseDiff.summary, count);
+                                    cur.rawBytes, "", baseDiff.changedIndices, baseDiff.summary, count, "", elapsed);
                         }
-                        latestByPid.put(entry.getKey(), cur);
+                        latestByPid.put(key, cur);
+                    } else {
+                        // Mark missed block STALE while preserving dated last good bytes (#153).
+                        String reason = cur.status == PidStatus.NRC
+                                ? ("NRC 0x" + cur.nrcHex)
+                                : (cur.status == PidStatus.NO_DATA ? "NO DATA" : "invalid reply");
+                        Long lastFreshObj = lastFreshElapsedMap.get(key);
+                        long lastFreshMs = lastFreshObj == null ? 0L : lastFreshObj.longValue();
+                        ByteDiff baseDiff = diffPayloads(baseBytes, prevBytes);
+                        latestByPid.put(key, new PidReading(pid, spec.group, spec.name, PidStatus.STALE,
+                                prevBytes, cur.nrcHex, baseDiff.changedIndices, baseDiff.summary, count,
+                                reason, lastFreshMs));
                     }
                 }
                 if (cancel.cancelled()) break;
 
-                latestReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                        effectiveScope, sessionLabel, targets.size(), cycle, true, false,
-                        "Live watch running (" + watchSpecs.size() + " blocks · tap Stop to freeze & export).",
-                        new ArrayList<>(latestByPid.values()), changeLog);
-                emit(latestReport);
+                if (freshThisCycle == 0) {
+                    silentCycles++;
+                    String warnNote = "ECU silent (" + silentCycles + "/" + SILENT_STOP_CYCLES
+                            + " cycles) — last good values marked STALE.";
+                    latestReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
+                            effectiveScope, sessionLabel, targets.size(), cycle, 0, true, false,
+                            warnNote, new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
+                    emit(latestReport);
+                    if (silentCycles >= SILENT_STOP_CYCLES) {
+                        stopNote = "Stopped: ECU stopped answering (" + silentCycles
+                                + " consecutive silent cycles). Last good values preserved as STALE.";
+                        break;
+                    }
+                } else {
+                    silentCycles = 0;
+                    String liveNote = freshThisCycle < watchSpecs.size()
+                            ? ("Live watch (" + freshThisCycle + "/" + watchSpecs.size() + " fresh · "
+                                + (watchSpecs.size() - freshThisCycle) + " stale).")
+                            : ("Live watch running (" + watchSpecs.size() + " blocks · tap Stop to freeze & export).");
+                    latestReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
+                            effectiveScope, sessionLabel, targets.size(), cycle, freshThisCycle, true, false,
+                            liveNote, new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
+                    emit(latestReport);
+                }
 
                 try {
                     sleeper.pause(250L);
@@ -513,17 +607,30 @@ final class EnhancedEngineScan {
                 }
             }
 
-            Report finalReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
-                    effectiveScope, sessionLabel, targets.size(), cycle, false, false,
-                    "Live watch stopped after " + cycle + " cycles.",
-                    new ArrayList<>(latestByPid.values()), changeLog);
-            emit(finalReport);
-            return finalReport;
+            if (stopNote.isEmpty()) {
+                stopNote = "Live watch stopped after " + cycle + " cycles.";
+            }
+            int finalFresh = countOk(new ArrayList<>(latestByPid.values()));
+            finalReport = new Report(timestamp, adapterInfo, vin, ENGINE_TX, ENGINE_RX,
+                    effectiveScope, sessionLabel, targets.size(), cycle, finalFresh, false, false,
+                    stopNote, new ArrayList<>(latestByPid.values()), changeLog, totalObservedChanges);
+            }
         } finally {
+            boolean closedOk = true;
             if (openedCloseCmd != null) {
-                closeSessionQuietly(openedCloseCmd);
+                closedOk = closeSessionQuietly(openedCloseCmd);
+            }
+            if (finalReport != null) {
+                if (!closedOk) {
+                    String note = finalReport.statusNote.isEmpty()
+                            ? "ECU session close (" + openedCloseCmd + ") unconfirmed."
+                            : finalReport.statusNote + " ECU session close (" + openedCloseCmd + ") unconfirmed.";
+                    finalReport = finalReport.stopped(note);
+                }
+                emit(finalReport);
             }
         }
+        return finalReport;
     }
 
     private boolean configureEngineChannel(boolean fastSweep) throws IOException {
@@ -546,28 +653,75 @@ final class EnhancedEngineScan {
         return true;
     }
 
-    private String tryOpenReadOnlySession() throws IOException {
-        String r1 = queryIsoTp(link, "1003");
-        if (r1 != null && r1.startsWith("50")) return "1003";
-        String r2 = queryIsoTp(link, "1092");
-        if (r2 != null && r2.startsWith("50")) return "1092";
-        return null;
-    }
-
-    private void closeSessionQuietly(String closeCmd) {
-        try {
-            cleanupLink.query(closeCmd);
-        } catch (IOException | SecurityException ignored) {
-            // Best-effort cleanup; ATD follows in VehicleCheck.
+    static final class SessionAttempt {
+        final String openedCmd;
+        final String note;
+        SessionAttempt(String openedCmd, String note) {
+            this.openedCmd = openedCmd;
+            this.note = note == null ? "" : note;
         }
     }
 
-    private PidReading probePid(PidSpec spec, byte[] baseline, int existingChanges) throws IOException {
+    /**
+     * Attempts read-only extended session (10 03 -> 50 03, fallback 10 92 -> 50 92 on non-pending NRC).
+     * Rejects mismatched session echoes (e.g. 50 81) and handles 7F 10 78 ResponsePending cleanly (#157).
+     */
+    private SessionAttempt tryOpenReadOnlySession() throws IOException {
+        String r1 = querySessionWithPendingWait("1003", "03");
+        if (r1 != null && r1.startsWith("5003")) return new SessionAttempt("1003", "");
+        if (IsoTp.isPending(r1)) {
+            return new SessionAttempt(null, "Extended session 10 03 stayed ResponsePending (7F 10 78); remained in default session.");
+        }
+        if (r1 != null && r1.startsWith("50")) {
+            return new SessionAttempt(null, "Unexpected session echo (" + r1 + ") for 10 03; remained in default session.");
+        }
+        if (r1 == null || r1.startsWith("7F10")) {
+            String r2 = querySessionWithPendingWait("1092", "92");
+            if (r2 != null && r2.startsWith("5092")) return new SessionAttempt("1092", "");
+            if (IsoTp.isPending(r2)) {
+                return new SessionAttempt(null, "Extended session 10 92 stayed ResponsePending (7F 10 78); remained in default session.");
+            }
+            if (r2 != null && r2.startsWith("50")) {
+                return new SessionAttempt(null, "Unexpected session echo (" + r2 + ") for 10 92; remained in default session.");
+            }
+        }
+        return new SessionAttempt(null, "");
+    }
+
+    private String querySessionWithPendingWait(String cmd, String expectedSubFunc) throws IOException {
+        String reply = queryIsoTp(link, cmd);
+        int waits = 0;
+        while (IsoTp.isPending(reply) && waits < 3 && !cancel.cancelled()) {
+            waits++;
+            try {
+                sleeper.pause(150L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            String next = queryIsoTp(link, cmd);
+            if (next != null) reply = next;
+            if (reply != null && reply.startsWith("50" + expectedSubFunc)) break;
+        }
+        return reply;
+    }
+
+    private boolean closeSessionQuietly(String closeCmd) {
+        try {
+            String reply = queryIsoTp(cleanupLink, closeCmd);
+            String expectedSub = closeCmd.length() >= 4 ? closeCmd.substring(2, 4) : "";
+            return reply != null && reply.startsWith("50" + expectedSub);
+        } catch (IOException | SecurityException ignored) {
+            return false;
+        }
+    }
+
+    private PidReading probePid(PidSpec spec, byte[] baseline, int existingChanges, long elapsedMs) throws IOException {
         String cmd = spec.cmdHex();
         String payload = queryIsoTp(link, cmd);
         if (payload == null || payload.isEmpty()) {
             return new PidReading(spec.pid, spec.group, spec.name, PidStatus.NO_DATA,
-                    null, "", null, "", existingChanges);
+                    null, "", null, "", existingChanges, "NO DATA", elapsedMs);
         }
         String expectedPrefix = String.format(Locale.ROOT, "61%02X", spec.pid);
         if (payload.startsWith(expectedPrefix)) {
@@ -575,19 +729,19 @@ final class EnhancedEngineScan {
             byte[] data = hexToBytes(bodyHex);
             if (data == null) {
                 return new PidReading(spec.pid, spec.group, spec.name, PidStatus.ERROR,
-                        null, "", null, "", existingChanges);
+                        null, "", null, "", existingChanges, "malformed payload", elapsedMs);
             }
             ByteDiff diff = baseline == null ? new ByteDiff(null, null, "") : diffPayloads(baseline, data);
             return new PidReading(spec.pid, spec.group, spec.name, PidStatus.OK,
-                    data, "", diff.changedIndices, diff.summary, existingChanges);
+                    data, "", diff.changedIndices, diff.summary, existingChanges, "", elapsedMs);
         }
         if (payload.startsWith("7F21") && payload.length() >= 6) {
             String nrc = payload.substring(4, 6);
             return new PidReading(spec.pid, spec.group, spec.name, PidStatus.NRC,
-                    null, nrc, null, "", existingChanges);
+                    null, nrc, null, "", existingChanges, "NRC 0x" + nrc, elapsedMs);
         }
         return new PidReading(spec.pid, spec.group, spec.name, PidStatus.ERROR,
-                null, "", null, "", existingChanges);
+                null, "", null, "", existingChanges, "unexpected reply", elapsedMs);
     }
 
     private String queryIsoTp(Etacs.Exchange ex, String cmd) throws IOException {
@@ -600,7 +754,6 @@ final class EnhancedEngineScan {
         try {
             return IsoTp.assemble(raw, ENGINE_RX, cmd);
         } catch (IllegalArgumentException e) {
-            // Fallback to single-frame parser in case adapter emitted an unpadded short frame.
             return IsoTp.parseRawReply(raw, ENGINE_RX, cmd);
         }
     }
@@ -657,9 +810,6 @@ final class EnhancedEngineScan {
                 || "11".equalsIgnoreCase(nrcHex);
     }
 
-    /**
-     * Pure-JVM byte and bit-level comparator between a baseline payload and a current payload.
-     */
     static ByteDiff diffPayloads(byte[] baseline, byte[] current) {
         if (baseline == null || current == null) {
             return new ByteDiff(new int[0], Collections.<BitTransition>emptyList(), "");

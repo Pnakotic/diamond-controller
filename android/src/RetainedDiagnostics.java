@@ -25,6 +25,7 @@ final class RetainedDiagnostics {
     static final String PENDING_MD_FILE = "pending_inspection_report.md";
     static final String PENDING_GPX_FILE = "pending_trip_track.gpx";
     static final String PENDING_TXT_FILE = "pending_diag_export.txt";
+    static final String PENDING_TRENDS_MD_FILE = "pending_trip_trends.md";
     static final String PENDING_ZIP_FILE = "pending_vault_backup.zip";
     private static final String CACHE_MAGIC = "DC_CACHE_V1:";
 
@@ -319,11 +320,23 @@ final class RetainedDiagnostics {
         clearCacheFile(cacheDir, PENDING_TXT_FILE);
     }
 
-    static boolean writePendingZip(File cacheDir, byte[] zipBytes, int reqCode) {
-        return writeCacheFile(cacheDir, PENDING_ZIP_FILE, zipBytes, reqCode);
+    static boolean writePendingTrendsMarkdown(File cacheDir, byte[] mdBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_TRENDS_MD_FILE, mdBytes, reqCode);
     }
-    static byte[] readPendingZip(File cacheDir, int expectedReqCode) {
-        return readCacheFile(cacheDir, PENDING_ZIP_FILE, 64 * 1024 * 1024, expectedReqCode);
+    static byte[] readPendingTrendsMarkdown(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_TRENDS_MD_FILE, 4 * 1024 * 1024, expectedReqCode);
+    }
+    static void clearPendingTrendsMarkdown(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_TRENDS_MD_FILE);
+    }
+
+    /**
+     * Returns the cache file path used to stream trip vault ZIP backups directly to/from disk
+     * without buffering the entire archive in memory or on the UI thread (#163).
+     */
+    static File pendingZipFile(File cacheDir) {
+        if (cacheDir == null) return null;
+        return new File(cacheDir, PENDING_ZIP_FILE);
     }
     static void clearPendingZip(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_ZIP_FILE);

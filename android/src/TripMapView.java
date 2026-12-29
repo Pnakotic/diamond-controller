@@ -10,6 +10,7 @@ import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewParent;
 
 import java.util.*;
@@ -17,10 +18,32 @@ import java.util.*;
 /**
  * Zero-dependency native Android Canvas view rendering a color-graded GPS Route Heatmap
  * with optional opt-in OpenStreetMap road map tiles, interactive pinch-zoom (1x–8x),
- * drag panning, double-tap / Reset pill, tap-to-inspect telemetry HUD, proportional scale bar,
- * Start (A), Finish (B), alert pins, and color legend directly inside MainActivity.
+ * pointer-ID-tracked drag panning (#170), double-tap / Reset pill, tap-to-inspect telemetry HUD,
+ * preserved viewport state across metric switches (#171), proportional scale bar, Start (A),
+ * Finish (B), alert pins, and color legend directly inside MainActivity.
  */
 final class TripMapView extends View {
+    /** Persistable viewport & selection snapshot so switching heatmap metrics keeps zoom/pan (#171). */
+    static final class ViewState {
+        final String tripId;
+        final float userScale;
+        final float panX;
+        final float panY;
+        final int selectedPtIdx;
+
+        ViewState(String tripId, float userScale, float panX, float panY, int selectedPtIdx) {
+            this.tripId = tripId == null ? "" : tripId;
+            this.userScale = userScale;
+            this.panX = panX;
+            this.panY = panY;
+            this.selectedPtIdx = selectedPtIdx;
+        }
+    }
+
+    interface StateListener {
+        void onStateChanged(ViewState state);
+    }
+
     private TripRecorder.TripSummary trip;
     private String lastTripId = "";
     private String metric = "Vehicle speed";
@@ -32,9 +55,16 @@ final class TripMapView extends View {
     private float panX = 0f;
     private float panY = 0f;
     private int selectedPtIdx = -1;
+    private StateListener stateListener;
+
+    // Multi-touch pointer tracking (#170)
+    private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private boolean dragging;
+    private float downTouchX;
+    private float downTouchY;
     private float lastTouchX;
     private float lastTouchY;
+    private final float touchSlopSq;
 
     private MapProjection.Viewport lastViewport;
     private List<double[]> lastPts = Collections.emptyList();
@@ -62,6 +92,8 @@ final class TripMapView extends View {
 
     TripMapView(Context ctx) {
         super(ctx);
+        float slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+        touchSlopSq = slop * slop;
         outlinePaint.setStyle(Paint.Style.STROKE);
         outlinePaint.setStrokeCap(Paint.Cap.ROUND);
         segPaint.setStyle(Paint.Style.STROKE);
@@ -83,9 +115,16 @@ final class TripMapView extends View {
                     panY = fy - (fy - panY) * ratio;
                     userScale = nextScale;
                     clampPan();
+                    notifyStateChanged();
                     invalidate();
                 }
                 return true;
+            }
+
+            @Override public void onScaleEnd(ScaleGestureDetector detector) {
+                // Force rebase on next single-finger move so lifting one finger never causes a jump (#170).
+                dragging = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
             }
         });
 
@@ -104,6 +143,7 @@ final class TripMapView extends View {
                     panX = -(e.getX() - cx) * (userScale - 1.0f);
                     panY = -(e.getY() - cy) * (userScale - 1.0f);
                     clampPan();
+                    notifyStateChanged();
                     invalidate();
                 }
                 return true;
@@ -127,6 +167,7 @@ final class TripMapView extends View {
                     int hit = lastViewport.nearestPointIndex(lastPts, x, y, 28.0 * dp);
                     if (hit != selectedPtIdx) {
                         selectedPtIdx = hit;
+                        notifyStateChanged();
                         invalidate();
                     }
                     if (hit >= 0) return true;
@@ -145,6 +186,31 @@ final class TripMapView extends View {
     @Override protected void onDetachedFromWindow() {
         OsmTileCache.cancelListenersForOwner(this);
         super.onDetachedFromWindow();
+    }
+
+    void setStateListener(StateListener listener) {
+        this.stateListener = listener;
+    }
+
+    ViewState captureState() {
+        return new ViewState(lastTripId, userScale, panX, panY, selectedPtIdx);
+    }
+
+    /** Restores viewport zoom/pan/selection only when the saved state matches the current tripId (#171). */
+    void restoreState(ViewState state) {
+        if (state == null || lastTripId.isEmpty() || !lastTripId.equals(state.tripId)) return;
+        this.userScale = Math.max(1.0f, Math.min(8.0f, state.userScale));
+        this.panX = state.panX;
+        this.panY = state.panY;
+        this.selectedPtIdx = state.selectedPtIdx;
+        invalidate();
+    }
+
+    private void notifyStateChanged() {
+        StateListener l = stateListener;
+        if (l != null && !lastTripId.isEmpty()) {
+            l.onStateChanged(captureState());
+        }
     }
 
     void setData(TripRecorder.TripSummary trip, String metric, boolean darkTheme) {
@@ -175,6 +241,7 @@ final class TripMapView extends View {
         userScale = 1.0f;
         panX = 0f;
         panY = 0f;
+        notifyStateChanged();
         invalidate();
     }
 
@@ -189,8 +256,11 @@ final class TripMapView extends View {
             panY = 0f;
             return;
         }
-        float maxPanX = getWidth() * (userScale - 1.0f) * 0.75f + getWidth() * 0.25f;
-        float maxPanY = getHeight() * (userScale - 1.0f) * 0.75f + getHeight() * 0.25f;
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        float maxPanX = w * (userScale - 1.0f) * 0.75f + w * 0.25f;
+        float maxPanY = h * (userScale - 1.0f) * 0.75f + h * 0.25f;
         panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
         panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
     }
@@ -206,43 +276,89 @@ final class TripMapView extends View {
         int action = event.getActionMasked();
         switch (action) {
             case MotionEvent.ACTION_DOWN:
-                lastTouchX = event.getX();
-                lastTouchY = event.getY();
+                activePointerId = event.getPointerId(0);
+                downTouchX = lastTouchX = event.getX(0);
+                downTouchY = lastTouchY = event.getY(0);
                 dragging = false;
                 if (parent != null && isTransformed()) {
                     parent.requestDisallowInterceptTouchEvent(true);
                 }
                 break;
+
             case MotionEvent.ACTION_POINTER_DOWN:
                 if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
                 dragging = false;
                 break;
+
+            case MotionEvent.ACTION_POINTER_UP: {
+                // Rebase active pointer cleanly onto a remaining finger so lifting either finger never jumps (#170).
+                int liftedIdx = event.getActionIndex();
+                int liftedId = event.getPointerId(liftedIdx);
+                if (liftedId == activePointerId || activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                    int newIdx = (liftedIdx == 0) ? 1 : 0;
+                    if (newIdx < event.getPointerCount()) {
+                        activePointerId = event.getPointerId(newIdx);
+                        downTouchX = lastTouchX = event.getX(newIdx);
+                        downTouchY = lastTouchY = event.getY(newIdx);
+                    } else {
+                        activePointerId = MotionEvent.INVALID_POINTER_ID;
+                    }
+                } else {
+                    int curIdx = event.findPointerIndex(activePointerId);
+                    if (curIdx >= 0) {
+                        downTouchX = lastTouchX = event.getX(curIdx);
+                        downTouchY = lastTouchY = event.getY(curIdx);
+                    }
+                }
+                dragging = false;
+                break;
+            }
+
             case MotionEvent.ACTION_MOVE:
-                if (scaleDetector.isInProgress()) {
+                if (scaleDetector.isInProgress() || event.getPointerCount() > 1) {
                     if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
                     dragging = false;
-                } else if (event.getPointerCount() == 1 && isTransformed()) {
-                    float dx = event.getX() - lastTouchX;
-                    float dy = event.getY() - lastTouchY;
-                    if (!dragging && (dx * dx + dy * dy) > 16f) {
-                        dragging = true;
+                } else if (isTransformed()) {
+                    int ptrIdx = activePointerId == MotionEvent.INVALID_POINTER_ID
+                            ? -1 : event.findPointerIndex(activePointerId);
+                    if (ptrIdx < 0) {
+                        // First single-finger move after pinch end: rebase cleanly without panning (#170).
+                        activePointerId = event.getPointerId(0);
+                        downTouchX = lastTouchX = event.getX(0);
+                        downTouchY = lastTouchY = event.getY(0);
+                        dragging = false;
+                        break;
                     }
-                    if (dragging) {
+                    float curX = event.getX(ptrIdx);
+                    float curY = event.getY(ptrIdx);
+                    if (!dragging) {
+                        float cumDx = curX - downTouchX;
+                        float cumDy = curY - downTouchY;
+                        if ((cumDx * cumDx + cumDy * cumDy) >= touchSlopSq) {
+                            dragging = true;
+                            lastTouchX = curX;
+                            lastTouchY = curY;
+                        }
+                    } else {
                         if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
-                        panX += dx;
-                        panY += dy;
+                        panX += (curX - lastTouchX);
+                        panY += (curY - lastTouchY);
+                        lastTouchX = curX;
+                        lastTouchY = curY;
                         clampPan();
+                        notifyStateChanged();
                         invalidate();
                     }
-                    lastTouchX = event.getX();
-                    lastTouchY = event.getY();
                 }
                 break;
+
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 dragging = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
                 if (parent != null) parent.requestDisallowInterceptTouchEvent(false);
                 break;
+
             default:
                 break;
         }
@@ -290,11 +406,10 @@ final class TripMapView extends View {
         boolean hasMeasured = !Double.isInfinite(minV);
         if (!hasMeasured) { minV = 0.0; maxV = 1.0; }
 
+        clampPan();
         float legendStripH = 30f * dp;
         float mapH = Math.max(60f * dp, h - legendStripH);
         float padPx = 22f * dp;
-        // Fit route independently of tile budget (#143) with date-line shortest-arc unwrapping (#150),
-        // then apply interactive pinch-zoom and pan offsets.
         MapProjection.Viewport baseVp = MapProjection.Viewport.fitRoute(pts, w, mapH, padPx, 20);
         MapProjection.Viewport vp = baseVp.transformed(userScale, panX, panY, 20);
         lastViewport = vp;
@@ -379,7 +494,6 @@ final class TripMapView extends View {
             drawRouteSegment(canvas, prevX, prevY, exFinal, eyFinal, pEnd[2], hasMeasured, minV, vSpan, missingColor);
         }
 
-        // Alert pins
         pinPaint.setStyle(Paint.Style.FILL);
         pinPaint.setColor(0xFFDC2626);
         for (TripRecorder.AlertEvent ae : trip.alertEvents) {
@@ -389,13 +503,11 @@ final class TripMapView extends View {
             canvas.drawCircle(ax, ay, 4f * dp, pinPaint);
         }
 
-        // Start (A) & End (B) pins
         double[] p0 = pts.get(0);
         double[] pN = pts.get(pts.size() - 1);
         drawBadgePin(canvas, (float) vp.projectX(p0[1]), (float) vp.projectY(p0[0]), 0xFF0A6E4C, "A", dp);
         drawBadgePin(canvas, (float) vp.projectX(pN[1]), (float) vp.projectY(pN[0]), 0xFFB91C1C, "B", dp);
 
-        // Inspected point ring & HUD callout
         TripRecorder.ChannelStats cs = trip.channels.get(metric);
         String unit = (cs != null && !cs.unit.isEmpty()) ? (" " + cs.unit) : "";
         if (selectedPtIdx >= 0 && selectedPtIdx < pts.size() && selectedPtIdx < gpsSamples.size()) {
@@ -411,7 +523,6 @@ final class TripMapView extends View {
             drawInspectHud(canvas, sample, sp[2], unit, w, mapH, dp);
         }
 
-        // Top-left attribution / loading / retry badge when OSM road map is enabled (#145, #149)
         retryBadgeRect.setEmpty();
         if (showRoadMap && tilesTotal > 0) {
             String badge;
@@ -439,7 +550,6 @@ final class TripMapView extends View {
             canvas.drawText(badge, 13f * dp, 19.5f * dp, textPaint);
         }
 
-        // Top-right Reset zoom pill when zoomed or panned
         resetBtnRect.setEmpty();
         if (isTransformed()) {
             String resetLbl = String.format(Locale.ROOT, "Reset %.1fx", userScale);
@@ -453,10 +563,8 @@ final class TripMapView extends View {
             canvas.drawText(resetLbl, w - 15f * dp, 19.5f * dp, textPaint);
         }
 
-        // Proportional metric scale bar at bottom-right of map area
         drawScaleBar(canvas, vp, w - 10f * dp, mapH - 10f * dp, dp);
 
-        // Solid legend strip at bottom so text is always crisp over street tiles
         bgPaint.setColor(darkTheme ? 0xF0102027 : 0xF4EEF5F8);
         canvas.drawRect(0f, mapH, w, h, bgPaint);
         gridPaint.setColor(darkTheme ? 0xFF243F4C : 0xFFCDE0E7);

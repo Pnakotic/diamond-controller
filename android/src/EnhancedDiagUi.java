@@ -61,7 +61,9 @@ final class EnhancedDiagUi {
         if (!r.changeLog.isEmpty()) {
             LinearLayout logCard = makeCard(ctx, theme, theme.amberBg, theme.amberText);
             TextView lt = new TextView(ctx);
-            lt.setText("Live Byte / Bit Transitions (" + r.changeLog.size() + ")");
+            lt.setText(r.totalObservedChanges > r.changeLog.size()
+                    ? ("Live Byte / Bit Transitions (latest " + r.changeLog.size() + " of " + r.totalObservedChanges + " observed)")
+                    : ("Live Byte / Bit Transitions (" + r.changeLog.size() + ")"));
             lt.setTextSize(13);
             lt.setTypeface(Typeface.DEFAULT_BOLD);
             lt.setTextColor(theme.amberText);
@@ -118,17 +120,25 @@ final class EnhancedDiagUi {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.VERTICAL);
             row.setPadding(dp(ctx, 8), dp(ctx, 6), dp(ctx, 8), dp(ctx, 6));
-            if (rd.changed()) {
+            if (rd.stale()) {
+                row.setBackground(theme.borderedPanel(theme.rustBg, theme.rust, dp(ctx, 8), dp(ctx, 1)));
+            } else if (rd.changed()) {
                 row.setBackground(theme.borderedPanel(theme.amberBg, theme.amberText, dp(ctx, 8), dp(ctx, 1)));
             } else {
                 row.setBackground(theme.borderedPanel(theme.surfaceMuted, theme.border, dp(ctx, 8), dp(ctx, 1)));
             }
 
             TextView title = new TextView(ctx);
-            title.setText(rd.pidHex + " · " + rd.name + " (" + rd.byteCount() + " B)");
+            String titleStr = rd.pidHex + " · " + rd.name + " (" + rd.byteCount() + " B)";
+            if (rd.stale()) {
+                titleStr += String.format(Locale.ROOT, "  [STALE: %s · last good +%.1fs]",
+                        rd.staleReason.isEmpty() ? "no reply" : rd.staleReason,
+                        rd.lastFreshElapsedMs / 1000.0);
+            }
+            title.setText(titleStr);
             title.setTextSize(12.5f);
             title.setTypeface(Typeface.DEFAULT_BOLD);
-            title.setTextColor(rd.changed() ? theme.amberText : theme.textPrimary);
+            title.setTextColor(rd.stale() ? theme.rust : (rd.changed() ? theme.amberText : theme.textPrimary));
             row.addView(title);
 
             TextView hex = new TextView(ctx);
@@ -168,15 +178,16 @@ final class EnhancedDiagUi {
         banner.setOrientation(LinearLayout.VERTICAL);
         banner.setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12));
         boolean hasToggles = !r.toggles.isEmpty();
+        boolean allStale = r.totalRespondingPids() == 0 && r.totalStalePids() > 0;
         banner.setBackground(theme.borderedPanel(
-                hasToggles ? theme.amberBg : theme.accentSoft,
-                hasToggles ? theme.amberText : theme.accent, dp(ctx, 14), dp(ctx, 1)));
+                allStale ? theme.rustBg : (hasToggles ? theme.amberBg : theme.accentSoft),
+                allStale ? theme.rust : (hasToggles ? theme.amberText : theme.accent), dp(ctx, 14), dp(ctx, 1)));
 
         TextView head = new TextView(ctx);
         head.setText((r.liveActive ? "LIVE · " : "") + r.mode.title);
         head.setTextSize(15);
         head.setTypeface(Typeface.DEFAULT_BOLD);
-        head.setTextColor(hasToggles ? theme.amberText : theme.accentSoftText);
+        head.setTextColor(allStale ? theme.rust : (hasToggles ? theme.amberText : theme.accentSoftText));
         banner.addView(head);
 
         StringBuilder sub = new StringBuilder();
@@ -203,7 +214,9 @@ final class EnhancedDiagUi {
         if (!r.toggles.isEmpty()) {
             LinearLayout togCard = makeCard(ctx, theme, theme.amberBg, theme.amberText);
             TextView tt = new TextView(ctx);
-            tt.setText("Detected Switch / Bit Toggles (" + r.toggles.size() + ")");
+            tt.setText(r.totalObservedToggles > r.toggles.size()
+                    ? ("Detected Switch / Bit Toggles (latest " + r.toggles.size() + " of " + r.totalObservedToggles + " observed)")
+                    : ("Detected Switch / Bit Toggles (" + r.toggles.size() + ")"));
             tt.setTextSize(13);
             tt.setTypeface(Typeface.DEFAULT_BOLD);
             tt.setTextColor(theme.amberText);
@@ -233,12 +246,14 @@ final class EnhancedDiagUi {
             LinearLayout card = makeCard(ctx, theme, theme.surface, theme.border);
             TextView mh = new TextView(ctx);
             String badge = m.status == EtacsLiveData.ModuleStatus.OK ? "OK"
-                    : (m.status == EtacsLiveData.ModuleStatus.NO_DATA ? "AWAKE · NO 21xx"
-                    : (m.status == EtacsLiveData.ModuleStatus.NO_REPLY ? "SILENT" : "SETUP ERR"));
+                    : (m.status == EtacsLiveData.ModuleStatus.NO_DATA ? "AWAKE · NO FRESH 21xx"
+                    : (m.status == EtacsLiveData.ModuleStatus.SESSION_ERROR ? "SESSION ERR"
+                    : (m.status == EtacsLiveData.ModuleStatus.NO_REPLY ? "SILENT" : "SETUP ERR")));
             mh.setText(m.name + " (" + m.txId + " → " + m.rxId + ") · " + badge);
             mh.setTextSize(13.5f);
             mh.setTypeface(Typeface.DEFAULT_BOLD);
-            mh.setTextColor(m.status == EtacsLiveData.ModuleStatus.OK ? theme.accent : theme.textPrimary);
+            mh.setTextColor(m.status == EtacsLiveData.ModuleStatus.OK ? theme.accent
+                    : (m.status == EtacsLiveData.ModuleStatus.SESSION_ERROR ? theme.rust : theme.textPrimary));
             card.addView(mh);
 
             StringBuilder meta = new StringBuilder();
@@ -264,17 +279,25 @@ final class EnhancedDiagUi {
                 LinearLayout row = new LinearLayout(ctx);
                 row.setOrientation(LinearLayout.VERTICAL);
                 row.setPadding(dp(ctx, 8), dp(ctx, 6), dp(ctx, 8), dp(ctx, 6));
-                if (p.changed()) {
+                if (p.stale) {
+                    row.setBackground(theme.borderedPanel(theme.rustBg, theme.rust, dp(ctx, 8), dp(ctx, 1)));
+                } else if (p.changed()) {
                     row.setBackground(theme.borderedPanel(theme.amberBg, theme.amberText, dp(ctx, 8), dp(ctx, 1)));
                 } else {
                     row.setBackground(theme.borderedPanel(theme.surfaceMuted, theme.border, dp(ctx, 8), dp(ctx, 1)));
                 }
 
                 TextView pt = new TextView(ctx);
-                pt.setText(p.pidHex + " · " + p.label + " (" + p.byteCount() + " B)");
+                String ptStr = p.pidHex + " · " + p.label + " (" + p.byteCount() + " B)";
+                if (p.stale) {
+                    ptStr += String.format(Locale.ROOT, "  [STALE: %s · last good +%.1fs]",
+                            p.staleReason.isEmpty() ? "no reply" : p.staleReason,
+                            p.lastFreshElapsedMs / 1000.0);
+                }
+                pt.setText(ptStr);
                 pt.setTextSize(12f);
                 pt.setTypeface(Typeface.DEFAULT_BOLD);
-                pt.setTextColor(p.changed() ? theme.amberText : theme.textPrimary);
+                pt.setTextColor(p.stale ? theme.rust : (p.changed() ? theme.amberText : theme.textPrimary));
                 row.addView(pt);
 
                 TextView hex = new TextView(ctx);

@@ -364,10 +364,11 @@ final class VehicleCheck {
             if (cancel.cancelled()) return "Check cancelled.";
             result = "Interrupted or invalid reply at " + current + ". Reconnect and retry.";
         }
-        // Never send another command while waiting for the previous prompt (#98).
-        if (changed && atPrompt && !cancel.cancelled() && !isTimedOut()) {
+        // Never send another command while waiting for the previous prompt (#98),
+        // but DO reset the adapter on cooperative Stop once back at a known prompt (#152).
+        if (changed && atPrompt && !isTimedOut()) {
             try {
-                if (!query("ATD").equals("OK")) result += " Power-cycle the adapter after use.";
+                if (!queryCleanup("ATD").equals("OK")) result += " Power-cycle the adapter after use.";
             } catch (IOException | SecurityException e) {
                 result += " Adapter cleanup interrupted.";
             }
@@ -425,10 +426,10 @@ final class VehicleCheck {
             return runEnhancedEngine(EnhancedEngineScan.ProbeScope.LIVE_WATCH);
         }
         if (mode == Mode.ETACS_LIVE_DATA) {
-            return runEtacsLiveData(EtacsLiveData.ScanMode.ETACS_LIVE_WATCH);
+            return runEtacsLiveData(bitmap(first.get(source)), EtacsLiveData.ScanMode.ETACS_LIVE_WATCH);
         }
         if (mode == Mode.BODY_STATUS_SCAN) {
-            return runEtacsLiveData(EtacsLiveData.ScanMode.BODY_STATUS_SNAPSHOT);
+            return runEtacsLiveData(bitmap(first.get(source)), EtacsLiveData.ScanMode.BODY_STATUS_SNAPSHOT);
         }
         if (mode == Mode.CLEAR_MODULE_DTCS) {
             return clearModuleDtcs(bitmap(first.get(source)));
@@ -1907,7 +1908,14 @@ final class VehicleCheck {
         return enhancedEngineReport.scope.title + ": " + enhancedEngineReport.headline() + ".";
     }
 
-    private String runEtacsLiveData(EtacsLiveData.ScanMode scanMode) throws IOException {
+    private String runEtacsLiveData(BitSet first, EtacsLiveData.ScanMode scanMode) throws IOException {
+        publish("Checking engine and road speed…");
+        if (!"7E8".equals(source) || first == null || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid)) {
+            throw new Failure("Expected ASX engine response missing. ETACS / body scan skipped.");
+        }
+        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source))) {
+            throw new Failure("Zero RPM and zero speed required. ETACS / body scan skipped.");
+        }
         String ts = timestamp();
         EtacsLiveData scanner = new EtacsLiveData(
                 this::query, this::queryCleanup, display,
