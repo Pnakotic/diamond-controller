@@ -350,9 +350,24 @@ final class PdfReportWriter {
         drawRouteHeatmap(title, pts, minVal, maxVal, unit, alertPins, null);
     }
 
+    private static boolean isFinite(double v) {
+        return !Double.isNaN(v) && !Double.isInfinite(v);
+    }
+
     void drawRouteHeatmap(String title, List<double[]> pts, double minVal, double maxVal,
                           String unit, List<double[]> alertPins, MapBackgroundImage bgMap) {
         if (pts == null || pts.size() < 2) return;
+        List<double[]> validPts = new ArrayList<>(pts.size());
+        for (double[] p : pts) {
+            if (p != null && p.length >= 3 && isFinite(p[0]) && isFinite(p[1])) {
+                validPts.add(p);
+            }
+        }
+        if (validPts.size() < 2) return;
+        if (!isFinite(minVal) || !isFinite(maxVal)) {
+            minVal = 0.0;
+            maxVal = 1.0;
+        }
         float boxH = 220f;
         ensureSpace(boxH + 28f);
         drawSubHeader(title);
@@ -364,7 +379,7 @@ final class PdfReportWriter {
 
         fillRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.965f, 0.980f, 0.985f);
 
-        MapProjection.Bounds bounds = MapProjection.computeBounds(pts);
+        MapProjection.Bounds bounds = MapProjection.computeBounds(validPts);
         double minLat = bounds.minLat, maxLat = bounds.maxLat;
         double minLon = bounds.minLon, maxLon = bounds.maxLon;
         double centerLon = bounds.centerLon;
@@ -398,13 +413,14 @@ final class PdfReportWriter {
         }
         strokeRect(MARGIN_X, bottomY, CONTENT_W, boxH, 0.78f, 0.85f, 0.88f, 0.8f);
 
-        // Downsample to <= 500 segments for crisp compact vector PDF
-        int step = Math.max(1, pts.size() / 500);
+        // Downsample to <= 500 segments for crisp compact vector PDF; draw missing-metric segments in grey (#227)
+        int step = Math.max(1, validPts.size() / 500);
         double valSpan = Math.max(1e-6, maxVal - minVal);
+        final float[] neutralGrey = {0.56f, 0.64f, 0.68f};
         float prevX = 0f, prevY = 0f;
         boolean hasPrev = false;
-        for (int i = 0; i < pts.size(); i += step) {
-            double[] p = pts.get(i);
+        for (int i = 0; i < validPts.size(); i += step) {
+            double[] p = validPts.get(i);
             double uLon = MapProjection.nearestLon(p[1], centerLon);
             float px = hasBgMap
                     ? projectBgX(bgMap.viewport, p[1])
@@ -413,8 +429,9 @@ final class PdfReportWriter {
                     ? projectBgY(bgMap.viewport, p[0], bottomY + padB, mapAreaH)
                     : offY + (float) ((p[0] - minLat) * scale);
             if (hasPrev) {
-                float t = (float) Math.max(0.0, Math.min(1.0, (p[2] - minVal) / valSpan));
-                float[] rgb = heatColor(t);
+                float[] rgb = isFinite(p[2])
+                        ? heatColor((float) Math.max(0.0, Math.min(1.0, (p[2] - minVal) / valSpan)))
+                        : neutralGrey;
                 if (hasBgMap) {
                     cur.append(String.format(Locale.ROOT, "q 4.00 w 1 J 1 1 1 RG %.2f %.2f m %.2f %.2f l S Q\n",
                             prevX, prevY, px, py));
@@ -427,7 +444,7 @@ final class PdfReportWriter {
             hasPrev = true;
         }
         // Ensure last point connects
-        double[] lastPt = pts.get(pts.size() - 1);
+        double[] lastPt = validPts.get(validPts.size() - 1);
         double lastULon = MapProjection.nearestLon(lastPt[1], centerLon);
         float lastX = hasBgMap
                 ? projectBgX(bgMap.viewport, lastPt[1])
@@ -436,8 +453,9 @@ final class PdfReportWriter {
                 ? projectBgY(bgMap.viewport, lastPt[0], bottomY + padB, mapAreaH)
                 : offY + (float) ((lastPt[0] - minLat) * scale);
         if (hasPrev && (Math.abs(lastX - prevX) > 0.2f || Math.abs(lastY - prevY) > 0.2f)) {
-            float t = (float) Math.max(0.0, Math.min(1.0, (lastPt[2] - minVal) / valSpan));
-            float[] rgb = heatColor(t);
+            float[] rgb = isFinite(lastPt[2])
+                    ? heatColor((float) Math.max(0.0, Math.min(1.0, (lastPt[2] - minVal) / valSpan)))
+                    : neutralGrey;
             if (hasBgMap) {
                 cur.append(String.format(Locale.ROOT, "q 4.00 w 1 J 1 1 1 RG %.2f %.2f m %.2f %.2f l S Q\n",
                         prevX, prevY, lastX, lastY));
@@ -451,6 +469,7 @@ final class PdfReportWriter {
             int maxPins = Math.min(alertPins.size(), 30);
             for (int i = 0; i < maxPins; i++) {
                 double[] ap = alertPins.get(i);
+                if (ap == null || ap.length < 2 || !isFinite(ap[0]) || !isFinite(ap[1])) continue;
                 double apULon = MapProjection.nearestLon(ap[1], centerLon);
                 float ax = hasBgMap
                         ? projectBgX(bgMap.viewport, ap[1])
@@ -465,7 +484,7 @@ final class PdfReportWriter {
         }
 
         // Start (A, green) & End (B, crimson) markers
-        double[] firstPt = pts.get(0);
+        double[] firstPt = validPts.get(0);
         double firstULon = MapProjection.nearestLon(firstPt[1], centerLon);
         float startX = hasBgMap
                 ? projectBgX(bgMap.viewport, firstPt[1])
@@ -560,6 +579,13 @@ final class PdfReportWriter {
     void drawLineChart(String title, String unit, List<double[]> series, double durationSec,
                        float r, float g, float b, String statsText) {
         if (series == null || series.size() < 2) return;
+        List<double[]> valid = new ArrayList<>(series.size());
+        for (double[] pt : series) {
+            if (pt != null && pt.length >= 2 && isFinite(pt[0]) && isFinite(pt[1])) {
+                valid.add(pt);
+            }
+        }
+        if (valid.size() < 2) return;
         float boxH = 112f;
         ensureSpace(boxH + 22f);
 
@@ -575,8 +601,8 @@ final class PdfReportWriter {
         }
 
         double minV = Double.POSITIVE_INFINITY, maxV = Double.NEGATIVE_INFINITY;
-        double maxT = Math.max(1.0, durationSec);
-        for (double[] pt : series) {
+        double maxT = Math.max(1.0, isFinite(durationSec) ? durationSec : 1.0);
+        for (double[] pt : valid) {
             if (pt[1] < minV) minV = pt[1];
             if (pt[1] > maxV) maxV = pt[1];
             if (pt[0] > maxT) maxT = pt[0];
@@ -610,17 +636,17 @@ final class PdfReportWriter {
         drawText(plotX + plotW - endW, bottomY + 6f, "F1", 7.2f, 0.38f, 0.46f, 0.50f, endLbl);
 
         // Vector polyline (downsampled to <= 450 points)
-        int step = Math.max(1, series.size() / 450);
+        int step = Math.max(1, valid.size() / 450);
         StringBuilder path = new StringBuilder();
         boolean first = true;
-        for (int i = 0; i < series.size(); i += step) {
-            double[] pt = series.get(i);
+        for (int i = 0; i < valid.size(); i += step) {
+            double[] pt = valid.get(i);
             float px = plotX + (float) ((pt[0] / maxT) * plotW);
             float py = plotY + (float) (((pt[1] - minV) / (maxV - minV)) * plotH);
             path.append(String.format(Locale.ROOT, "%.2f %.2f %s ", px, py, first ? "m" : "l"));
             first = false;
         }
-        double[] last = series.get(series.size() - 1);
+        double[] last = valid.get(valid.size() - 1);
         float lx = plotX + (float) ((last[0] / maxT) * plotW);
         float ly = plotY + (float) (((last[1] - minV) / (maxV - minV)) * plotH);
         path.append(String.format(Locale.ROOT, "%.2f %.2f l", lx, ly));

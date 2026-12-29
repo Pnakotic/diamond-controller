@@ -10,6 +10,7 @@ import java.util.*;
  */
 final class CodingFile {
     static final int FILE_SIZE = 1233;
+    private static final int MAX_FILE_SIZE = 1240;
     private static final int VIN_OFFSET = 5;
     private static final int YEAR_OFFSET = 68;
     private static final int DATE_OFFSET = 83;
@@ -74,8 +75,18 @@ final class CodingFile {
     static Record decode(byte[] file) {
         if (file == null) throw new IllegalArgumentException("Empty coding file.");
         int shift = hasUtf8Bom(file) ? 0 : -3;
-        if (file.length < shift + CRC_OFFSET) {
+        int crcPos = shift + CRC_OFFSET;
+        if (file.length < crcPos) {
             throw new IllegalArgumentException("Coding file is too short.");
+        }
+        if (file.length > shift + MAX_FILE_SIZE) {
+            throw new IllegalArgumentException("Coding file is too long.");
+        }
+        for (int i = 0; i < crcPos; i++) {
+            byte b = file[i];
+            if (b == '\n' || b == '\r') {
+                throw new IllegalArgumentException("Coding file cannot contain line breaks before CRC.");
+            }
         }
         String vin = readToken(file, shift + VIN_OFFSET);
         String part = readToken(file, shift + PART_OFFSET);
@@ -86,7 +97,6 @@ final class CodingFile {
         if (coding.length < 2) throw new IllegalArgumentException("Coding payload is too short.");
         String computed = crc16(primary);
         String declared = "";
-        int crcPos = shift + CRC_OFFSET;
         if (crcPos + 4 <= file.length) {
             declared = new String(file, crcPos, 4, StandardCharsets.US_ASCII).trim().toUpperCase(Locale.ROOT);
         }

@@ -19,7 +19,14 @@ final class IsoTp {
             }
             if (frame.startsWith("SEARCHING...")) frame = frame.substring(12);
             if (frame.isEmpty()) continue;
-            if (frame.equals("NODATA") && expected == 0) return null;
+            if (frame.equals("NODATA")) {
+                if (expected == 0) return null;
+                if (expected == 6 && data.length() == 6 && isPending(data.toString())) return data.toString();
+                throw new IllegalArgumentException();
+            }
+            if (frame.equals("STOPPED") && expected == 6 && data.length() == 6 && isPending(data.toString())) {
+                return data.toString();
+            }
             boolean obdMulti = request.equals("03") || request.equals("04")
                     || request.equals("07") || request.equals("0A") || request.startsWith("09");
             String header = obdMulti ? "7E[89A-F]" : source;
@@ -64,6 +71,63 @@ final class IsoTp {
     }
 
     /**
+     * Assembles a headed ISO-TP reply, falling back to {@link #parseRawReply} ONLY when the reply
+     * is headerless (no CAN ID headers for {@code source} present). Conflicting or truncated
+     * headed multi-frame replies return {@code null} instead of silently recovering a stale frame (#216).
+     */
+    static String assembleOrRaw(String reply, String source, String request) {
+        if (reply == null) return null;
+        try {
+            return assemble(reply, source, request);
+        } catch (IllegalArgumentException ex) {
+            if (containsHeadedCanFrame(reply, source, request)) {
+                return null;
+            }
+            return parseRawReply(reply, source, request);
+        }
+    }
+
+    static boolean containsHeadedCanFrame(String reply, String source, String request) {
+        if (reply == null) return false;
+        String srcClean = source == null ? "" : source.replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+        String reqClean = request == null ? "" : request.replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+        for (String line : reply.toUpperCase(Locale.ROOT).split("[\\r\\n]+")) {
+            String s = line.replaceAll("\\s+", "")
+                    .replace(">", "")
+                    .replace("SEARCHING...", "")
+                    .replace("SEARCHING", "");
+            if (!reqClean.isEmpty()) {
+                if (s.equals(reqClean)) continue;
+                if (s.startsWith(reqClean) && (srcClean.isEmpty() || !s.startsWith(srcClean))) {
+                    s = s.substring(reqClean.length());
+                }
+            }
+            if (isHeadedTargetFrame(s, srcClean)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isHeadedTargetFrame(String s, String srcClean) {
+        if (srcClean.isEmpty() || !s.startsWith(srcClean)) return false;
+        String rem = s.substring(srcClean.length());
+        if (rem.length() >= 4 && rem.length() <= 16 && rem.length() % 2 == 0) return true;
+        if (rem.length() >= 3 && rem.charAt(0) >= '1' && rem.charAt(0) <= '8'
+                && rem.length() == 1 + (rem.charAt(0) - '0') * 2) return true;
+        return false;
+    }
+
+    private static boolean isOtherCanHeader(String s, String srcClean) {
+        if (srcClean.length() != 3 || s.startsWith(srcClean)) return false;
+        if (!s.matches("[0-7][0-9A-F]{2}[0-9A-F]+")) return false;
+        if (s.length() % 2 == 1 && s.length() >= 7 && s.length() <= 19) return true;
+        if (s.length() >= 6 && s.length() <= 20) {
+            char dlc = s.charAt(3);
+            if (dlc >= '1' && dlc <= '8' && s.length() == 4 + (dlc - '0') * 2) return true;
+        }
+        return s.matches("7E[89A-F][0-9A-F]{4,}");
+    }
+
+    /**
      * Splits a multi-byte diagnostic payload into 8-byte ISO-TP CAN frames
      * (First Frame 10 LL + 6 bytes, Consecutive Frames 21..2F, 20.. + 7 bytes each, zero-padded to 8 bytes).
      */
@@ -102,7 +166,7 @@ final class IsoTp {
 
     /**
      * Parses a raw single-frame CAN reply returned under ATCAF0 (with or without the 3-char CAN header).
-     * Skips echoed requests, TesterPresent (3E/7E) frames, mismatched CAN headers (#40),
+     * Skips echoed requests, TesterPresent (3E/7E) frames, mismatched CAN headers (#40, #216),
      * and ResponsePending (7F xx 78) frames when a final reply follows.
      * Returns null if no frame is present, or "7Fxx78" if only ResponsePending was seen.
      */
@@ -131,14 +195,15 @@ final class IsoTp {
                 continue;
             }
             if (!srcClean.isEmpty()) {
-                if (s.startsWith(srcClean) && s.length() >= srcClean.length() + 4) {
+                if (isHeadedTargetFrame(s, srcClean)) {
                     s = s.substring(srcClean.length());
-                } else if (srcClean.length() == 3) {
-                    // Reject frames from other CAN IDs (standard odd-length 3+even, ATD1 3+1+16=20, or OBD 7E8..7EF) (#40).
-                    boolean hasOtherCanHeader = (s.length() % 2 == 1 && s.length() >= 7 && s.matches("[0-7][0-9A-F]{2}[0-9A-F]+"))
-                            || (s.length() == 20 && s.matches("[0-7][0-9A-F]{2}8[0-9A-F]{16}"))
-                            || s.matches("7E[89A-F][0-9A-F]{4,}");
-                    if (hasOtherCanHeader) continue;
+                    if (s.length() >= 3 && s.length() % 2 == 1
+                            && s.charAt(0) >= '1' && s.charAt(0) <= '8'
+                            && s.length() == 1 + (s.charAt(0) - '0') * 2) {
+                        s = s.substring(1);
+                    }
+                } else if (isOtherCanHeader(s, srcClean)) {
+                    continue;
                 }
             }
             if (s.length() == 17 && s.startsWith("8")) s = s.substring(1);

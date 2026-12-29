@@ -343,6 +343,12 @@ final class RetainedDiagnostics {
         clearCacheFile(cacheDir, PENDING_ZIP_FILE);
     }
 
+    /** Allocates a unique per-operation staged vault backup ZIP file so overlapping exports never clobber (#181). */
+    static File createPendingZipFile(File cacheDir, long opToken) {
+        if (cacheDir == null) return null;
+        return new File(cacheDir, "pending_vault_backup_" + opToken + ".zip");
+    }
+
     /**
      * Returns the cache file path used to stream single-trip report bundles (.zip) directly to/from
      * disk off the UI thread, isolated from the multi-trip vault backup archive.
@@ -353,6 +359,37 @@ final class RetainedDiagnostics {
     }
     static void clearPendingTripBundleZip(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_TRIP_BUNDLE_ZIP_FILE);
+    }
+
+    /** Allocates a unique per-operation staged trip bundle ZIP file so overlapping exports never clobber (#181). */
+    static File createPendingTripBundleZipFile(File cacheDir, long opToken) {
+        if (cacheDir == null) return null;
+        return new File(cacheDir, "pending_trip_bundle_" + opToken + ".zip");
+    }
+
+    static void deleteFileQuietly(File f) {
+        if (f != null && f.isFile()) {
+            try { f.delete(); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    /** Deletes orphaned staged ZIP files in cacheDir while preserving any actively owned files (#181). */
+    static void cleanupStalePendingZips(File cacheDir, File keepVault, File keepBundle) {
+        if (cacheDir == null || !cacheDir.isDirectory()) return;
+        File[] files = cacheDir.listFiles();
+        if (files == null) return;
+        String keepV = keepVault != null ? keepVault.getName() : null;
+        String keepB = keepBundle != null ? keepBundle.getName() : null;
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            String n = f.getName();
+            if (!n.endsWith(".zip")) continue;
+            boolean isStaged = n.equals(PENDING_ZIP_FILE) || n.equals(PENDING_TRIP_BUNDLE_ZIP_FILE)
+                    || n.startsWith("pending_vault_backup_") || n.startsWith("pending_trip_bundle_");
+            if (!isStaged) continue;
+            if (n.equals(keepV) || n.equals(keepB)) continue;
+            deleteFileQuietly(f);
+        }
     }
 
     /**

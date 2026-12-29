@@ -313,10 +313,13 @@ final class VehicleCheck {
 
     private static double parseAdapterVolts(Probe.Result adapter) {
         for (Probe.Reading r : adapter.readings) {
-            if ("ATRV".equals(r.command) && Probe.VOLTS.matcher(r.value).matches()) {
-                try {
-                    return Double.parseDouble(r.value.substring(0, r.value.length() - 1).trim());
-                } catch (NumberFormatException ignored) {}
+            if ("ATRV".equals(r.command) && r.value != null) {
+                String val = r.value.trim().toUpperCase(Locale.ROOT);
+                if (Probe.VOLTS.matcher(val).matches()) {
+                    try {
+                        return Double.parseDouble(val.substring(0, val.length() - 1).trim());
+                    } catch (NumberFormatException ignored) {}
+                }
             }
         }
         return -1;
@@ -360,12 +363,16 @@ final class VehicleCheck {
         } catch (Failure e) {
             result = e.getMessage();
         } catch (IOException e) {
-            if (isTimedOut()) return "Communication timeout (adapter prompt missing at " + current + ").";
-            if (cancel.cancelled()) return "Check cancelled.";
-            result = "Interrupted or invalid reply at " + current + ". Reconnect and retry.";
+            if (isTimedOut()) {
+                result = "Communication timeout (adapter prompt missing at " + current + ").";
+            } else if (cancel.cancelled()) {
+                result = "Check cancelled.";
+            } else {
+                result = "Interrupted or invalid reply at " + current + ". Reconnect and retry.";
+            }
         }
         // Never send another command while waiting for the previous prompt (#98),
-        // but DO reset the adapter on cooperative Stop once back at a known prompt (#152).
+        // but DO reset the adapter on cooperative Stop once back at a known prompt (#152, #177).
         if (changed && atPrompt && !isTimedOut()) {
             try {
                 if (!queryCleanup("ATD").equals("OK")) result += " Power-cycle the adapter after use.";
@@ -396,7 +403,13 @@ final class VehicleCheck {
             if (isWriteMode(mode)) preflightRefused = true;
             throw new Failure("Adapter did not confirm CAN 11/500. Check stopped.");
         }
-        Map<String,String> first = read(PAGES[0], 4);
+        Map<String, String> first;
+        try {
+            first = read(PAGES[0], 4);
+        } catch (Failure f) {
+            if (isWriteMode(mode)) preflightRefused = true;
+            throw f;
+        }
         if (first.isEmpty()) {
             if (isWriteMode(mode)) preflightRefused = true;
             throw new Failure("No OBD reply. Turn ignition on and retry.");
@@ -717,7 +730,15 @@ final class VehicleCheck {
             if (isWriteMode(mode)) preflightRefused = true;
             throw new Failure("Expected ASX engine response missing. ETACS check skipped.");
         }
-        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source))) {
+        String rpmHex, speedHex;
+        try {
+            rpmHex = read("010C", 2).get(source);
+            speedHex = read("010D", 1).get(source);
+        } catch (Failure f) {
+            if (isWriteMode(mode)) preflightRefused = true;
+            throw f;
+        }
+        if (!"0000".equals(rpmHex) || !"00".equals(speedHex)) {
             if (isWriteMode(mode)) preflightRefused = true;
             throw new Failure("Zero RPM and zero speed required. ETACS check skipped.");
         }
@@ -750,6 +771,8 @@ final class VehicleCheck {
     private Map<String,String> read(String command, int count) throws IOException {
         Map<String,String> replies = new TreeMap<>();
         boolean noData = false;
+        boolean sawOtherEcu = false;
+        boolean sawSourcePending = false;
         for (String line : query(command).split("[\\r\\n]+")) {
             String s = line.replaceAll("\\s+", "");
             if (s.startsWith(command)) s = s.substring(command.length());
@@ -763,7 +786,19 @@ final class VehicleCheck {
             String ecu = s.substring(0, 3), hex = s.substring(3);
             if (hex.length() == 17 && hex.startsWith("8")) hex = hex.substring(1);
             if (hex.startsWith("037F01") && (hex.length() == 8 || hex.length() == 16)) {
-                if (ecu.equals(source)) throw new Failure("ECU declined " + command + ".");
+                boolean isPending = hex.startsWith("037F0178");
+                if (ecu.equals(source)) {
+                    if (isPending) {
+                        sawSourcePending = true;
+                        continue;
+                    }
+                    throw new Failure("ECU declined " + command + ".");
+                }
+                sawOtherEcu = true;
+                continue;
+            }
+            if (source != null && !ecu.equals(source)) {
+                sawOtherEcu = true;
                 continue;
             }
             int end = 6 + count * 2;
@@ -775,7 +810,10 @@ final class VehicleCheck {
             if (old != null && !old.equals(value)) throw new Failure("Conflicting replies at " + command + ".");
         }
         if (noData && !replies.isEmpty()) throw new Failure("Mixed replies at " + command + ".");
-        if (!noData && replies.isEmpty()) throw new Failure("No usable response at " + command + ". Check ignition.");
+        if (replies.isEmpty()) {
+            if (sawSourcePending) throw new Failure("ECU response pending without final reply at " + command + ".");
+            if (!noData && !sawOtherEcu) throw new Failure("No usable response at " + command + ". Check ignition.");
+        }
         return replies;
     }
 
@@ -993,11 +1031,7 @@ final class VehicleCheck {
     private String queryIsoTpObd(String cmd) throws IOException {
         String raw = query(cmd);
         if (raw == null || raw.isEmpty()) return null;
-        try {
-            return IsoTp.assemble(raw, source, cmd);
-        } catch (IllegalArgumentException e) {
-            return IsoTp.parseRawReply(raw, source, cmd);
-        }
+        return IsoTp.assembleOrRaw(raw, source, cmd);
     }
 
     private String readVehicleInfo() throws IOException {
@@ -1109,7 +1143,7 @@ final class VehicleCheck {
             } else if (raw != null && iptState == ObdVehicleInfo.FieldState.UNSUPPORTED) {
                 iptState = ObdVehicleInfo.isUnsupportedNegative(raw)
                         ? ObdVehicleInfo.FieldState.UNSUPPORTED : ObdVehicleInfo.FieldState.DECLINED;
-            } else if (raw == null && !tryDieselIpt) {
+            } else if (raw == null && (!tryDieselIpt || iptState == ObdVehicleInfo.FieldState.UNSUPPORTED)) {
                 iptState = ObdVehicleInfo.FieldState.UNAVAILABLE;
             }
         }
@@ -1206,12 +1240,7 @@ final class VehicleCheck {
             }
             publish("Sending OBD-II Mode 04 (Clear/Reset Emissions DTCs) to Engine ECU " + source + "…");
             String raw = query("04");
-            String assembled;
-            try {
-                assembled = IsoTp.assemble(raw, source, "04");
-            } catch (IllegalArgumentException e) {
-                assembled = IsoTp.parseRawReply(raw, source, "04");
-            }
+            String assembled = IsoTp.assembleOrRaw(raw, source, "04");
 
             boolean accepted = assembled != null && assembled.startsWith("44");
             boolean pendingLost = IsoTp.isPending(assembled);
@@ -1539,6 +1568,9 @@ final class VehicleCheck {
         String sourceHex = null;
         boolean sawNoData = false;
         boolean sawBusOff = false;
+        boolean sawOtherEcu = false;
+        boolean sawSourcePending = false;
+        boolean sawSourceRefused = false;
         for (String line : query(command).split("[\\r\\n]+")) {
             String s = line.replaceAll("\\s+", "");
             if (s.startsWith(command)) s = s.substring(command.length());
@@ -1551,8 +1583,18 @@ final class VehicleCheck {
             }
             String ecu = s.substring(0, 3), hex = s.substring(3);
             if (hex.length() == 17 && hex.startsWith("8")) hex = hex.substring(1);
+            // #211: Skip non-target ECUs BEFORE format validation so secondary-ECU frames (e.g. 7E9)
+            // never discard a valid target response or trigger INVALID_FRAME.
+            if (!ecu.equals(source)) {
+                sawOtherEcu = true;
+                continue;
+            }
             if (hex.startsWith("037F01") && (hex.length() == 8 || hex.length() == 16)) {
-                if (ecu.equals(source)) return new PollReply(PollStatus.ECU_REFUSED, null);
+                if (hex.startsWith("037F0178")) {
+                    sawSourcePending = true;
+                    continue;
+                }
+                sawSourceRefused = true;
                 continue;
             }
             int end = 6 + count * 2;
@@ -1560,20 +1602,19 @@ final class VehicleCheck {
                     || !hex.startsWith("0" + (count + 2) + "41" + command.substring(2))) {
                 return new PollReply(PollStatus.INVALID_FRAME, null);
             }
-            if (ecu.equals(source)) {
-                String value = hex.substring(6, end);
-                if (sourceHex != null && !sourceHex.equals(value)) {
-                    return new PollReply(PollStatus.INVALID_FRAME, null);
-                }
-                sourceHex = value;
+            String value = hex.substring(6, end);
+            if (sourceHex != null && !sourceHex.equals(value)) {
+                return new PollReply(PollStatus.INVALID_FRAME, null);
             }
+            sourceHex = value;
         }
         if (sourceHex != null) {
             if (sawNoData || sawBusOff) return new PollReply(PollStatus.INVALID_FRAME, null);
             return new PollReply(PollStatus.OK, sourceHex);
         }
+        if (sawSourceRefused) return new PollReply(PollStatus.ECU_REFUSED, null);
         if (sawBusOff) return new PollReply(PollStatus.BUS_OFF, null);
-        if (sawNoData) return new PollReply(PollStatus.NO_DATA, null);
+        if (sawNoData || sawOtherEcu || sawSourcePending) return new PollReply(PollStatus.NO_DATA, null);
         return new PollReply(PollStatus.INVALID_FRAME, null);
     }
 
@@ -1660,15 +1701,34 @@ final class VehicleCheck {
                         int rawVal = (int) Long.parseLong(pr.hex, 16);
                         String dec = p.decode(pr.hex);
                         boolean iw = false;
-                        if (p == Parameter.INTAKE_PRESSURE) mapKpa = rawVal;
+                        if (p == Parameter.INTAKE_PRESSURE) {
+                            mapKpa = rawVal;
+                        } else if (p == Parameter.MODULE) {
+                            iw = rawVal < 12000 || rawVal > 15000;
+                        } else if (p == Parameter.COOLANT) {
+                            iw = (rawVal - 40) >= 102;
+                        } else if (p == Parameter.MONITORS) {
+                            iw = ((rawVal >>> 24) & 128) != 0;
+                            if (sampleIndex == 0) recorder.setStartMilSummary(dec);
+                            recorder.setEndMilSummary(dec);
+                        } else if (p == Parameter.BAROMETER) {
+                            cachedBaroKpa = Integer.valueOf(rawVal);
+                            cachedBaroAcquiredMonoMs = cycleMonoMs;
+                        }
                         SensorAlerts.Alert al = SensorAlerts.evaluate(cardLabel(p), dec);
                         if (al.level == SensorAlerts.Level.WARN || al.level == SensorAlerts.Level.CRITICAL) iw = true;
                         fastDecoded.put(p, dec);
                         fastWarn.put(p, Boolean.valueOf(iw));
-                    } else if (pr.status == PollStatus.ECU_REFUSED) {
-                        ecuRefusals++;
-                    } else if (pr.status == PollStatus.INVALID_FRAME) {
-                        invalidFrames++;
+                    } else {
+                        if (p == Parameter.BAROMETER) {
+                            cachedBaroKpa = null;
+                            cachedBaroAcquiredMonoMs = -1L;
+                        }
+                        if (pr.status == PollStatus.ECU_REFUSED) {
+                            ecuRefusals++;
+                        } else if (pr.status == PollStatus.INVALID_FRAME) {
+                            invalidFrames++;
+                        }
                     }
                 }
                 if (cancel.cancelled() || isTimedOut()) break;

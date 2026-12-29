@@ -369,4 +369,67 @@ elements.compare.onclick();
 check(elements.result.textContent.includes('verified read/write status'),
   '#80 Compare must reject malformed report: ' + elements.result.textContent);
 
-console.log('ETACS comparison, .kon/.cuf CRC, 172-field Variant, and #73/#80 audit tests passed.');
+// #218: Multi-line text report whose hex spans byte offset 200 must NOT be classified as a .kon/.cuf coding file
+const multiLineReport = [
+  'Diamond Controller 1.5.0',
+  'Variant and Custom reads verified. No changes made.',
+  'Experimental · 620 → 504',
+  'ETACS profile matched · 8637A644',
+  'Diagnostic version · 19',
+  'Software part · 8637A644-B',
+  'Variant data · 50 bytes (CRC ' + Etacs.crc16(varHexA) + ')',
+  varHexA,
+  'Custom data · 25 bytes (CRC ' + Etacs.crc16(zero) + ')',
+  zero,
+  'Notes: ' + 'x'.repeat(1300),
+].join('\n');
+check(multiLineReport.length > 1500, '#218 fixture should exceed 1500 bytes');
+check(!Etacs.looksLikeCodingFile(multiLineReport), '#218 multi-line report must not look like coding file');
+const parsedMulti = Etacs.parseInput(multiLineReport);
+check(parsedMulti.sourceType === 'report' && parsedMulti.integrityValid && parsedMulti.part === '8637A644',
+  '#218 multi-line report must parse cleanly as report: ' + JSON.stringify(parsedMulti));
+
+// #219(1): compareDecoded must throw on unequal Custom payload lengths in both directions
+let threw219a = false;
+try { Etacs.compareDecoded('00'.repeat(25), '00'.repeat(8)); } catch (e) { threw219a = /lengths differ/i.test(e.message); }
+let threw219b = false;
+try { Etacs.compareDecoded('00'.repeat(8), '00'.repeat(25)); } catch (e) { threw219b = /lengths differ/i.test(e.message); }
+check(threw219a && threw219b, '#219 compareDecoded must reject unequal Custom lengths');
+
+// #219(2): parseReportStructured aggregates Variant & Custom CRC mismatches; integrityForBank fails absent bank
+const dualReportBadVar = [
+  'Diamond Controller 1.5.0',
+  'Variant and Custom reads verified. No changes made.',
+  'Experimental · 620 → 504',
+  'ETACS profile matched · 8637A644',
+  'Diagnostic version · 19',
+  'Software part · 8637A644-B',
+  'Variant data · 50 bytes (CRC DEAD)',
+  varHexA,
+  'Custom data · 25 bytes (CRC ' + Etacs.crc16(zero) + ')',
+  zero,
+].join('\n');
+const parsedDualBad = Etacs.parseInput(dualReportBadVar);
+check(parsedDualBad.integrityStatus === 'FAILED' && !parsedDualBad.integrityValid
+  && parsedDualBad.integrityIssues.some(i => i.includes('VARIANT CRC mismatch')),
+  '#219 Variant CRC mismatch must fail overall report integrity: ' + JSON.stringify(parsedDualBad));
+const varOnlyParsed = Etacs.parseInput(variantOnlyReport(varHexA));
+const absentCustom = Etacs.integrityForBank(varOnlyParsed, 'CUSTOM');
+check(absentCustom.status === 'FAILED' && absentCustom.issues.some(i => /absent/i.test(i)),
+  '#219 integrityForBank must FAIL for absent bank: ' + JSON.stringify(absentCustom));
+
+// #219(3): compare.html Compare must warn on unsupported ETACS part numbers (e.g., 8637A322)
+const unsupKonA = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '8637A322', varHexA);
+const unsupKonB = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '8637A322', varHexB);
+elements.clear.onclick();
+elements.bank.value = 'AUTO';
+elements.fileBefore.files = [{name: 'a.kon', bytes: unsupKonA}];
+elements.fileBefore.onchange();
+elements.fileAfter.files = [{name: 'b.kon', bytes: unsupKonB}];
+elements.fileAfter.onchange();
+elements.compare.onclick();
+check(elements.result.textContent.includes('WARNING (Before): Unsupported ETACS part 8637A322')
+  && elements.result.textContent.includes('WARNING (After): Unsupported ETACS part 8637A322'),
+  '#219 compare.html must show unsupported-part warning on Compare: ' + elements.result.textContent);
+
+console.log('ETACS comparison, .kon/.cuf CRC, 172-field Variant, and #73/#80/#218/#219 audit tests passed.');

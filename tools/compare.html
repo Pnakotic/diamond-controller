@@ -236,6 +236,12 @@ byId('compare').onclick = () => {
       ...integrityLines(parsedA, a.bank, 'Before'),
       ...integrityLines(parsedB, b.bank, 'After'),
     ];
+    if (parsedA.part && !parsedA.supportedPart) {
+      warnings.push('WARNING (Before): Unsupported ETACS part ' + parsedA.part + ' — decoded field names are based on 8637A64x and are for inspection only.');
+    }
+    if (parsedB.part && !parsedB.supportedPart) {
+      warnings.push('WARNING (After): Unsupported ETACS part ' + parsedB.part + ' — decoded field names are based on 8637A64x and are for inspection only.');
+    }
     if (parsedA.part && parsedB.part && parsedA.part !== parsedB.part) {
       warnings.push('WARNING: Different ETACS part numbers (' + parsedA.part + ' vs ' + parsedB.part + ').');
     }

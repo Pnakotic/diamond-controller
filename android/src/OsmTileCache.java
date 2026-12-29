@@ -22,14 +22,20 @@ import java.util.Map;
  */
 final class OsmTileCache {
     private static final int MAX_MEM_TILES = 64;
+    // #193: Minimum monotonic cooldown before revalidating an immediately-expired tile from onDraw().
+    private static final long MIN_MEM_REVALIDATE_COOLDOWN_MS = 5_000L;
 
     private static final class MemEntry {
         final Bitmap bitmap;
+        final long storedAtMs;
         final long expiresAtMs;
+        final long minNextFetchMonoMs;
 
-        MemEntry(Bitmap bitmap, long expiresAtMs) {
+        MemEntry(Bitmap bitmap, long storedAtMs, long expiresAtMs, long minNextFetchMonoMs) {
             this.bitmap = bitmap;
+            this.storedAtMs = storedAtMs;
             this.expiresAtMs = expiresAtMs;
+            this.minNextFetchMonoMs = minNextFetchMonoMs;
         }
     }
 
@@ -77,7 +83,7 @@ final class OsmTileCache {
     /**
      * Returns a fresh memory-cached tile immediately if available; otherwise coordinates an async
      * disk/HTTPS load through {@link TileCacheCore} with multi-listener fan-out, owner detach
-     * cleanup, and completion callbacks on both success and failure (#144, #145, #148).
+     * cleanup, and completion callbacks on both success and failure (#144, #145, #148, #193, #194).
      */
     static TileResult getTileOrFetch(Context ctx, final int z, final int rawX, final int y,
                                      final Object owner, final Runnable onUpdate) {
@@ -93,24 +99,41 @@ final class OsmTileCache {
         final int x = MapProjection.wrapTileX(rawX, z);
         final String key = keyFor(z, x, y);
         final long nowMs = core.nowMs();
+        final long monoMs = core.monoMs();
 
         synchronized (MEM_LOCK) {
             MemEntry entry = MEM.get(key);
             if (entry != null && entry.bitmap != null && !entry.bitmap.isRecycled()
-                    && nowMs < entry.expiresAtMs) {
+                    && (nowMs < entry.expiresAtMs || monoMs < entry.minNextFetchMonoMs)) {
                 return new TileResult(TileCacheCore.RequestStatus.HIT, entry.bitmap);
             }
         }
 
-        File cacheDir = ctx.getApplicationContext().getCacheDir();
+        final File cacheDir = ctx.getApplicationContext().getCacheDir();
         TileCacheCore.AsyncLookup lookup = core.requestAsync(cacheDir, z, x, y, owner,
                 new TileCacheCore.TileCallback() {
                     @Override public void onTileComplete(String k, boolean success, TileCacheCore.TileData data) {
                         if (success && data != null && data.bytes != null) {
-                            Bitmap decoded = BitmapFactory.decodeByteArray(data.bytes, 0, data.bytes.length);
-                            if (decoded != null) {
-                                synchronized (MEM_LOCK) {
-                                    MEM.put(k, new MemEntry(decoded, data.expiresAtMs));
+                            // #194: Skip redundant decode if another listener already cached this exact tile payload.
+                            boolean alreadyCached = false;
+                            synchronized (MEM_LOCK) {
+                                MemEntry existing = MEM.get(k);
+                                if (existing != null && existing.bitmap != null && !existing.bitmap.isRecycled()
+                                        && existing.storedAtMs == data.storedAtMs
+                                        && existing.expiresAtMs == data.expiresAtMs) {
+                                    alreadyCached = true;
+                                }
+                            }
+                            if (!alreadyCached) {
+                                Bitmap decoded = BitmapFactory.decodeByteArray(data.bytes, 0, data.bytes.length);
+                                if (decoded != null) {
+                                    long cooldownUntil = core.monoMs() + MIN_MEM_REVALIDATE_COOLDOWN_MS;
+                                    synchronized (MEM_LOCK) {
+                                        MEM.put(k, new MemEntry(decoded, data.storedAtMs, data.expiresAtMs, cooldownUntil));
+                                    }
+                                } else {
+                                    // #193: Remove corrupt disk tile and record failure backoff so onDraw() never spins.
+                                    core.invalidateCorruptDiskTile(cacheDir, k);
                                 }
                             }
                         }
@@ -126,7 +149,7 @@ final class OsmTileCache {
      * Builds a composite JPEG background map matching the trip's GPS route for embedding inside
      * exported Vector PDF reports (runs on a background thread; falls back to null if offline,
      * opted out, or deadline exceeded). Shares in-flight dedup, failure backoff, date-line
-     * unwrapping, and tileZoom upscaling with the interactive map (#143, #144, #146, #148, #150).
+     * unwrapping, and tileZoom upscaling with the interactive map (#143, #144, #146, #148, #150, #226).
      */
     static PdfReportWriter.MapBackgroundImage buildPdfMapImage(Context ctx,
                                                                TripRecorder.TripSummary trip,
@@ -142,8 +165,8 @@ final class OsmTileCache {
         }
         if (pts.size() < 2) return null;
 
-        // Match PdfReportWriter.drawRouteHeatmap aspect ratio (CONTENT_W ~= 511pt, map plot height = 186pt -> 1022 x 372 px at 2x).
-        final int outW = 1022;
+        // #226: Match PdfReportWriter.drawRouteHeatmap exact aspect ratio (CONTENT_W = 515pt, height = 186pt -> 1030 x 372 px at 2x).
+        final int outW = Math.round(PdfReportWriter.CONTENT_W * 2f);
         final int outH = 372;
         MapProjection.Viewport vp = MapProjection.Viewport.fitRoute(pts, outW, outH, 32.0, 24);
         File cacheDir = ctx.getApplicationContext().getCacheDir();
@@ -192,19 +215,24 @@ final class OsmTileCache {
                                                 boolean allowNetwork, long deadlineMono) {
         String key = keyFor(z, x, y);
         long nowMs = core.nowMs();
+        long monoMs = core.monoMs();
         synchronized (MEM_LOCK) {
             MemEntry entry = MEM.get(key);
             if (entry != null && entry.bitmap != null && !entry.bitmap.isRecycled()
-                    && nowMs < entry.expiresAtMs) {
+                    && (nowMs < entry.expiresAtMs || monoMs < entry.minNextFetchMonoMs)) {
                 return entry.bitmap;
             }
         }
         TileCacheCore.TileData data = core.fetchTileSync(cacheDir, z, x, y, allowNetwork, deadlineMono);
         if (data == null || data.bytes == null) return null;
         Bitmap decoded = BitmapFactory.decodeByteArray(data.bytes, 0, data.bytes.length);
-        if (decoded == null) return null;
+        if (decoded == null) {
+            core.invalidateCorruptDiskTile(cacheDir, key);
+            return null;
+        }
+        long cooldownUntil = core.monoMs() + MIN_MEM_REVALIDATE_COOLDOWN_MS;
         synchronized (MEM_LOCK) {
-            MEM.put(key, new MemEntry(decoded, data.expiresAtMs));
+            MEM.put(key, new MemEntry(decoded, data.storedAtMs, data.expiresAtMs, cooldownUntil));
         }
         return decoded;
     }

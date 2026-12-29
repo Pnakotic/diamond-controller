@@ -249,30 +249,38 @@ final class TripReport {
             pdf.drawKeyValue("Notes", t.notes);
         }
 
-        // Route Heatmaps (Vector GPS Track + optional embedded OSM street background)
+        // Route Heatmaps (Vector GPS Track + optional embedded OSM street background, #227)
         if (t.hasGpsTrack()) {
-            pdf.drawSectionHeader((sec++) + ". GPS Route Heatmaps");
-            List<double[]> alertPins = new ArrayList<>();
-            for (TripRecorder.AlertEvent ae : t.alertEvents) {
-                if (ae.hasGps) alertPins.add(new double[]{ae.lat, ae.lon});
+            TripRecorder.ChannelKey primaryKey = null;
+            if (countGpsColocated(t, TripRecorder.ChannelKey.SPEED) >= 2) {
+                primaryKey = TripRecorder.ChannelKey.SPEED;
+            } else if (countGpsColocated(t, TripRecorder.ChannelKey.GPS_SPEED) >= 2) {
+                primaryKey = TripRecorder.ChannelKey.GPS_SPEED;
             }
 
-            TripRecorder.ChannelKey primaryKey = t.channelFor(TripRecorder.ChannelKey.SPEED) != null
-                    ? TripRecorder.ChannelKey.SPEED : TripRecorder.ChannelKey.GPS_SPEED;
-            drawPdfHeatmapForKey(pdf, t, primaryKey, "Route Heatmap — Speed", alertPins, bgMap);
-
-            // Second heatmap for Boost, Catalyst/DPF B1S1, or RPM if recorded
             TripRecorder.ChannelKey secondKey = null;
-            if (hasAtLeast(t, TripRecorder.ChannelKey.BOOST, 2)) {
+            if (countGpsColocated(t, TripRecorder.ChannelKey.BOOST) >= 2) {
                 secondKey = TripRecorder.ChannelKey.BOOST;
-            } else if (hasAtLeast(t, TripRecorder.ChannelKey.CATALYST_B1S1, 2)) {
+            } else if (countGpsColocated(t, TripRecorder.ChannelKey.CATALYST_B1S1) >= 2) {
                 secondKey = TripRecorder.ChannelKey.CATALYST_B1S1;
-            } else if (hasAtLeast(t, TripRecorder.ChannelKey.RPM, 2)) {
+            } else if (countGpsColocated(t, TripRecorder.ChannelKey.RPM) >= 2) {
                 secondKey = TripRecorder.ChannelKey.RPM;
             }
-            if (secondKey != null && secondKey != primaryKey) {
-                String chName = t.channelNameFor(secondKey);
-                drawPdfHeatmapForKey(pdf, t, secondKey, "Route Heatmap — " + chName, alertPins, bgMap);
+            if (secondKey == primaryKey) secondKey = null;
+
+            if (primaryKey != null || secondKey != null) {
+                pdf.drawSectionHeader((sec++) + ". GPS Route Heatmaps");
+                List<double[]> alertPins = new ArrayList<>();
+                for (TripRecorder.AlertEvent ae : t.alertEvents) {
+                    if (ae.hasGps) alertPins.add(new double[]{ae.lat, ae.lon});
+                }
+                if (primaryKey != null) {
+                    drawPdfHeatmapForKey(pdf, t, primaryKey, "Route Heatmap — Speed", alertPins, bgMap);
+                }
+                if (secondKey != null) {
+                    String chName = t.channelNameFor(secondKey);
+                    drawPdfHeatmapForKey(pdf, t, secondKey, "Route Heatmap — " + chName, alertPins, bgMap);
+                }
             }
         }
 
@@ -349,9 +357,16 @@ final class TripReport {
         return pdf.build("Diamond Controller " + t.appVersion + " · Offline Trip Report (VIN masked)");
     }
 
-    private static boolean hasAtLeast(TripRecorder.TripSummary t, TripRecorder.ChannelKey key, int minCount) {
-        TripRecorder.ChannelStats cs = t.channelFor(key);
-        return cs != null && cs.count >= minCount;
+    private static int countGpsColocated(TripRecorder.TripSummary t, TripRecorder.ChannelKey key) {
+        int n = 0;
+        for (TripRecorder.Sample s : t.samples) {
+            if (s.gps == null || !s.gps.validCoords()) continue;
+            Double val = s.numericFor(key);
+            if (val != null && !Double.isNaN(val.doubleValue()) && !Double.isInfinite(val.doubleValue())) {
+                n++;
+            }
+        }
+        return n;
     }
 
     private static void drawPdfHeatmapForKey(PdfReportWriter pdf, TripRecorder.TripSummary t,
@@ -360,16 +375,22 @@ final class TripReport {
         TripRecorder.ChannelStats cs = t.channelFor(key);
         List<double[]> pts = new ArrayList<>();
         double minV = Double.POSITIVE_INFINITY, maxV = Double.NEGATIVE_INFINITY;
+        int validMetricCount = 0;
         for (TripRecorder.Sample s : t.samples) {
             if (s.gps == null || !s.gps.validCoords()) continue;
             Double val = s.numericFor(key);
-            if (val == null) continue;
-            double v = val.doubleValue();
-            pts.add(new double[]{s.gps.lat, s.gps.lon, v});
-            if (v < minV) minV = v;
-            if (v > maxV) maxV = v;
+            if (val != null && !Double.isNaN(val.doubleValue()) && !Double.isInfinite(val.doubleValue())) {
+                double v = val.doubleValue();
+                pts.add(new double[]{s.gps.lat, s.gps.lon, v});
+                if (v < minV) minV = v;
+                if (v > maxV) maxV = v;
+                validMetricCount++;
+            } else {
+                // #227: Preserve GPS road geometry with neutral-grey segment when slow-tier metric is absent on this sample.
+                pts.add(new double[]{s.gps.lat, s.gps.lon, Double.NaN});
+            }
         }
-        if (pts.size() < 2) return;
+        if (pts.size() < 2 || validMetricCount < 2) return;
         String unit = cs != null ? cs.unit : "";
         pdf.drawRouteHeatmap(title, pts, minV, maxV, unit, alertPins, bgMap);
     }
@@ -961,7 +982,16 @@ final class TripReport {
     }
 
     private static String escapeXml(String s) {
-        return InspectionReport.escapeHtml(s);
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder clean = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0xFFFE || c == 0xFFFF) {
+                continue;
+            }
+            clean.append(c);
+        }
+        return InspectionReport.escapeHtml(clean.toString());
     }
 
     private static String escapeJson(String s) {
@@ -1102,7 +1132,7 @@ final class TripReport {
             + "  let minLat=90,maxLat=-90,prevLon=gpsPts[0].p.lon,minLon=prevLon,maxLon=prevLon;\n"
             + "  gpsPts.forEach(({p},idx)=>{if(p.lat<minLat)minLat=p.lat;if(p.lat>maxLat)maxLat=p.lat;const ul=idx===0?prevLon:nearestLon(p.lon,prevLon);prevLon=ul;if(ul<minLon)minLon=ul;if(ul>maxLon)maxLon=ul;});\n"
             + "  const centerLon=(minLon+maxLon)/2;\n"
-            + "  const pad=34; let zoom=15;\n"
+            + "  const pad=34; let zoom=4;\n"
             + "  for(let z=17;z>=4;z--){const dx=Math.abs(lon2x(maxLon,z)-lon2x(minLon,z))*256, dy=Math.abs(lat2y(minLat,z)-lat2y(maxLat,z))*256; if(dx<=W-pad*2 && dy<=H-pad*2){zoom=z;break;}}\n"
             + "  const cx=(lon2x(minLon,zoom)+lon2x(maxLon,zoom))/2, cy=(lat2y(minLat,zoom)+lat2y(maxLat,zoom))/2;\n"
             + "  const proj=(lat,lon)=>({x:W/2+(lon2x(nearestLon(lon,centerLon),zoom)-cx)*256, y:H/2+(lat2y(lat,zoom)-cy)*256});\n"

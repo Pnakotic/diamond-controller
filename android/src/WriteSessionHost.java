@@ -158,12 +158,25 @@ final class WriteSessionHost {
     }
 
     /**
-     * Re-buffers a completion if the Activity started finishing between finishJob() and UI delivery.
+     * Re-buffers a completion if the Activity started finishing between finishJob() and UI delivery,
+     * or delivers immediately if a newer live listener is already attached (#198).
      */
-    synchronized void deferCompletion(Completion completion) {
-        if (completion != null && active == null && pendingCompletion == null) {
-            pendingCompletion = completion;
+    void deferCompletion(Completion completion) {
+        deferCompletion(null, completion);
+    }
+
+    void deferCompletion(Listener from, Completion completion) {
+        if (completion == null) return;
+        Listener handoff = null;
+        synchronized (this) {
+            if (active != null) return;
+            if (listener != null && listener != from) {
+                handoff = listener;
+            } else if (pendingCompletion == null) {
+                pendingCompletion = completion;
+            }
         }
+        if (handoff != null) handoff.onCompleted(completion);
     }
 
     /**
@@ -171,10 +184,15 @@ final class WriteSessionHost {
      * to unwind blocked I/O while keeping active!=null until the worker finishes cleanup.
      */
     boolean forceCancel(String reason) {
+        return forceCancel(null, reason);
+    }
+
+    boolean forceCancel(ActiveWrite expected, String reason) {
         final ActiveWrite job;
         final Listener currentListener;
         synchronized (this) {
             if (active == null || active.forceCancelled) return false;
+            if (expected != null && active != expected) return false; // Never cancel a newer job (#224).
             job = active;
             job.cancelled = true;
             job.forceCancelled = true;
@@ -183,7 +201,9 @@ final class WriteSessionHost {
             currentListener = listener;
         }
         if (currentListener != null) currentListener.onStatus("Force-cancelling write…");
-        Thread closer = new Thread(job.transport::close, "etacs-write-close");
+        Thread closer = new Thread(() -> {
+            try { job.transport.close(); } catch (RuntimeException ignored) {}
+        }, "etacs-write-close");
         closer.setDaemon(true);
         closer.start();
         return true;
@@ -220,7 +240,9 @@ final class WriteSessionHost {
                 pendingCompletion = completion;
             }
         }
-        if (target != null) target.onCompleted(completion);
+        if (target != null) {
+            try { target.onCompleted(completion); } catch (RuntimeException ignored) {}
+        }
     }
 
     private final class ActiveWrite implements Runnable {
@@ -257,7 +279,7 @@ final class WriteSessionHost {
         void watchTimeout() {
             try {
                 if (!doneLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                    forceCancel(Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice);
+                    forceCancel(this, Probe.Outcome.TIMEOUT.title + ". " + Probe.Outcome.TIMEOUT.advice);
                 }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
@@ -265,69 +287,77 @@ final class WriteSessionHost {
         }
 
         @Override public void run() {
-            String result;
+            String result = "Unexpected error during ECU operation. Re-read ETACS to verify state.";
             Etacs.Capture cap = null;
             Etacs.WriteOutcome outcome = null;
             boolean linked = false;
             boolean preflightRefused = false;
             try {
-                transport.connect();
-                linked = true;
-                if (cancelled) {
-                    result = cancelReason.isEmpty() ? "Write force-cancelled by user." : cancelReason;
-                } else {
-                    publishStatus(this, "Waiting for Bluetooth startup messages…");
-                    InputStream in = transport.input();
-                    transport.settle(in);
+                try {
+                    transport.connect();
+                    linked = true;
                     if (cancelled) {
                         result = cancelReason.isEmpty() ? "Write force-cancelled by user." : cancelReason;
                     } else {
-                        OutputStream out = transport.output();
-                        publishStatus(this, writeReq != null
-                                ? "Verifying safety gates & writing ETACS…"
-                                : (clearReq != null ? "Clearing " + clearReq.moduleName + " trouble codes…"
-                                : "Connecting to ETACS…"));
-                        Probe.Display display = text -> publishProgress(this, text);
-                        VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled,
-                                writeReq, sleeper, backupSink);
-                        if (clearReq != null) check.setClearRequest(clearReq);
-                        result = check.run(mode);
-                        cap = check.lastCapture();
-                        outcome = check.lastWriteOutcome();
-                        preflightRefused = check.wasPreflightRefused();
-                        if (forceCancelled && outcome == null) {
-                            result = cancelReason.isEmpty()
-                                    ? "Write force-cancelled. Re-read ETACS to verify state."
-                                    : cancelReason;
-                            preflightRefused = false;
+                        publishStatus(this, "Waiting for Bluetooth startup messages…");
+                        InputStream in = transport.input();
+                        transport.settle(in);
+                        if (cancelled) {
+                            result = cancelReason.isEmpty() ? "Write force-cancelled by user." : cancelReason;
+                        } else {
+                            OutputStream out = transport.output();
+                            publishStatus(this, writeReq != null
+                                    ? "Verifying safety gates & writing ETACS…"
+                                    : (clearReq != null ? "Clearing " + clearReq.moduleName + " trouble codes…"
+                                    : "Connecting to ETACS…"));
+                            Probe.Display display = text -> publishProgress(this, text);
+                            VehicleCheck check = new VehicleCheck(in, out, display, () -> cancelled,
+                                    writeReq, sleeper, backupSink);
+                            if (clearReq != null) check.setClearRequest(clearReq);
+                            result = check.run(mode);
+                            cap = check.lastCapture();
+                            outcome = check.lastWriteOutcome();
+                            preflightRefused = check.wasPreflightRefused();
+                            if (forceCancelled && outcome == null) {
+                                result = cancelReason.isEmpty()
+                                        ? "Write force-cancelled. Re-read ETACS to verify state."
+                                        : cancelReason;
+                                preflightRefused = false;
+                            }
                         }
                     }
-                }
-            } catch (IOException | SecurityException e) {
-                if (forceCancelled) {
-                    result = cancelReason.isEmpty()
-                            ? "Write force-cancelled. Re-read ETACS to verify state."
-                            : cancelReason;
-                } else {
+                } catch (IOException | SecurityException e) {
+                    if (forceCancelled) {
+                        result = cancelReason.isEmpty()
+                                ? "Write force-cancelled. Re-read ETACS to verify state."
+                                : cancelReason;
+                    } else {
+                        result = linked
+                                ? "Incomplete reply during write. Check power and re-read ETACS."
+                                : "Could not open a Classic serial connection. Check pairing and close other OBD apps.";
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    result = forceCancelled && !cancelReason.isEmpty()
+                            ? cancelReason
+                            : "Write interrupted. Re-read ETACS to verify state.";
+                } catch (RuntimeException e) {
                     result = linked
-                            ? "Incomplete reply during write. Check power and re-read ETACS."
-                            : "Could not open a Classic serial connection. Check pairing and close other OBD apps.";
+                            ? "Unexpected error during write (" + e.getClass().getSimpleName()
+                            + "). Write state is uncertain — re-read ETACS to verify state."
+                            : "Unexpected error before connecting (" + e.getClass().getSimpleName() + ").";
+                    preflightRefused = false;
+                } finally {
+                    try { transport.close(); } catch (RuntimeException ignored) {}
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                result = forceCancelled && !cancelReason.isEmpty()
-                        ? cancelReason
-                        : "Write interrupted. Re-read ETACS to verify state.";
             } finally {
-                transport.close();
+                String finalSummary;
+                synchronized (WriteSessionHost.this) {
+                    finalSummary = summaryText;
+                }
+                finishJob(this, new Completion(mode, started, result, finalSummary, cap, outcome,
+                        linked, forceCancelled, preflightRefused, adapterAddress));
             }
-
-            String finalSummary;
-            synchronized (WriteSessionHost.this) {
-                finalSummary = summaryText;
-            }
-            finishJob(this, new Completion(mode, started, result, finalSummary, cap, outcome,
-                    linked, forceCancelled, preflightRefused, adapterAddress));
         }
     }
 }

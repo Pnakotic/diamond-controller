@@ -77,12 +77,19 @@ public final class MainActivity extends Activity {
     private boolean secDiagOpen = true, secEtacsOpen = true, secToolsOpen = true;
     private boolean btReady;
     private boolean suppressPickerSave;
+    private int pickerSuppressGen;
+    private int pendingProgrammaticPos = -1;
+    private static final int MAX_BUNDLE_SUMMARY_CHARS = 32768;
 
     private String started = "", reportStatus = "", summaryText = "", activeStandaloneComparison = "", lastScanAdapterInfo = "";
     private byte[] pendingBytes;
     private boolean pendingExportOriginal;
     private int pendingExportReq;
     private String pendingExportFileName = "";
+    private long zipOpSeq;
+    private File pendingVaultZipFile;
+    private File pendingTripBundleZipFile;
+    private AlertDialog activeDialog;
     private MultiEcuScan.Report activeHealthReport;
     private ObdReadiness.Report activeReadiness;
     private ObdVehicleInfo.Report activeVehicleInfo;
@@ -132,7 +139,7 @@ public final class MainActivity extends Activity {
         @Override public void onCompleted(WriteSessionHost.Completion completion) {
             ui.post(() -> {
                 if (isFinishing() || isDestroyed() || !resumed) {
-                    WriteSessionHost.shared().deferCompletion(completion);
+                    WriteSessionHost.shared().deferCompletion(this, completion);
                     return;
                 }
                 handleWriteCompletion(completion);
@@ -171,7 +178,7 @@ public final class MainActivity extends Activity {
         @Override public void onTripCompleted(TripSessionHost.Completion completion) {
             ui.post(() -> {
                 if (isFinishing() || isDestroyed() || !resumed) {
-                    TripSessionHost.shared().deferCompletion(completion);
+                    TripSessionHost.shared().deferCompletion(this, completion);
                     return;
                 }
                 handleTripCompletion(completion);
@@ -185,8 +192,30 @@ public final class MainActivity extends Activity {
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
 
+    private void trackDialog(AlertDialog d) {
+        if (activeDialog != null && activeDialog != d && activeDialog.isShowing()) {
+            try { activeDialog.dismiss(); } catch (RuntimeException ignored) {}
+        }
+        activeDialog = d;
+    }
+
+    private void dismissActiveDialog() {
+        if (activeDialog != null) {
+            try {
+                if (activeDialog.isShowing()) activeDialog.dismiss();
+            } catch (RuntimeException ignored) {}
+            activeDialog = null;
+        }
+    }
+
     private AlertDialog.Builder dialog() {
-        return new AlertDialog.Builder(this, theme.dialogTheme());
+        return new AlertDialog.Builder(this, theme.dialogTheme()) {
+            @Override public AlertDialog show() {
+                AlertDialog d = super.show();
+                trackDialog(d);
+                return d;
+            }
+        };
     }
 
     private void add(View v, int gap) {
@@ -432,7 +461,13 @@ public final class MainActivity extends Activity {
         picker.setPrompt("Choose your OBD adapter");
         picker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                if (suppressPickerSave) return;
+                if (suppressPickerSave) {
+                    if (pos == pendingProgrammaticPos) {
+                        suppressPickerSave = false;
+                        pendingProgrammaticPos = -1;
+                    }
+                    return;
+                }
                 String addr = "";
                 if (pos > 0 && pos - 1 < devices.size()) {
                     String a = devices.get(pos - 1).getAddress();
@@ -751,7 +786,8 @@ public final class MainActivity extends Activity {
                 activeHealthReport = diagSnap.health;
                 activeReadiness = diagSnap.readiness;
                 activeVehicleInfo = diagSnap.vehicleInfo;
-                activeBatteryReport = diagSnap.battery;
+                boolean batteryWasRunning = diagSnap.battery != null && diagSnap.battery.running;
+                activeBatteryReport = batteryWasRunning ? diagSnap.battery.stopped() : diagSnap.battery;
                 activeAdapterProfile = diagSnap.adapterProfile;
                 activeInspection = diagSnap.inspection;
                 activeReadinessAssist = diagSnap.readinessAssist != null && diagSnap.readinessAssist.running
@@ -763,6 +799,22 @@ public final class MainActivity extends Activity {
                         ? diagSnap.enhancedEngine.stopped("Live watch stopped when the screen closed.") : diagSnap.enhancedEngine;
                 activeEtacsLive = diagSnap.etacsLive != null && diagSnap.etacsLive.liveActive
                         ? diagSnap.etacsLive.stopped("Live watch stopped when the screen closed.") : diagSnap.etacsLive;
+                if (batteryWasRunning && activeBatteryReport != null) {
+                    summaryText = activeBatteryReport.text;
+                } else if (saved.getBoolean("summaryFromRetained", false)) {
+                    String restoredSum = restoredSummaryFromRetained();
+                    if (!restoredSum.isEmpty()) summaryText = restoredSum;
+                }
+            }
+            String savedVaultZip = saved.getString("pendVaultZip", "");
+            if (!savedVaultZip.isEmpty()) {
+                File f = new File(savedVaultZip);
+                if (f.isFile()) pendingVaultZipFile = f;
+            }
+            String savedBundleZip = saved.getString("pendBundleZip", "");
+            if (!savedBundleZip.isEmpty()) {
+                File f = new File(savedBundleZip);
+                if (f.isFile()) pendingTripBundleZipFile = f;
             }
             activeTripMetric = saved.getString("tripMetric", "Vehicle speed");
             selectedTripProfileKey = saved.getString("selTripProfile", "");
@@ -780,6 +832,28 @@ public final class MainActivity extends Activity {
             setStatusText("");
         }
         renderReportView();
+    }
+
+    private String restoredSummaryFromRetained() {
+        if (activeEtacsLive != null && activeEtacsLive.text != null && !activeEtacsLive.text.isEmpty()) {
+            return activeEtacsLive.text;
+        }
+        if (activeEnhancedEngine != null && activeEnhancedEngine.text != null && !activeEnhancedEngine.text.isEmpty()) {
+            return activeEnhancedEngine.text;
+        }
+        if (activeBatteryReport != null && activeBatteryReport.text != null && !activeBatteryReport.text.isEmpty()) {
+            return activeBatteryReport.text;
+        }
+        if (activeReadinessAssist != null && activeReadinessAssist.text != null && !activeReadinessAssist.text.isEmpty()) {
+            return activeReadinessAssist.text;
+        }
+        if (activeInspection != null && activeInspection.text != null && !activeInspection.text.isEmpty()) {
+            return activeInspection.text;
+        }
+        if (activeTripSummary != null) {
+            return formatTripPlainText(activeTripSummary);
+        }
+        return "";
     }
 
     private void clearDiagnosticResults() {
@@ -802,6 +876,7 @@ public final class MainActivity extends Activity {
         lastScanAdapterInfo = "";
         showRawLog = false;
         RetainedDiagnostics.shared().clear();
+        RetainedDiagnostics.shared().cancelPendingPdfExport(0L);
         RetainedDiagnostics.clearPendingCsv(getCacheDir());
         RetainedDiagnostics.clearPendingHtml(getCacheDir());
         RetainedDiagnostics.clearPendingPdf(getCacheDir());
@@ -809,8 +884,11 @@ public final class MainActivity extends Activity {
         RetainedDiagnostics.clearPendingTrendsMarkdown(getCacheDir());
         RetainedDiagnostics.clearPendingGpx(getCacheDir());
         RetainedDiagnostics.clearPendingText(getCacheDir());
-        RetainedDiagnostics.clearPendingZip(getCacheDir());
-        RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+        RetainedDiagnostics.deleteFileQuietly(pendingVaultZipFile);
+        pendingVaultZipFile = null;
+        RetainedDiagnostics.deleteFileQuietly(pendingTripBundleZipFile);
+        pendingTripBundleZipFile = null;
+        RetainedDiagnostics.cleanupStalePendingZips(getCacheDir(), null, null);
     }
 
     private boolean canPresentDialog() {
@@ -2989,12 +3067,16 @@ public final class MainActivity extends Activity {
     private void showHistoryRecordActions(List<DiagnosticHistory.Record> all, DiagnosticHistory.Record rec, int scanToken) {
         if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
         List<DiagnosticHistory.Record> sameVehicleHealth = new ArrayList<>();
+        List<DiagnosticHistory.Record> ambiguousVehicleHealth = new ArrayList<>();
         List<DiagnosticHistory.Record> otherVehicleHealth = new ArrayList<>();
         if (rec.kind == DiagnosticHistory.Kind.HEALTH) {
             for (DiagnosticHistory.Record r : all) {
                 if (r.kind == DiagnosticHistory.Kind.HEALTH && !r.id.equals(rec.id)) {
-                    if (DiagnosticHistory.sameVehicleProfile(rec, r)) {
+                    DiagnosticHistory.IdentityMatch match = DiagnosticHistory.matchIdentity(rec, r);
+                    if (match == DiagnosticHistory.IdentityMatch.CONFIRMED_SAME) {
                         sameVehicleHealth.add(r);
+                    } else if (match == DiagnosticHistory.IdentityMatch.AMBIGUOUS) {
+                        ambiguousVehicleHealth.add(r);
                     } else {
                         otherVehicleHealth.add(r);
                     }
@@ -3004,6 +3086,7 @@ public final class MainActivity extends Activity {
         List<String> opts = new ArrayList<>();
         opts.add("View summary");
         if (!sameVehicleHealth.isEmpty()) opts.add("Compare with another scan of this vehicle…");
+        if (!ambiguousVehicleHealth.isEmpty()) opts.add("Compare with another scan (unconfirmed identity)…");
         if (!otherVehicleHealth.isEmpty()) opts.add("Compare with another vehicle (different profile)…");
         opts.add("Set vehicle nickname (" + rec.profileKey + ")");
 
@@ -3029,17 +3112,21 @@ public final class MainActivity extends Activity {
                             sb.append("\nFreeze frame DTC · ").append(rec.freezeDtc);
                         }
                         clearDiagnosticResults();
+                        loadCaptureIntoEditor(null, false, true);
                         started = rec.timestamp;
                         reportStatus = "Viewing saved history snapshot.";
                         summaryText = sb.toString();
+                        activeStandaloneComparison = summaryText;
                         activeTab = TAB_SUMMARY;
                         showRawLog = true;
                         setStatusText("Viewing saved scan from " + rec.timestamp);
                         renderReportView();
-                    } else if (c.startsWith("Compare with another scan")) {
-                        pickHistoryComparisonTarget(rec, sameVehicleHealth, false, scanToken);
+                    } else if (c.startsWith("Compare with another scan of this vehicle")) {
+                        pickHistoryComparisonTarget(rec, sameVehicleHealth, DiagnosticHistory.IdentityMatch.CONFIRMED_SAME, scanToken);
+                    } else if (c.startsWith("Compare with another scan (unconfirmed")) {
+                        pickHistoryComparisonTarget(rec, ambiguousVehicleHealth, DiagnosticHistory.IdentityMatch.AMBIGUOUS, scanToken);
                     } else if (c.startsWith("Compare with another vehicle")) {
-                        pickHistoryComparisonTarget(rec, otherVehicleHealth, true, scanToken);
+                        pickHistoryComparisonTarget(rec, otherVehicleHealth, DiagnosticHistory.IdentityMatch.DIFFERENT, scanToken);
                     } else if (c.startsWith("Set vehicle")) {
                         promptVehicleNickname(rec.profileKey);
                     }
@@ -3062,17 +3149,30 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             List<DiagnosticHistory.Record> healthRecs = DiagnosticHistory.filterByKind(
                     DiagnosticHistory.loadAll(dir), DiagnosticHistory.Kind.HEALTH);
-            List<DiagnosticHistory.Record> sameProfile = new ArrayList<>();
+            List<DiagnosticHistory.Record> confirmedSame = new ArrayList<>();
+            List<DiagnosticHistory.Record> ambiguousSame = new ArrayList<>();
             List<DiagnosticHistory.Record> otherProfile = new ArrayList<>();
             for (DiagnosticHistory.Record r : healthRecs) {
                 if (r.timestamp.equals(currentHealth.timestamp)) continue;
-                if (DiagnosticHistory.sameVehicleProfile(currentRec, r)) sameProfile.add(r);
+                DiagnosticHistory.IdentityMatch match = DiagnosticHistory.matchIdentity(currentRec, r);
+                if (match == DiagnosticHistory.IdentityMatch.CONFIRMED_SAME) confirmedSame.add(r);
+                else if (match == DiagnosticHistory.IdentityMatch.AMBIGUOUS) ambiguousSame.add(r);
                 else otherProfile.add(r);
             }
             ui.post(() -> {
                 if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
-                if (!sameProfile.isEmpty()) {
-                    pickHistoryComparisonTarget(currentRec, sameProfile, false, scanToken);
+                if (!confirmedSame.isEmpty()) {
+                    pickHistoryComparisonTarget(currentRec, confirmedSame, DiagnosticHistory.IdentityMatch.CONFIRMED_SAME, scanToken);
+                } else if (!ambiguousSame.isEmpty()) {
+                    dialog()
+                            .setTitle("Unconfirmed vehicle identity (" + currentRec.profileKey + ")")
+                            .setMessage("Found " + ambiguousSame.size() + " earlier scan" + (ambiguousSame.size() == 1 ? "" : "s")
+                                    + " matching " + currentRec.profileKey + ", but VIN/vehicle ID was not recorded on at least one scan.\n\n"
+                                    + "Comparison will display neutral differences rather than assuming the same physical vehicle.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Compare scans…",
+                                    (d, w) -> pickHistoryComparisonTarget(currentRec, ambiguousSame, DiagnosticHistory.IdentityMatch.AMBIGUOUS, scanToken))
+                            .show();
                 } else if (!otherProfile.isEmpty()) {
                     dialog()
                             .setTitle("No prior scan for " + currentRec.profileKey)
@@ -3081,7 +3181,7 @@ public final class MainActivity extends Activity {
                                     + " exist for another vehicle profile.\n\nCross-vehicle comparisons show neutral differences rather than new/resolved faults.")
                             .setNegativeButton("Cancel", null)
                             .setPositiveButton("Compare other vehicle…",
-                                    (d, w) -> pickHistoryComparisonTarget(currentRec, otherProfile, true, scanToken))
+                                    (d, w) -> pickHistoryComparisonTarget(currentRec, otherProfile, DiagnosticHistory.IdentityMatch.DIFFERENT, scanToken))
                             .show();
                 } else {
                     Toast.makeText(this, "No previous health scan saved yet to compare against.", Toast.LENGTH_LONG).show();
@@ -3092,17 +3192,20 @@ public final class MainActivity extends Activity {
 
     private void pickHistoryComparisonTarget(DiagnosticHistory.Record primary,
                                              List<DiagnosticHistory.Record> candidates,
-                                             boolean crossProfile, int scanToken) {
+                                             DiagnosticHistory.IdentityMatch category, int scanToken) {
         if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
         String[] labels = new String[candidates.size()];
         for (int i = 0; i < candidates.size(); i++) {
             DiagnosticHistory.Record r = candidates.get(i);
             labels[i] = r.displayTitle(vehicleNickname(r.profileKey)) + "\n" + r.displaySubtitle();
         }
+        String title = category == DiagnosticHistory.IdentityMatch.DIFFERENT
+                ? "Compare with another vehicle (different profile)"
+                : (category == DiagnosticHistory.IdentityMatch.AMBIGUOUS
+                ? "Compare against scan (unconfirmed identity)"
+                : "Compare against which scan?");
         dialog()
-                .setTitle(crossProfile
-                        ? "Compare with another vehicle (different profile)"
-                        : "Compare against which scan?")
+                .setTitle(title)
                 .setItems(labels, (d, which) -> {
                     if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
                     DiagnosticHistory.Record other = candidates.get(which);
@@ -3110,14 +3213,21 @@ public final class MainActivity extends Activity {
                     DiagnosticHistory.Record newer = primary.savedAtMs >= other.savedAtMs ? primary : other;
                     DiagnosticHistory.DiffResult diff = DiagnosticHistory.compareHealth(older, newer);
                     clearDiagnosticResults();
+                    loadCaptureIntoEditor(null, false, true);
                     started = VehicleCheck.timestamp();
-                    reportStatus = diff.differentProfiles
+                    reportStatus = diff.ambiguousIdentity
+                            ? "Diagnostic scan comparison (unconfirmed vehicle identity)."
+                            : (diff.differentProfiles
                             ? "Cross-vehicle diagnostic comparison (different profiles)."
-                            : "Diagnostic scan comparison.";
+                            : "Diagnostic scan comparison.");
                     summaryText = diff.text;
+                    activeStandaloneComparison = diff.text;
                     activeTab = TAB_SUMMARY;
                     showRawLog = true;
-                    if (diff.differentProfiles) {
+                    if (diff.ambiguousIdentity) {
+                        setStatusText("Compared scans (unconfirmed identity: " + diff.newFaults.size() + " only in B, "
+                                + diff.recurringFaults.size() + " in both, " + diff.resolvedFaults.size() + " only in A).");
+                    } else if (diff.differentProfiles) {
                         setStatusText("Compared different vehicles (" + diff.newFaults.size() + " only in B, "
                                 + diff.recurringFaults.size() + " in both, " + diff.resolvedFaults.size() + " only in A).");
                     } else {
@@ -3508,12 +3618,37 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle b) {
         boolean writeRunning = WriteSessionHost.shared().isRunning();
         boolean tripRunning = TripSessionHost.shared().isRunning();
+        BatteryTest.Report savedBattery = activeBatteryReport != null && activeBatteryReport.running
+                ? activeBatteryReport.stopped() : activeBatteryReport;
+        ReadinessAssistant.Report savedReadinessAssist = activeReadinessAssist != null && activeReadinessAssist.running
+                ? activeReadinessAssist.stopped() : activeReadinessAssist;
+        EnhancedEngineScan.Report savedEnhanced = activeEnhancedEngine != null && activeEnhancedEngine.liveActive
+                ? activeEnhancedEngine.stopped("Live watch stopped when the screen closed.") : activeEnhancedEngine;
+        EtacsLiveData.Report savedEtacsLive = activeEtacsLive != null && activeEtacsLive.liveActive
+                ? activeEtacsLive.stopped("Live watch stopped when the screen closed.") : activeEtacsLive;
+        long diagToken = RetainedDiagnostics.shared().save(
+                activeHealthReport, activeReadiness, activeTelemetry, activeLiveLog,
+                activeVehicleInfo, savedBattery,
+                activeAdapterProfile, activeInspection, savedReadinessAssist,
+                activeTripSummary, savedEnhanced, savedEtacsLive);
+
+        String sumToSave = (activeBatteryReport != null && activeBatteryReport.running && savedBattery != null)
+                ? savedBattery.text : summaryText;
+        boolean oversizeSummary = sumToSave != null && sumToSave.length() > MAX_BUNDLE_SUMMARY_CHARS;
+        String boundedSummary = oversizeSummary
+                ? (sumToSave.substring(0, MAX_BUNDLE_SUMMARY_CHARS) + "\n… [truncated for saved state]")
+                : (sumToSave == null ? "" : sumToSave);
+        String boundedStandalone = activeStandaloneComparison != null && activeStandaloneComparison.length() > MAX_BUNDLE_SUMMARY_CHARS
+                ? activeStandaloneComparison.substring(0, MAX_BUNDLE_SUMMARY_CHARS)
+                : (activeStandaloneComparison == null ? "" : activeStandaloneComparison);
+
         b.putString("started", started);
         b.putString("reportStatus", writeRunning ? "ETACS write running in background…"
                 : (tripRunning ? TripSessionHost.shared().latestStatus()
                 : (session == null ? reportStatus : interruption())));
-        b.putString("summaryText", summaryText);
-        b.putString("standaloneCmp", activeStandaloneComparison);
+        b.putString("summaryText", boundedSummary);
+        b.putBoolean("summaryFromRetained", oversizeSummary && diagToken > 0L);
+        b.putString("standaloneCmp", boundedStandalone);
         b.putString("lastAdapterInfo", lastScanAdapterInfo);
         b.putString("tripMetric", activeTripMetric);
         b.putString("selTripProfile", selectedTripProfileKey);
@@ -3527,15 +3662,8 @@ public final class MainActivity extends Activity {
         b.putBoolean("pendExpOrig", pendingExportOriginal);
         b.putInt("pendExpReq", pendingExportReq);
         b.putString("pendExpName", pendingExportFileName);
-        EnhancedEngineScan.Report savedEnhanced = activeEnhancedEngine != null && activeEnhancedEngine.liveActive
-                ? activeEnhancedEngine.stopped("Live watch stopped when the screen closed.") : activeEnhancedEngine;
-        EtacsLiveData.Report savedEtacsLive = activeEtacsLive != null && activeEtacsLive.liveActive
-                ? activeEtacsLive.stopped("Live watch stopped when the screen closed.") : activeEtacsLive;
-        long diagToken = RetainedDiagnostics.shared().save(
-                activeHealthReport, activeReadiness, activeTelemetry, activeLiveLog,
-                activeVehicleInfo, activeBatteryReport,
-                activeAdapterProfile, activeInspection, activeReadinessAssist,
-                activeTripSummary, savedEnhanced, savedEtacsLive);
+        b.putString("pendVaultZip", pendingVaultZipFile != null ? pendingVaultZipFile.getAbsolutePath() : "");
+        b.putString("pendBundleZip", pendingTripBundleZipFile != null ? pendingTripBundleZipFile.getAbsolutePath() : "");
         b.putLong("diagToken", diagToken);
         b.putBoolean("showRawLog", showRawLog);
         b.putBoolean("secDiagOpen", secDiagOpen);
@@ -3577,6 +3705,8 @@ public final class MainActivity extends Activity {
             }
             if (snap.pendingCompletion != null) {
                 handleWriteCompletion(snap.pendingCompletion);
+                if (session == null) refresh(true);
+                if (!isSessionActive()) launchPendingPdfExportIfReady();
                 return;
             }
         }
@@ -3590,16 +3720,23 @@ public final class MainActivity extends Activity {
         }
         if (pendingTrip != null) {
             handleTripCompletion(pendingTrip);
+            if (session == null) refresh(true);
+            if (!isSessionActive()) launchPendingPdfExportIfReady();
             return;
         }
-        if (session == null) refresh();
+        if (session == null) refresh(false);
         if (!isSessionActive()) {
             launchPendingPdfExportIfReady();
         }
     }
 
     private void refresh() {
+        refresh(false);
+    }
+
+    private void refresh(boolean preserveStatusBanner) {
         boolean wasBtReady = btReady;
+        String prevStatus = preserveStatusBanner && status != null ? status.getText().toString() : "";
         try {
             permissionNeeded = Build.VERSION.SDK_INT >= 31 && checkSelfPermission(PERMISSION) != PackageManager.PERMISSION_GRANTED;
             btReady = false;
@@ -3668,15 +3805,25 @@ public final class MainActivity extends Activity {
                     }
                 };
                 list.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-                suppressPickerSave = true;
-                picker.setAdapter(list);
                 int targetIdx = previous != null ? devices.indexOf(previous) : savedIdx;
-                picker.setSelection(targetIdx >= 0 ? targetIdx + 1 : 0);
-                suppressPickerSave = false;
+                final int desiredPos = targetIdx >= 0 ? targetIdx + 1 : 0;
+                final int myGen = ++pickerSuppressGen;
+                suppressPickerSave = true;
+                pendingProgrammaticPos = desiredPos;
+                picker.setAdapter(list);
+                picker.setSelection(desiredPos, false);
+                picker.post(() -> {
+                    if (pickerSuppressGen == myGen) {
+                        suppressPickerSave = false;
+                        pendingProgrammaticPos = -1;
+                    }
+                });
                 picker.setVisibility(View.VISIBLE);
                 btReady = true;
                 vehicleActions(true);
-                if (summaryText.isEmpty() && !isSessionActive()) {
+                if (preserveStatusBanner && !prevStatus.isEmpty()) {
+                    setStatusText(prevStatus);
+                } else if (summaryText.isEmpty() && !isSessionActive()) {
                     setStatusText(targetIdx >= 0
                             ? "Adapter selected. Ready for diagnostics or ETACS coding."
                             : "Select your OBD adapter to begin.");
@@ -3712,6 +3859,10 @@ public final class MainActivity extends Activity {
                     Toast.makeText(this,
                             "Location denied — recording OBD-only trip without GPS route.",
                             Toast.LENGTH_LONG).show();
+                }
+                // Populate paired devices if Activity recreated while system permission dialog was open (#199).
+                if (!btReady || devices.isEmpty()) {
+                    refresh();
                 }
                 launchTripRecorder();
             }
@@ -3866,13 +4017,14 @@ public final class MainActivity extends Activity {
     private void exportTripBundleZip(TripRecorder.TripSummary trip) {
         if (trip == null || !canPresentDialog() || isSessionActive()) return;
         final int opToken = ++libraryScanToken;
+        final long myZipOp = ++zipOpSeq;
         final boolean useRoadMap = tripRoadMapEnabled && trip.hasGpsTrack();
         final int expectedFiles = trip.hasGpsTrack() ? 5 : 4;
         setStatusText(useRoadMap
                 ? "Packaging all " + expectedFiles + " trip report files (.zip) with road map…"
                 : "Packaging all " + expectedFiles + " trip report files (.zip)…");
         final Context appCtx = getApplicationContext();
-        final File bundleCache = RetainedDiagnostics.pendingTripBundleZipFile(getCacheDir());
+        final File bundleCache = RetainedDiagnostics.createPendingTripBundleZipFile(getCacheDir(), myZipOp);
         new Thread(() -> {
             try {
                 PdfReportWriter.MapBackgroundImage bgMap = useRoadMap
@@ -3880,9 +4032,13 @@ public final class MainActivity extends Activity {
                 TripReport.BundleResult res = TripReport.writeBundleZip(trip, bgMap, bundleCache);
                 ui.post(() -> {
                     if (opToken != libraryScanToken || !canPresentDialog() || isSessionActive()) {
-                        RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+                        RetainedDiagnostics.deleteFileQuietly(bundleCache);
                         return;
                     }
+                    if (pendingTripBundleZipFile != null && !pendingTripBundleZipFile.equals(bundleCache)) {
+                        RetainedDiagnostics.deleteFileQuietly(pendingTripBundleZipFile);
+                    }
+                    pendingTripBundleZipFile = bundleCache;
                     String fileName = TripReport.suggestedBundleZipName(trip);
                     pendingBytes = null;
                     pendingExportOriginal = false;
@@ -3895,8 +4051,8 @@ public final class MainActivity extends Activity {
                             + ") — choose where to save " + fileName + "…");
                     createDocument(REQ_SAVE_TRIP_BUNDLE_ZIP, "application/zip", fileName);
                 });
-            } catch (IOException e) {
-                RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+            } catch (IOException | RuntimeException e) {
+                RetainedDiagnostics.deleteFileQuietly(bundleCache);
                 ui.post(() -> {
                     if (opToken != libraryScanToken || isFinishing() || isDestroyed()) return;
                     setStatusText("Failed to package trip report archive.");
@@ -3949,13 +4105,32 @@ public final class MainActivity extends Activity {
             final long exportId = RetainedDiagnostics.shared().beginPendingPdfExport(trip.tripId, fileName);
             final Context appCtx = getApplicationContext();
             new Thread(() -> {
-                PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(appCtx, trip, true);
-                byte[] bytes = TripReport.pdfBytes(trip, bgMap);
-                if (!RetainedDiagnostics.shared().completePendingPdfExport(exportId, bytes)) return;
-                ui.post(() -> {
-                    if (isFinishing() || isDestroyed() || !resumed || isSessionActive()) return;
-                    launchPendingPdfExportIfReady();
-                });
+                try {
+                    PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(appCtx, trip, true);
+                    byte[] bytes = TripReport.pdfBytes(trip, bgMap);
+                    if (!RetainedDiagnostics.shared().completePendingPdfExport(exportId, bytes)) {
+                        if (bytes == null || bytes.length == 0) {
+                            ui.post(() -> {
+                                if (!isFinishing() && !isDestroyed() && !isSessionActive()) {
+                                    setStatusText("Failed to prepare PDF Trip Report.");
+                                }
+                            });
+                        }
+                        return;
+                    }
+                    ui.post(() -> {
+                        if (isFinishing() || isDestroyed() || !resumed || isSessionActive()) return;
+                        launchPendingPdfExportIfReady();
+                    });
+                } catch (RuntimeException e) {
+                    RetainedDiagnostics.shared().cancelPendingPdfExport(exportId);
+                    ui.post(() -> {
+                        if (!isFinishing() && !isDestroyed() && !isSessionActive()) {
+                            setStatusText("Failed to prepare PDF Trip Report.");
+                            Toast.makeText(this, "Could not generate PDF report.", Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
             }, "trip-pdf-map").start();
             return;
         }
@@ -4121,8 +4296,14 @@ public final class MainActivity extends Activity {
             if (reqCode == REQ_SAVE_TRENDS_MD) RetainedDiagnostics.clearPendingTrendsMarkdown(getCacheDir());
             if (reqCode == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
             if (reqCode == REQ_SAVE_ENHANCED_TXT) RetainedDiagnostics.clearPendingText(getCacheDir());
-            if (reqCode == REQ_SAVE_VAULT_ZIP) RetainedDiagnostics.clearPendingZip(getCacheDir());
-            if (reqCode == REQ_SAVE_TRIP_BUNDLE_ZIP) RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+            if (reqCode == REQ_SAVE_VAULT_ZIP) {
+                RetainedDiagnostics.deleteFileQuietly(pendingVaultZipFile);
+                pendingVaultZipFile = null;
+            }
+            if (reqCode == REQ_SAVE_TRIP_BUNDLE_ZIP) {
+                RetainedDiagnostics.deleteFileQuietly(pendingTripBundleZipFile);
+                pendingTripBundleZipFile = null;
+            }
             Toast.makeText(this, "No file picker available. Use Copy results.", Toast.LENGTH_LONG).show();
         }
     }
@@ -4176,6 +4357,17 @@ public final class MainActivity extends Activity {
         pendingExportOriginal = false;
         pendingExportReq = 0;
         pendingExportFileName = "";
+        // Claim ownership of the exact per-operation staged ZIP file synchronously so a newer export cannot be deleted (#181).
+        final File ownedZipCache;
+        if (request == REQ_SAVE_VAULT_ZIP) {
+            ownedZipCache = pendingVaultZipFile;
+            pendingVaultZipFile = null;
+        } else if (request == REQ_SAVE_TRIP_BUNDLE_ZIP) {
+            ownedZipCache = pendingTripBundleZipFile;
+            pendingTripBundleZipFile = null;
+        } else {
+            ownedZipCache = null;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) {
             if (request == REQ_SAVE_CSV) RetainedDiagnostics.clearPendingCsv(getCacheDir());
             if (request == REQ_SAVE_STAGED_CUF) RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
@@ -4185,8 +4377,7 @@ public final class MainActivity extends Activity {
             if (request == REQ_SAVE_TRENDS_MD) RetainedDiagnostics.clearPendingTrendsMarkdown(getCacheDir());
             if (request == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
             if (request == REQ_SAVE_ENHANCED_TXT) RetainedDiagnostics.clearPendingText(getCacheDir());
-            if (request == REQ_SAVE_VAULT_ZIP) RetainedDiagnostics.clearPendingZip(getCacheDir());
-            if (request == REQ_SAVE_TRIP_BUNDLE_ZIP) RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+            if (ownedZipCache != null) RetainedDiagnostics.deleteFileQuietly(ownedZipCache);
             return;
         }
         boolean isSaveReq = request == REQ_SAVE_REPORT || request == REQ_SAVE_KON
@@ -4214,15 +4405,12 @@ public final class MainActivity extends Activity {
             try {
                 if (isSaveReq) {
                     if (isStreamedZip) {
-                        // Stream directly from cache file to SAF OutputStream off the UI thread (#163).
-                        File zipCache = (request == REQ_SAVE_TRIP_BUNDLE_ZIP)
-                                ? RetainedDiagnostics.pendingTripBundleZipFile(getCacheDir())
-                                : RetainedDiagnostics.pendingZipFile(getCacheDir());
-                        if (zipCache == null || !zipCache.isFile() || zipCache.length() == 0) {
+                        // Stream directly from this operation's owned cache file to SAF OutputStream (#163, #181).
+                        if (ownedZipCache == null || !ownedZipCache.isFile() || ownedZipCache.length() == 0) {
                             notifyUser("Could not save archive: session file expired. Please retry.");
                             return;
                         }
-                        try (InputStream zin = new FileInputStream(zipCache);
+                        try (InputStream zin = new FileInputStream(ownedZipCache);
                              OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
                             if (out == null) throw new IOException();
                             byte[] buf = new byte[8192];
@@ -4233,11 +4421,13 @@ public final class MainActivity extends Activity {
                             out.flush();
                         }
                         if (request == REQ_SAVE_TRIP_BUNDLE_ZIP) {
-                            RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
-                            ui.post(() -> setStatusText("Saved compressed Trip Report archive (.zip)."));
+                            ui.post(() -> {
+                                if (!isFinishing() && !isDestroyed() && !isSessionActive()) {
+                                    setStatusText("Saved compressed Trip Report archive (.zip).");
+                                }
+                            });
                             notifyUser("Trip Report archive (.zip) saved");
                         } else {
-                            RetainedDiagnostics.clearPendingZip(getCacheDir());
                             notifyUser("Trip Vault backup (.zip) saved");
                         }
                         return;
@@ -4310,11 +4500,23 @@ public final class MainActivity extends Activity {
                 } else if (request == REQ_IMPORT_VAULT_ZIP) {
                     TripVaultArchive.ImportResult imp;
                     try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IOException("Could not open archive.");
                         imp = TripVaultArchive.importZip(in, tripsDir());
+                    } catch (IOException | RuntimeException e) {
+                        ui.post(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (!isSessionActive()) setStatusText("Trip Vault import failed.");
+                            Toast.makeText(this, "Could not import Trip Vault backup (.zip): choose a valid Diamond Controller backup archive.",
+                                    Toast.LENGTH_LONG).show();
+                        });
+                        return;
                     }
                     final TripVaultArchive.ImportResult finalImp = imp;
                     ui.post(() -> {
-                        setStatusText("Trip Vault import: " + finalImp.summary);
+                        if (isFinishing() || isDestroyed()) return;
+                        if (!isSessionActive()) {
+                            setStatusText("Trip Vault import: " + finalImp.summary);
+                        }
                         Toast.makeText(this, finalImp.summary, Toast.LENGTH_LONG).show();
                     });
                 } else if (request == REQ_LOAD_FILE) {
@@ -4379,6 +4581,7 @@ public final class MainActivity extends Activity {
                     }
                     ui.post(() -> {
                         if (!isSessionActive() && currentSummary.equals(summaryText)) {
+                            activeStandaloneComparison = "";
                             summaryText = diffText;
                             activeTab = TAB_SUMMARY;
                             renderReportView();
@@ -4400,8 +4603,7 @@ public final class MainActivity extends Activity {
                 else if (request == REQ_SAVE_TRENDS_MD) RetainedDiagnostics.clearPendingTrendsMarkdown(getCacheDir());
                 else if (request == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
                 else if (request == REQ_SAVE_ENHANCED_TXT) RetainedDiagnostics.clearPendingText(getCacheDir());
-                else if (request == REQ_SAVE_VAULT_ZIP) RetainedDiagnostics.clearPendingZip(getCacheDir());
-                else if (request == REQ_SAVE_TRIP_BUNDLE_ZIP) RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+                if (ownedZipCache != null) RetainedDiagnostics.deleteFileQuietly(ownedZipCache);
             }
         }, "report-file").start();
     }
@@ -4997,7 +5199,7 @@ public final class MainActivity extends Activity {
                         new Thread(() -> {
                             TripRecorder.TripSummary loaded = TripRecorder.loadFromFile(entry.file);
                             ui.post(() -> {
-                                if (!canPresentDialog() || isSessionActive()) return;
+                                if (scanToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
                                 if (loaded == null || loaded.truncated) {
                                     Toast.makeText(this, "Cannot edit notes on a truncated/corrupt trip file.", Toast.LENGTH_LONG).show();
                                     return;
@@ -5082,7 +5284,7 @@ public final class MainActivity extends Activity {
             pendingExportReq = REQ_SAVE_TRENDS_MD;
             pendingExportFileName = fileName;
             createDocument(REQ_SAVE_TRENDS_MD, "text/markdown", fileName);
-        });
+        }, this::trackDialog);
     }
 
     private void chooseVaultBackupAction() {
@@ -5107,19 +5309,20 @@ public final class MainActivity extends Activity {
     private void exportTripVaultZip() {
         if (!canPresentDialog() || isSessionActive()) return;
         final int opToken = ++libraryScanToken;
+        final long myZipOp = ++zipOpSeq;
         setStatusText("Packaging Trip Vault backup (.zip)…");
         File dir = tripsDir();
-        File zipCache = RetainedDiagnostics.pendingZipFile(getCacheDir());
+        final File zipCache = RetainedDiagnostics.createPendingZipFile(getCacheDir(), myZipOp);
         new Thread(() -> {
             try {
                 TripVaultArchive.ExportResult res = TripVaultArchive.exportZipToFile(dir, zipCache);
                 ui.post(() -> {
                     if (opToken != libraryScanToken || !canPresentDialog() || isSessionActive()) {
-                        RetainedDiagnostics.clearPendingZip(getCacheDir());
+                        RetainedDiagnostics.deleteFileQuietly(zipCache);
                         return;
                     }
                     if (res.exportedCount == 0) {
-                        RetainedDiagnostics.clearPendingZip(getCacheDir());
+                        RetainedDiagnostics.deleteFileQuietly(zipCache);
                         setStatusText("No saved trips to back up.");
                         Toast.makeText(this, res.summary, Toast.LENGTH_LONG).show();
                         return;
@@ -5127,9 +5330,13 @@ public final class MainActivity extends Activity {
                     String fileName = TripVaultArchive.suggestedZipName(VehicleCheck.timestamp());
                     Runnable launchPicker = () -> {
                         if (opToken != libraryScanToken || !canPresentDialog() || isSessionActive()) {
-                            RetainedDiagnostics.clearPendingZip(getCacheDir());
+                            RetainedDiagnostics.deleteFileQuietly(zipCache);
                             return;
                         }
+                        if (pendingVaultZipFile != null && !pendingVaultZipFile.equals(zipCache)) {
+                            RetainedDiagnostics.deleteFileQuietly(pendingVaultZipFile);
+                        }
+                        pendingVaultZipFile = zipCache;
                         pendingBytes = null;
                         pendingExportReq = REQ_SAVE_VAULT_ZIP;
                         pendingExportFileName = fileName;
@@ -5141,18 +5348,18 @@ public final class MainActivity extends Activity {
                                 .setTitle("Partial backup created")
                                 .setMessage(res.summary + "\n\nSave this partial archive anyway?")
                                 .setNegativeButton("Cancel", (d, w) -> {
-                                    RetainedDiagnostics.clearPendingZip(getCacheDir());
+                                    RetainedDiagnostics.deleteFileQuietly(zipCache);
                                     setStatusText("Trip Vault backup cancelled.");
                                 })
                                 .setPositiveButton("Save archive (.zip)", (d, w) -> launchPicker.run())
-                                .setOnCancelListener(d -> RetainedDiagnostics.clearPendingZip(getCacheDir()))
+                                .setOnCancelListener(d -> RetainedDiagnostics.deleteFileQuietly(zipCache))
                                 .show();
                     } else {
                         launchPicker.run();
                     }
                 });
-            } catch (IOException e) {
-                RetainedDiagnostics.clearPendingZip(getCacheDir());
+            } catch (IOException | RuntimeException e) {
+                RetainedDiagnostics.deleteFileQuietly(zipCache);
                 ui.post(() -> {
                     if (opToken != libraryScanToken || isFinishing() || isDestroyed()) return;
                     setStatusText("Failed to package Trip Vault backup.");
@@ -5183,7 +5390,7 @@ public final class MainActivity extends Activity {
                     Toast.makeText(this, "Trip notes & tags saved.", Toast.LENGTH_SHORT).show();
                 });
             }, "trip-notes-save").start();
-        });
+        }, this::trackDialog);
     }
 
     private static String formatTripPlainText(TripRecorder.TripSummary t) {
@@ -5319,7 +5526,7 @@ public final class MainActivity extends Activity {
                     : (running.mode == Mode.ETACS_LIVE_DATA ? "ETACS live monitor stopped."
                     : (running.mode == Mode.BATTERY_TEST ? "Battery test stopped."
                     : (running.mode == Mode.READINESS_ASSIST ? "Readiness assistant stopped." : "Check cancelled."))));
-            running.requestGracefulStop(stopMsg, 2500L);
+            running.requestGracefulStop(stopMsg, 2500L, true);
             return;
         }
         if (permissionNeeded) { requestPermissions(new String[]{PERMISSION}, 1); return; }
@@ -5456,7 +5663,8 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         resumed = false;
         libraryScanToken++;
-        if (session != null) session.requestGracefulStop(interruption(), 1500L);
+        // Lifecycle backgrounding must be idempotent if graceful stop is already underway (#177).
+        if (session != null) session.requestGracefulStop(interruption(), 1500L, false);
         // Detach UI from any active write or background trip WITHOUT cancelling or closing the Bluetooth socket (#24).
         WriteSessionHost.shared().detach(writeListener);
         TripSessionHost.shared().detach(tripListener);
@@ -5464,10 +5672,12 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        dismissActiveDialog();
         libraryScanToken++;
         if (session != null) session.detachForDestroy();
         if (isFinishing()) {
             RetainedDiagnostics.shared().clear();
+            RetainedDiagnostics.shared().cancelPendingPdfExport(0L);
             RetainedDiagnostics.clearPendingCsv(getCacheDir());
             RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
             RetainedDiagnostics.clearPendingHtml(getCacheDir());
@@ -5476,36 +5686,47 @@ public final class MainActivity extends Activity {
             RetainedDiagnostics.clearPendingTrendsMarkdown(getCacheDir());
             RetainedDiagnostics.clearPendingGpx(getCacheDir());
             RetainedDiagnostics.clearPendingText(getCacheDir());
-            RetainedDiagnostics.clearPendingZip(getCacheDir());
-            RetainedDiagnostics.clearPendingTripBundleZip(getCacheDir());
+            RetainedDiagnostics.deleteFileQuietly(pendingVaultZipFile);
+            pendingVaultZipFile = null;
+            RetainedDiagnostics.deleteFileQuietly(pendingTripBundleZipFile);
+            pendingTripBundleZipFile = null;
+            RetainedDiagnostics.cleanupStalePendingZips(getCacheDir(), null, null);
         }
         super.onDestroy();
     }
 
     private static final class BluetoothWriteTransport implements WriteSessionHost.Transport {
         private final BluetoothDevice device;
-        private volatile BluetoothSocket socket;
+        private BluetoothSocket socket;
+        private boolean closed;
 
         BluetoothWriteTransport(BluetoothDevice device) {
             this.device = device;
         }
 
         @Override public void connect() throws IOException {
+            synchronized (this) {
+                if (closed) throw new IOException("Transport closed");
+            }
             BluetoothSocket s = device.createRfcommSocketToServiceRecord(SPP);
-            socket = s;
+            synchronized (this) {
+                if (closed) {
+                    try { s.close(); } catch (IOException ignored) {}
+                    throw new IOException("Transport closed");
+                }
+                socket = s;
+            }
             s.connect();
         }
 
-        @Override public InputStream input() throws IOException {
-            BluetoothSocket s = socket;
-            if (s == null) throw new IOException("Socket closed");
-            return s.getInputStream();
+        @Override public synchronized InputStream input() throws IOException {
+            if (closed || socket == null) throw new IOException("Socket closed");
+            return socket.getInputStream();
         }
 
-        @Override public OutputStream output() throws IOException {
-            BluetoothSocket s = socket;
-            if (s == null) throw new IOException("Socket closed");
-            return s.getOutputStream();
+        @Override public synchronized OutputStream output() throws IOException {
+            if (closed || socket == null) throw new IOException("Socket closed");
+            return socket.getOutputStream();
         }
 
         @Override public void settle(InputStream in) throws IOException, InterruptedException {
@@ -5513,7 +5734,12 @@ public final class MainActivity extends Activity {
         }
 
         @Override public void close() {
-            BluetoothSocket s = socket;
+            BluetoothSocket s;
+            synchronized (this) {
+                closed = true;
+                s = socket;
+                socket = null;
+            }
             if (s != null) {
                 try { s.close(); } catch (IOException ignored) {}
             }
@@ -5544,7 +5770,8 @@ public final class MainActivity extends Activity {
                     null, null, null, null, null, null, null, null, null, null, null, null);
         };
         final Runnable forceCloseFallback = () -> stop(
-                pendingStopMsg != null ? pendingStopMsg : "Check stopped.",
+                (pendingStopMsg != null ? pendingStopMsg : "Check stopped.")
+                        + " Warning: adapter/ECU session cleanup timed out before closing.",
                 null, null, null, null, null, null, null, null, null, null, null, null);
 
         Session(BluetoothDevice device, Mode mode, List<Parameter> customPids) {
@@ -5561,12 +5788,23 @@ public final class MainActivity extends Activity {
         /**
          * Requests a cooperative graceful stop so VehicleCheck / EnhancedEngineScan / EtacsLiveData
          * can close open diagnostic sessions (10 01 / 10 81) and reset ELM327 (ATD) before the
-         * Bluetooth socket closes (#152). Falls back to force-close after graceMs or on a second tap.
+         * Bluetooth socket closes (#152, #177). Lifecycle repeats (allowForceClose=false) are idempotent;
+         * explicit Force close (allowForceClose=true) closes immediately with a visible cleanup warning.
          */
-        void requestGracefulStop(String stopMsg, long graceMs) {
+        void requestGracefulStop(String stopMsg, long graceMs, boolean allowForceClose) {
             if (session != this) return;
-            if (stopping || !linked) {
+            if (!linked) {
                 stop(stopMsg, null, null, null, null, null, null, null, null, null, null, null, null);
+                return;
+            }
+            if (stopping) {
+                if (!allowForceClose) {
+                    // Already performing cooperative cleanup; keep grace timer running instead of cutting socket (#177).
+                    return;
+                }
+                String warnMsg = (stopMsg != null ? stopMsg : "Check force-closed.")
+                        + " Warning: force-closed before adapter/ECU cleanup finished.";
+                stop(warnMsg, null, null, null, null, null, null, null, null, null, null, null, null);
                 return;
             }
             stopping = true;
@@ -5871,7 +6109,7 @@ public final class MainActivity extends Activity {
 
         @Override public void run() {
             workerThread = Thread.currentThread();
-            String result;
+            String result = null;
             Etacs.Capture cap = null;
             MultiEcuScan.Report health = null;
             ObdReadiness.Report readiness = null;
@@ -5962,27 +6200,32 @@ public final class MainActivity extends Activity {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 result = stopping && pendingStopMsg != null ? pendingStopMsg : "Check interrupted. Please retry.";
+            } catch (RuntimeException e) {
+                result = stopping && pendingStopMsg != null
+                        ? pendingStopMsg
+                        : "Check stopped: unexpected error (" + e.getClass().getSimpleName() + ").";
             } finally {
                 ui.removeCallbacks(exchangeWatchdog);
                 close();
+                final String message = (stopping && pendingStopMsg != null && (result == null || result.isEmpty()))
+                        ? pendingStopMsg
+                        : (result == null || result.isEmpty() ? "Check ended unexpectedly." : result);
+                final Etacs.Capture finalCap = cap;
+                final MultiEcuScan.Report finalHealth = health;
+                final ObdReadiness.Report finalReadiness = readiness;
+                final ObdVehicleInfo.Report finalVehicleInfo = vehicleInfo;
+                final BatteryTest.Report finalBattery = battery;
+                final AdapterProfiler.Report finalAdapterProfile = adapterProfile;
+                final InspectionReport.Report finalInspection = inspection;
+                final ReadinessAssistant.Report finalReadinessAssist = readinessAssist;
+                final EnhancedEngineScan.Report finalEnhancedEngine = enhancedEngine;
+                final EtacsLiveData.Report finalEtacsLive = etacsLive;
+                final VehicleCheck.TelemetryFrame finalTelemetry = telemetry;
+                ui.post(() -> stop(message, finalCap, null, finalHealth, finalReadiness,
+                        finalTelemetry, finalVehicleInfo, finalBattery,
+                        finalAdapterProfile, finalInspection, finalReadinessAssist,
+                        finalEnhancedEngine, finalEtacsLive));
             }
-            final String message = (stopping && pendingStopMsg != null && (result == null || result.isEmpty()))
-                    ? pendingStopMsg : result;
-            final Etacs.Capture finalCap = cap;
-            final MultiEcuScan.Report finalHealth = health;
-            final ObdReadiness.Report finalReadiness = readiness;
-            final ObdVehicleInfo.Report finalVehicleInfo = vehicleInfo;
-            final BatteryTest.Report finalBattery = battery;
-            final AdapterProfiler.Report finalAdapterProfile = adapterProfile;
-            final InspectionReport.Report finalInspection = inspection;
-            final ReadinessAssistant.Report finalReadinessAssist = readinessAssist;
-            final EnhancedEngineScan.Report finalEnhancedEngine = enhancedEngine;
-            final EtacsLiveData.Report finalEtacsLive = etacsLive;
-            final VehicleCheck.TelemetryFrame finalTelemetry = telemetry;
-            ui.post(() -> stop(message, finalCap, null, finalHealth, finalReadiness,
-                    finalTelemetry, finalVehicleInfo, finalBattery,
-                    finalAdapterProfile, finalInspection, finalReadinessAssist,
-                    finalEnhancedEngine, finalEtacsLive));
         }
     }
 }

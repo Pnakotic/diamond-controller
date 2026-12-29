@@ -223,7 +223,7 @@ final class MapProjection {
             double newCy = Math.max(0.0, Math.min(worldSize, centerWorldY * zFactor - (panY / remScale)));
 
             double rawLon = (newCx / worldSize) * 360.0 - 180.0;
-            double newCenterLon = nearestLon(rawLon, centerLon);
+            double newCenterLon = rawLon;
             double mercY = Math.PI * (1.0 - 2.0 * (newCy / worldSize));
             double newMidLat = clampLat(Math.toDegrees(Math.atan(Math.sinh(mercY))));
 

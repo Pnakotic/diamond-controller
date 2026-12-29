@@ -82,6 +82,8 @@ final class TripTrends {
         final long totalIdleMs;
         final double totalFuelLiters;
         final double overallFuelL100Km;
+        final boolean hasFuelEconomy;
+        final double fuelCoveredDistanceKm;
         final boolean fuelAggregateEstimated;
         final double bestFuelL100Km;
         final double worstFuelL100Km;
@@ -90,9 +92,11 @@ final class TripTrends {
         final double[] fuelSeries;
         final int dpfTripsMonitored;
         final int dpfRegenCount;
+        final int vehicleDpfRegenCount;
         final int dpfExcursionTotal;
         final int unknownFuelDpfCandidates;
         final boolean dpfIntervalsAmbiguous;
+        final boolean dpfIntervalsUnassigned;
         final double avgKmBetweenRegens;
         final double kmSinceLastRegen;
         final String lastRegenIso;
@@ -107,11 +111,12 @@ final class TripTrends {
                int tripCount, int excludedPartialCount,
                double totalDistanceKm, long totalDurationMs,
                long totalMovingMs, long totalIdleMs, double totalFuelLiters,
-               double overallFuelL100Km, boolean fuelAggregateEstimated,
+               double overallFuelL100Km, boolean hasFuelEconomy, double fuelCoveredDistanceKm,
+               boolean fuelAggregateEstimated,
                double bestFuelL100Km, double worstFuelL100Km,
                double totalElevationGainM, double maxSpeedKmh, double[] fuelSeries,
-               int dpfTripsMonitored, int dpfRegenCount, int dpfExcursionTotal,
-               int unknownFuelDpfCandidates, boolean dpfIntervalsAmbiguous,
+               int dpfTripsMonitored, int dpfRegenCount, int vehicleDpfRegenCount, int dpfExcursionTotal,
+               int unknownFuelDpfCandidates, boolean dpfIntervalsAmbiguous, boolean dpfIntervalsUnassigned,
                double avgKmBetweenRegens, double kmSinceLastRegen,
                String lastRegenIso, double peakDpfTempC,
                int totalAlerts, int criticalAlerts, Map<String, Integer> alertsBySensor,
@@ -128,6 +133,8 @@ final class TripTrends {
             this.totalIdleMs = totalIdleMs;
             this.totalFuelLiters = totalFuelLiters;
             this.overallFuelL100Km = overallFuelL100Km;
+            this.hasFuelEconomy = hasFuelEconomy;
+            this.fuelCoveredDistanceKm = Math.max(0.0, fuelCoveredDistanceKm);
             this.fuelAggregateEstimated = fuelAggregateEstimated;
             this.bestFuelL100Km = bestFuelL100Km;
             this.worstFuelL100Km = worstFuelL100Km;
@@ -136,9 +143,11 @@ final class TripTrends {
             this.fuelSeries = fuelSeries == null ? new double[0] : fuelSeries.clone();
             this.dpfTripsMonitored = dpfTripsMonitored;
             this.dpfRegenCount = dpfRegenCount;
+            this.vehicleDpfRegenCount = Math.max(0, vehicleDpfRegenCount);
             this.dpfExcursionTotal = Math.max(dpfRegenCount, dpfExcursionTotal);
             this.unknownFuelDpfCandidates = Math.max(0, unknownFuelDpfCandidates);
             this.dpfIntervalsAmbiguous = dpfIntervalsAmbiguous;
+            this.dpfIntervalsUnassigned = dpfIntervalsUnassigned;
             this.avgKmBetweenRegens = avgKmBetweenRegens;
             this.kmSinceLastRegen = kmSinceLastRegen;
             this.lastRegenIso = lastRegenIso == null ? "" : lastRegenIso;
@@ -159,7 +168,7 @@ final class TripTrends {
             sb.append(tripCount).append(tripCount == 1 ? " trip" : " trips")
               .append(String.format(Locale.ROOT, " · %.1f km · %s",
                       totalDistanceKm, TripRecorder.formatDuration(totalDurationMs)));
-            if (overallFuelL100Km > 0.1) {
+            if (hasFuelEconomy) {
                 sb.append(String.format(Locale.ROOT, " · %.1f L/100 km", overallFuelL100Km));
                 if (fuelAggregateEstimated) sb.append(" (est.)");
             }
@@ -200,35 +209,47 @@ final class TripTrends {
             }
             sb.append('\n');
 
-            if (overallFuelL100Km > 0.1) {
+            if (hasFuelEconomy) {
                 sb.append(String.format(Locale.ROOT,
-                        "Fuel economy:   %.1f L/100 km avg%s (Best %.1f · Worst %.1f · %.1f L across %d trips)\n",
+                        "Fuel economy:   %.1f L/100 km avg%s (%.1f / %.1f km measured · %.1f L total",
                         overallFuelL100Km, fuelAggregateEstimated ? " [includes legacy estimate]" : "",
-                        bestFuelL100Km, worstFuelL100Km, totalFuelLiters, fuelSeries.length));
+                        fuelCoveredDistanceKm, totalDistanceKm, totalFuelLiters));
+                if (fuelSeries.length > 0) {
+                    sb.append(String.format(Locale.ROOT, " · Best %.1f · Worst %.1f across %d ranked trips",
+                            bestFuelL100Km, worstFuelL100Km, fuelSeries.length));
+                }
+                sb.append(")\n");
             }
 
             sb.append("\n=== Diesel DPF High-Temp Candidate Analytics ===\n");
-            if (dpfTripsMonitored == 0) {
+            if (dpfTripsMonitored == 0 && vehicleDpfRegenCount == 0) {
                 sb.append("  No diesel trips with Catalyst / DPF temperature recorded yet.\n");
             } else {
-                sb.append("  Diesel trips w/ DPF temp: ").append(dpfTripsMonitored)
-                  .append(" · Peak temp: ").append(String.format(Locale.ROOT, "%.0f °C", peakDpfTempC)).append('\n');
-                sb.append("  Qualifying candidate trips: ").append(dpfRegenCount)
-                  .append(" (threshold >= ").append((int) DPF_REGEN_TEMP_C).append(" °C");
-                if (dpfExcursionTotal > dpfRegenCount) {
-                    sb.append(", ").append(dpfExcursionTotal).append(" separate excursions");
-                }
-                sb.append(")\n");
-                if (dpfIntervalsAmbiguous) {
-                    sb.append("  Distance intervals: omitted across multiple vehicles (filter to one vehicle).\n");
-                } else {
-                    if (dpfRegenCount >= 2 && avgKmBetweenRegens > 0.1) {
-                        sb.append(String.format(Locale.ROOT, "  Avg interval (full vehicle mileage): %.1f km between qualifying trips\n",
-                                avgKmBetweenRegens));
+                if (dpfTripsMonitored > 0) {
+                    sb.append("  Diesel trips w/ DPF temp: ").append(dpfTripsMonitored)
+                      .append(" · Peak temp: ").append(String.format(Locale.ROOT, "%.0f °C", peakDpfTempC)).append('\n');
+                    sb.append("  Qualifying candidate trips: ").append(dpfRegenCount)
+                      .append(" (threshold >= ").append((int) DPF_REGEN_TEMP_C).append(" °C");
+                    if (dpfExcursionTotal > dpfRegenCount) {
+                        sb.append(", ").append(dpfExcursionTotal).append(" separate excursions");
                     }
-                    if (dpfRegenCount >= 1) {
-                        sb.append(String.format(Locale.ROOT, "  Distance since last qualifying trip: %.1f km (ended: %s)\n",
-                                kmSinceLastRegen, lastRegenIso));
+                    sb.append(")\n");
+                }
+                if (dpfIntervalsAmbiguous) {
+                    if (dpfIntervalsUnassigned) {
+                        sb.append("  Distance intervals: omitted for unassigned \"OBD Vehicle\" trips — assign a vehicle profile when starting a trip to enable per-vehicle mileage.\n");
+                    } else {
+                        sb.append("  Distance intervals: omitted across multiple vehicles (filter to one vehicle).\n");
+                    }
+                } else {
+                    String scopeLbl = tagFilter.isEmpty() ? "full vehicle mileage" : "full vehicle mileage across all tags";
+                    if (vehicleDpfRegenCount >= 2 && avgKmBetweenRegens > 0.1) {
+                        sb.append(String.format(Locale.ROOT, "  Avg interval (%s): %.1f km between qualifying trips\n",
+                                scopeLbl, avgKmBetweenRegens));
+                    }
+                    if (vehicleDpfRegenCount >= 1 && !lastRegenIso.isEmpty()) {
+                        sb.append(String.format(Locale.ROOT, "  Distance since last qualifying trip (%s): %.1f km (ended: %s)\n",
+                                scopeLbl, kmSinceLastRegen, lastRegenIso));
                     }
                 }
             }
@@ -266,27 +287,40 @@ final class TripTrends {
             md.append("| Total duration | ").append(InspectionReport.escapeMd(TripRecorder.formatDuration(totalDurationMs)))
               .append(" (").append(InspectionReport.escapeMd(TripRecorder.formatDuration(totalMovingMs))).append(" moving · ")
               .append(InspectionReport.escapeMd(TripRecorder.formatDuration(totalIdleMs))).append(" idle) |\n");
-            if (overallFuelL100Km > 0.1) {
-                md.append("| Fuel economy | ").append(String.format(Locale.ROOT, "%.1f L/100 km%s (Best %.1f · Worst %.1f · %.1f L)",
+            if (hasFuelEconomy) {
+                md.append("| Fuel economy | ").append(String.format(Locale.ROOT, "%.1f L/100 km%s (%.1f / %.1f km measured · %.1f L",
                         overallFuelL100Km, fuelAggregateEstimated ? " *(est.)*" : "",
-                        bestFuelL100Km, worstFuelL100Km, totalFuelLiters)).append(" |\n");
-            }
-            if (dpfTripsMonitored > 0) {
-                md.append("| Diesel DPF candidate trips (>= 550 °C) | ").append(dpfRegenCount);
-                if (dpfExcursionTotal > dpfRegenCount) {
-                    md.append(" (").append(dpfExcursionTotal).append(" excursions)");
+                        fuelCoveredDistanceKm, totalDistanceKm, totalFuelLiters));
+                if (fuelSeries.length > 0) {
+                    md.append(String.format(Locale.ROOT, " · Best %.1f · Worst %.1f", bestFuelL100Km, worstFuelL100Km));
                 }
-                md.append(" across ").append(dpfTripsMonitored).append(" diesel trips (Peak ")
-                  .append(String.format(Locale.ROOT, "%.0f °C", peakDpfTempC)).append(") |\n");
-                if (dpfIntervalsAmbiguous) {
-                    md.append("| DPF distance intervals | Omitted (multiple vehicles; select one vehicle) |\n");
-                } else {
-                    if (dpfRegenCount >= 2 && avgKmBetweenRegens > 0.1) {
-                        md.append("| Avg km between qualifying trips | ").append(String.format(Locale.ROOT, "%.1f km", avgKmBetweenRegens)).append(" |\n");
+                md.append(") |\n");
+            }
+            if (dpfTripsMonitored > 0 || vehicleDpfRegenCount > 0) {
+                if (dpfTripsMonitored > 0) {
+                    md.append("| Diesel DPF candidate trips (>= 550 °C) | ").append(dpfRegenCount);
+                    if (dpfExcursionTotal > dpfRegenCount) {
+                        md.append(" (").append(dpfExcursionTotal).append(" excursions)");
                     }
-                    if (dpfRegenCount >= 1) {
-                        md.append("| Distance since last qualifying trip | ").append(String.format(Locale.ROOT, "%.1f km (ended %s)",
-                                kmSinceLastRegen, InspectionReport.escapeMd(lastRegenIso))).append(" |\n");
+                    md.append(" across ").append(dpfTripsMonitored).append(" diesel trips (Peak ")
+                      .append(String.format(Locale.ROOT, "%.0f °C", peakDpfTempC)).append(") |\n");
+                }
+                if (dpfIntervalsAmbiguous) {
+                    if (dpfIntervalsUnassigned) {
+                        md.append("| DPF distance intervals | Omitted (unassigned \"OBD Vehicle\"; assign a vehicle profile to enable per-vehicle mileage) |\n");
+                    } else {
+                        md.append("| DPF distance intervals | Omitted (multiple vehicles; select one vehicle) |\n");
+                    }
+                } else {
+                    String scopeSuffix = tagFilter.isEmpty() ? "" : " (full vehicle across all tags)";
+                    if (vehicleDpfRegenCount >= 2 && avgKmBetweenRegens > 0.1) {
+                        md.append("| Avg km between qualifying trips").append(scopeSuffix).append(" | ")
+                          .append(String.format(Locale.ROOT, "%.1f km", avgKmBetweenRegens)).append(" |\n");
+                    }
+                    if (vehicleDpfRegenCount >= 1 && !lastRegenIso.isEmpty()) {
+                        md.append("| Distance since last qualifying trip").append(scopeSuffix).append(" | ")
+                          .append(String.format(Locale.ROOT, "%.1f km (ended %s)",
+                                  kmSinceLastRegen, InspectionReport.escapeMd(lastRegenIso))).append(" |\n");
                     }
                 }
             }
@@ -320,6 +354,18 @@ final class TripTrends {
 
     private TripTrends() {}
 
+    static boolean isUnassignedVehicleProfile(String profileKey) {
+        if (profileKey == null) return true;
+        String trimmed = profileKey.trim();
+        if (trimmed.isEmpty()) return true;
+        if (trimmed.equalsIgnoreCase("OBD Vehicle")) return true;
+        return trimmed.toUpperCase(Locale.ROOT).startsWith("OBD ");
+    }
+
+    private static double finiteNonNeg(double v) {
+        return (Double.isNaN(v) || Double.isInfinite(v) || v < 0.0) ? 0.0 : v;
+    }
+
     /** Streams compact summaries from tripsDir without retaining per-sample arrays (#156). */
     static List<TripRecorder.TripSummary> loadDirectorySummaries(File tripsDir) {
         List<TripRecorder.TripSummary> loaded = new ArrayList<>();
@@ -338,8 +384,9 @@ final class TripTrends {
         String pFilter = profileFilter == null ? "" : profileFilter.trim();
         String tFilter = tagFilter == null ? "" : tagFilter.trim();
 
-        Set<String> profiles = new LinkedHashSet<>();
-        Set<String> tags = new LinkedHashSet<>();
+        // #228: Deduplicate availableProfiles and availableTags case-insensitively (preserving first-seen casing).
+        Map<String, String> profilesByLower = new LinkedHashMap<>();
+        Map<String, String> tagsByLower = new LinkedHashMap<>();
         List<TripRecorder.TripSummary> allComplete = new ArrayList<>();
         int excludedPartial = 0;
 
@@ -351,13 +398,23 @@ final class TripTrends {
                     excludedPartial++;
                     continue;
                 }
-                if (!t.profileKey.isEmpty()) profiles.add(t.profileKey);
-                for (String tg : t.tagList()) tags.add(tg);
+                if (!t.profileKey.isEmpty()) {
+                    String pkLower = t.profileKey.toLowerCase(Locale.ROOT);
+                    if (!profilesByLower.containsKey(pkLower)) {
+                        profilesByLower.put(pkLower, t.profileKey);
+                    }
+                }
+                for (String tg : t.tagList()) {
+                    String tgLower = tg.toLowerCase(Locale.ROOT);
+                    if (!tagsByLower.containsKey(tgLower)) {
+                        tagsByLower.put(tgLower, tg);
+                    }
+                }
                 allComplete.add(t);
             }
         }
 
-        // Sort complete trips in true UTC chronological order (#168).
+        // #185: Sort complete trips with total chronological ordering (unknown timestamps partitioned deterministically).
         Collections.sort(allComplete, CHRONOLOGICAL);
 
         List<TripRecorder.TripSummary> filtered = new ArrayList<>();
@@ -376,6 +433,7 @@ final class TripTrends {
         double totalFuel = 0.0;
         double pairedFuelSum = 0.0;
         double pairedDistSum = 0.0;
+        boolean hasMeasuredFuelDist = false;
         boolean fuelEstimated = false;
         double bestFuel = Double.POSITIVE_INFINITY;
         double worstFuel = 0.0;
@@ -395,30 +453,46 @@ final class TripTrends {
         List<TripPoint> points = new ArrayList<>();
 
         for (TripRecorder.TripSummary t : filtered) {
-            totalDist += Math.max(0.0, t.distanceKm);
+            double tripDistKm = finiteNonNeg(t.distanceKm);
+            totalDist += tripDistKm;
             totalDur += Math.max(0L, t.durationMs);
             totalMoving += Math.max(0L, t.movingTimeMs);
             totalIdle += Math.max(0L, t.idleTimeMs);
-            totalFuel += Math.max(0.0, t.estimatedFuelLiters);
-            if (t.hasAltitude && t.elevationGainM > 0.0) {
-                totalClimb += t.elevationGainM;
+            totalFuel += finiteNonNeg(t.estimatedFuelLiters);
+            if (t.hasAltitude && finiteNonNeg(t.elevationGainM) > 0.0) {
+                totalClimb += finiteNonNeg(t.elevationGainM);
             }
-            if (t.maxSpeedKmh > maxSpeed) maxSpeed = t.maxSpeedKmh;
+            double tripMaxSpd = finiteNonNeg(t.maxSpeedKmh);
+            if (tripMaxSpd > maxSpeed) maxSpeed = tripMaxSpd;
 
-            // Exact paired fuel/distance aggregation (#167): never multiply partial avgFuel by unmeasured km.
-            if (t.pairedFuelLiters > 0.0 && t.pairedDistanceKm >= 0.2) {
-                pairedFuelSum += t.pairedFuelLiters;
-                pairedDistSum += t.pairedDistanceKm;
-                double tripRate = (t.pairedFuelLiters / t.pairedDistanceKm) * 100.0;
-                fuelPts.add(Double.valueOf(tripRate));
-                if (tripRate < bestFuel) bestFuel = tripRate;
-                if (tripRate > worstFuel) worstFuel = tripRate;
-            } else if (t.avgFuelL100Km > 0.1 && t.distanceKm >= 0.2) {
-                fuelPts.add(Double.valueOf(t.avgFuelL100Km));
-                if (t.avgFuelL100Km < bestFuel) bestFuel = t.avgFuelL100Km;
-                if (t.avgFuelL100Km > worstFuel) worstFuel = t.avgFuelL100Km;
-                pairedDistSum += t.distanceKm;
-                pairedFuelSum += (t.avgFuelL100Km * t.distanceKm) / 100.0;
+            // #167 & #184: Exact paired fuel/distance aggregation including recorded zero-flow trips,
+            // while gating per-trip Best/Worst rankings consistently on >= 50% paired coverage.
+            double pDist = finiteNonNeg(t.pairedDistanceKm);
+            double pFuel = finiteNonNeg(t.pairedFuelLiters);
+            boolean hasRecordedPaired = pDist >= 0.2 && (pFuel > 0.0
+                    || t.pairedFuelDistCoveragePct > 0
+                    || (t.fuelSource != null && !t.fuelSource.isEmpty()
+                        && !"Unavailable".equalsIgnoreCase(t.fuelSource)));
+            if (hasRecordedPaired) {
+                pairedFuelSum += pFuel;
+                pairedDistSum += pDist;
+                hasMeasuredFuelDist = true;
+                if (t.pairedFuelDistCoveragePct >= 50) {
+                    double tripRate = (pFuel / pDist) * 100.0;
+                    fuelPts.add(Double.valueOf(tripRate));
+                    if (tripRate < bestFuel) bestFuel = tripRate;
+                    if (tripRate > worstFuel) worstFuel = tripRate;
+                }
+            } else if (finiteNonNeg(t.avgFuelL100Km) > 0.1 && tripDistKm >= 0.2) {
+                double legRate = finiteNonNeg(t.avgFuelL100Km);
+                pairedDistSum += tripDistKm;
+                pairedFuelSum += (legRate * tripDistKm) / 100.0;
+                hasMeasuredFuelDist = true;
+                if (t.pairedFuelDistCoveragePct >= 50 || t.pairedFuelDistCoveragePct == 0) {
+                    fuelPts.add(Double.valueOf(legRate));
+                    if (legRate < bestFuel) bestFuel = legRate;
+                    if (legRate > worstFuel) worstFuel = legRate;
+                }
                 if (t.pairedFuelDistCoveragePct < 100) {
                     fuelEstimated = true;
                 }
@@ -450,28 +524,33 @@ final class TripTrends {
             boolean displayDpfRegen = (t.fuelType == TripRecorder.FuelType.DIESEL) && dpf.qualifying;
             points.add(new TripPoint(
                     t.tripId, t.startedIso, t.endedIso, t.profileKey, t.fuelType, t.tags,
-                    t.distanceKm, t.durationMs, t.avgFuelL100Km, t.estimatedFuelLiters,
+                    tripDistKm, t.durationMs, finiteNonNeg(t.avgFuelL100Km), finiteNonNeg(t.estimatedFuelLiters),
                     dpf.hasTemp ? dpf.peakTempC : 0.0, dpf.hasTemp, displayDpfRegen,
                     displayDpfRegen ? dpf.excursions : 0, tripAlerts, tripCrit));
         }
 
-        // Per-vehicle DPF distance intervals over full vehicle chronology before tag filtering (#166).
-        boolean intervalsAmbiguous = matchedProfiles.size() > 1;
+        // #166, #183, #209: Per-vehicle DPF distance intervals over full vehicle chronology before tag filtering.
+        // Treat unassigned default "OBD Vehicle" / "OBD ..." labels as ambiguous so two cars never blend mileage.
+        boolean dpfUnassigned = (matchedProfiles.size() == 1
+                && isUnassignedVehicleProfile(matchedProfiles.iterator().next()));
+        boolean intervalsAmbiguous = matchedProfiles.size() > 1 || dpfUnassigned;
         double avgBetween = 0.0;
         double sinceLast = 0.0;
         String lastRegenIso = "";
+        int vehicleDpfRegenCount = 0;
         if (!intervalsAmbiguous && matchedProfiles.size() == 1) {
             String singleVehicleLower = matchedProfiles.iterator().next();
             double vehCumKm = 0.0;
             List<Double> vehRegenKm = new ArrayList<>();
             for (TripRecorder.TripSummary t : allComplete) {
                 if (!t.profileKey.toLowerCase(Locale.ROOT).equals(singleVehicleLower)) continue;
-                vehCumKm += Math.max(0.0, t.distanceKm);
+                vehCumKm += finiteNonNeg(t.distanceKm);
                 if (t.fuelType == TripRecorder.FuelType.DIESEL && evaluateDpf(t).qualifying) {
                     vehRegenKm.add(Double.valueOf(vehCumKm));
                     lastRegenIso = (t.endedIso != null && !t.endedIso.isEmpty()) ? t.endedIso : t.startedIso;
                 }
             }
+            vehicleDpfRegenCount = vehRegenKm.size();
             if (vehRegenKm.size() >= 2) {
                 double first = vehRegenKm.get(0).doubleValue();
                 double last = vehRegenKm.get(vehRegenKm.size() - 1).doubleValue();
@@ -482,8 +561,8 @@ final class TripTrends {
             }
         }
 
-        double overallFuel = (pairedDistSum >= 0.2 && pairedFuelSum > 0.0)
-                ? (pairedFuelSum / pairedDistSum) * 100.0 : 0.0;
+        boolean hasFuelEcon = hasMeasuredFuelDist && pairedDistSum >= 0.2;
+        double overallFuel = hasFuelEcon ? (pairedFuelSum / pairedDistSum) * 100.0 : 0.0;
         if (Double.isInfinite(bestFuel)) bestFuel = 0.0;
 
         double[] fuelSeries = new double[fuelPts.size()];
@@ -502,17 +581,19 @@ final class TripTrends {
             sortedAlerts.put(e.getKey(), e.getValue());
         }
 
-        List<String> profList = new ArrayList<>(profiles);
-        Collections.sort(profList);
-        List<String> tagList = new ArrayList<>(tags);
-        Collections.sort(tagList);
+        List<String> profList = new ArrayList<>(profilesByLower.values());
+        Collections.sort(profList, String.CASE_INSENSITIVE_ORDER);
+        List<String> tagList = new ArrayList<>(tagsByLower.values());
+        Collections.sort(tagList, String.CASE_INSENSITIVE_ORDER);
 
         return new Report(
                 pFilter, tFilter, profList, tagList,
                 filtered.size(), excludedPartial,
                 totalDist, totalDur, totalMoving, totalIdle,
-                totalFuel, overallFuel, fuelEstimated, bestFuel, worstFuel, totalClimb, maxSpeed, fuelSeries,
-                dpfMonitored, regenCount, dpfExcursionTotal, unknownFuelCandidates, intervalsAmbiguous,
+                totalFuel, overallFuel, hasFuelEcon, pairedDistSum, fuelEstimated,
+                bestFuel, worstFuel, totalClimb, maxSpeed, fuelSeries,
+                dpfMonitored, regenCount, vehicleDpfRegenCount, dpfExcursionTotal,
+                unknownFuelCandidates, intervalsAmbiguous, dpfUnassigned,
                 avgBetween, sinceLast, lastRegenIso,
                 Double.isInfinite(peakDpfOverall) ? 0.0 : peakDpfOverall,
                 totalAlerts, criticalAlerts, sortedAlerts, points);
@@ -537,12 +618,12 @@ final class TripTrends {
         double peakDpf = Double.NEGATIVE_INFINITY;
         boolean hasDpf = false;
         TripRecorder.ChannelStats dpf1 = t.channelFor(TripRecorder.ChannelKey.CATALYST_B1S1);
-        if (dpf1 != null && dpf1.count > 0) {
+        if (dpf1 != null && dpf1.count > 0 && !Double.isNaN(dpf1.max) && !Double.isInfinite(dpf1.max)) {
             hasDpf = true;
             if (dpf1.max > peakDpf) peakDpf = dpf1.max;
         }
         TripRecorder.ChannelStats dpf2 = t.channelFor(TripRecorder.ChannelKey.CATALYST_B1S2);
-        if (dpf2 != null && dpf2.count > 0) {
+        if (dpf2 != null && dpf2.count > 0 && !Double.isNaN(dpf2.max) && !Double.isInfinite(dpf2.max)) {
             hasDpf = true;
             if (dpf2.max > peakDpf) peakDpf = dpf2.max;
         }
@@ -563,15 +644,7 @@ final class TripTrends {
     private static final Comparator<TripRecorder.TripSummary> CHRONOLOGICAL =
             new Comparator<TripRecorder.TripSummary>() {
                 @Override public int compare(TripRecorder.TripSummary a, TripRecorder.TripSummary b) {
-                    long ea = TripRecorder.parseIsoEpochMs(a.startedIso);
-                    long eb = TripRecorder.parseIsoEpochMs(b.startedIso);
-                    if (ea != Long.MIN_VALUE && eb != Long.MIN_VALUE) {
-                        int cmp = Long.compare(ea, eb);
-                        if (cmp != 0) return cmp;
-                    }
-                    int sc = a.startedIso.compareTo(b.startedIso);
-                    if (sc != 0) return sc;
-                    return a.tripId.compareTo(b.tripId);
+                    return TripRecorder.compareTripTimestamp(a.startedIso, a.tripId, b.startedIso, b.tripId);
                 }
             };
 
