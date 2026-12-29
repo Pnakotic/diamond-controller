@@ -10,6 +10,8 @@ final class VehicleCheck {
         ADAPTER, ADAPTER_BENCH, SNAPSHOT, LIVE, LIVE_EXTENDED, LIVE_DIESEL, LIVE_CUSTOM, TRIP_RECORD,
         CODES, READINESS, READINESS_ASSIST, VEHICLE_INFO, BATTERY_TEST, HEALTH_SCAN,
         INSPECTION_REPORT,
+        DIESEL_ENHANCED, DIESEL_ENHANCED_SWEEP, DIESEL_ENHANCED_LIVE,
+        ETACS_LIVE_DATA, BODY_STATUS_SCAN,
         ETACS, CUSTOM, ETACS_FULL, WRITE_CUSTOM, WRITE_VARIANT, CLEAR_ETACS_DTCS, CLEAR_MODULE_DTCS
     }
 
@@ -160,6 +162,8 @@ final class VehicleCheck {
     private BatteryListener batteryListener;
     private ReadinessAssistListener readinessAssistListener;
     private TripListener tripListener;
+    private EnhancedEngineScan.UpdateListener enhancedEngineListener;
+    private EtacsLiveData.UpdateListener etacsLiveListener;
     private GpsProvider gpsProvider;
     private Clock clock;
     private MonotonicClock monotonicClock;
@@ -183,6 +187,8 @@ final class VehicleCheck {
     private InspectionReport.Report inspectionReport;
     private ReadinessAssistant.Report readinessAssistReport;
     private TripRecorder.TripSummary tripSummary;
+    private EnhancedEngineScan.Report enhancedEngineReport;
+    private EtacsLiveData.Report etacsLiveReport;
     private TelemetryFrame lastTelemetry;
     private int lastSnapshotExpected;
     private int lastSnapshotReceived;
@@ -219,6 +225,8 @@ final class VehicleCheck {
     void setBatteryListener(BatteryListener listener) { this.batteryListener = listener; }
     void setReadinessAssistListener(ReadinessAssistListener listener) { this.readinessAssistListener = listener; }
     void setTripListener(TripListener listener) { this.tripListener = listener; }
+    void setEnhancedEngineListener(EnhancedEngineScan.UpdateListener listener) { this.enhancedEngineListener = listener; }
+    void setEtacsLiveListener(EtacsLiveData.UpdateListener listener) { this.etacsLiveListener = listener; }
     void setGpsProvider(GpsProvider provider) { this.gpsProvider = provider; }
     void setClock(Clock clock) { this.clock = clock; }
     void setMonotonicClock(MonotonicClock monotonicClock) { this.monotonicClock = monotonicClock; }
@@ -245,6 +253,8 @@ final class VehicleCheck {
     String lastAdapterInfo() { return adapterInfo; }
     ReadinessAssistant.Report lastReadinessAssist() { return readinessAssistReport; }
     TripRecorder.TripSummary lastTripSummary() { return tripSummary; }
+    EnhancedEngineScan.Report lastEnhancedEngineReport() { return enhancedEngineReport; }
+    EtacsLiveData.Report lastEtacsLiveReport() { return etacsLiveReport; }
     TelemetryFrame lastTelemetry() { return lastTelemetry; }
     List<EtacsDtc.Entry> lastObdDtcs() { return lastObdDtcs; }
 
@@ -354,10 +364,11 @@ final class VehicleCheck {
             if (cancel.cancelled()) return "Check cancelled.";
             result = "Interrupted or invalid reply at " + current + ". Reconnect and retry.";
         }
-        // Never send another command while waiting for the previous prompt (#98).
-        if (changed && atPrompt && !cancel.cancelled() && !isTimedOut()) {
+        // Never send another command while waiting for the previous prompt (#98),
+        // but DO reset the adapter on cooperative Stop once back at a known prompt (#152).
+        if (changed && atPrompt && !isTimedOut()) {
             try {
-                if (!query("ATD").equals("OK")) result += " Power-cycle the adapter after use.";
+                if (!queryCleanup("ATD").equals("OK")) result += " Power-cycle the adapter after use.";
             } catch (IOException | SecurityException e) {
                 result += " Adapter cleanup interrupted.";
             }
@@ -404,6 +415,21 @@ final class VehicleCheck {
         }
         if (mode == Mode.INSPECTION_REPORT) {
             return runInspectionReport(bitmap(first.get(source)), first.get(source));
+        }
+        if (mode == Mode.DIESEL_ENHANCED) {
+            return runEnhancedEngine(EnhancedEngineScan.ProbeScope.CURATED_4N13);
+        }
+        if (mode == Mode.DIESEL_ENHANCED_SWEEP) {
+            return runEnhancedEngine(EnhancedEngineScan.ProbeScope.FULL_SWEEP);
+        }
+        if (mode == Mode.DIESEL_ENHANCED_LIVE) {
+            return runEnhancedEngine(EnhancedEngineScan.ProbeScope.LIVE_WATCH);
+        }
+        if (mode == Mode.ETACS_LIVE_DATA) {
+            return runEtacsLiveData(bitmap(first.get(source)), EtacsLiveData.ScanMode.ETACS_LIVE_WATCH);
+        }
+        if (mode == Mode.BODY_STATUS_SCAN) {
+            return runEtacsLiveData(bitmap(first.get(source)), EtacsLiveData.ScanMode.BODY_STATUS_SNAPSHOT);
         }
         if (mode == Mode.CLEAR_MODULE_DTCS) {
             return clearModuleDtcs(bitmap(first.get(source)));
@@ -1865,6 +1891,43 @@ final class VehicleCheck {
                 + "\nSamples: " + tripSummary.totalSamples + " · GPS fixes: " + tripSummary.gpsFixCount);
         // Never claim "Trip saved" here before TripSessionHost actually persists the file (#97).
         return "Trip finished: " + tripSummary.headline() + " (" + stopReason + ")";
+    }
+
+    private String runEnhancedEngine(EnhancedEngineScan.ProbeScope scope) throws IOException {
+        String ts = timestamp();
+        EnhancedEngineScan scanner = new EnhancedEngineScan(
+                this::query, this::queryCleanup, display,
+                () -> cancel.cancelled() || isTimedOut(),
+                sleeper, this::monoMs);
+        scanner.setUpdateListener(report -> {
+            enhancedEngineReport = report;
+            EnhancedEngineScan.UpdateListener l = enhancedEngineListener;
+            if (l != null) l.onUpdate(report);
+        });
+        enhancedEngineReport = scanner.run(scope, ts, adapterInfo, tripMaskedVin);
+        return enhancedEngineReport.scope.title + ": " + enhancedEngineReport.headline() + ".";
+    }
+
+    private String runEtacsLiveData(BitSet first, EtacsLiveData.ScanMode scanMode) throws IOException {
+        publish("Checking engine and road speed…");
+        if (!"7E8".equals(source) || first == null || !first.get(Parameter.RPM.pid) || !first.get(Parameter.SPEED.pid)) {
+            throw new Failure("Expected ASX engine response missing. ETACS / body scan skipped.");
+        }
+        if (!"0000".equals(read("010C", 2).get(source)) || !"00".equals(read("010D", 1).get(source))) {
+            throw new Failure("Zero RPM and zero speed required. ETACS / body scan skipped.");
+        }
+        String ts = timestamp();
+        EtacsLiveData scanner = new EtacsLiveData(
+                this::query, this::queryCleanup, display,
+                () -> cancel.cancelled() || isTimedOut(),
+                sleeper, this::monoMs);
+        scanner.setUpdateListener(report -> {
+            etacsLiveReport = report;
+            EtacsLiveData.UpdateListener l = etacsLiveListener;
+            if (l != null) l.onUpdate(report);
+        });
+        etacsLiveReport = scanner.run(scanMode, ts, adapterInfo, tripMaskedVin);
+        return etacsLiveReport.mode.title + ": " + etacsLiveReport.headline() + ".";
     }
 
     private long nowMs() {

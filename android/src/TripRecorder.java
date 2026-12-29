@@ -407,6 +407,11 @@ final class TripRecorder {
         final String savedFileName;
         final boolean compacted;
         final boolean truncated;
+        final String notes;
+        final String tags;
+        final double pairedFuelLiters;
+        final double pairedDistanceKm;
+        final int dpfExcursionCount;
 
         TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
                     String adapterInfo, String profileKey, String maskedVin, String supportedPids,
@@ -437,7 +442,7 @@ final class TripRecorder {
                     fuelCoveragePct, fuelCoveragePct, gpsCoveragePct,
                     speedZoneMs, rpmBandMs,
                     channels, alertEvents, alertEvents == null ? 0 : alertEvents.size(),
-                    samples, savedFileName, compacted, truncated);
+                    samples, savedFileName, compacted, truncated, "", "", 0.0, 0.0, -1);
         }
 
         TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
@@ -455,6 +460,72 @@ final class TripRecorder {
                     long[] speedZoneMs, long[] rpmBandMs,
                     Map<String, ChannelStats> channels, List<AlertEvent> alertEvents, int totalObservedAlerts,
                     List<Sample> samples, String savedFileName, boolean compacted, boolean truncated) {
+            this(tripId, appVersion, startedIso, endedIso, stopReason,
+                    adapterInfo, profileKey, maskedVin, supportedPids,
+                    startMilSummary, endMilSummary, fuelType,
+                    durationMs, movingTimeMs, idleTimeMs,
+                    totalSamples, gpsFixCount, sampleRateHz,
+                    gpsDistanceKm, obdDistanceKm, distanceKm, distanceSource,
+                    avgSpeedKmh, avgMovingSpeedKmh, maxSpeedKmh, maxGpsSpeedKmh,
+                    hasSpeedoOffset, speedoOffsetPct,
+                    hasAltitude, elevationGainM, elevationLossM,
+                    minAltitudeM, maxAltitudeM,
+                    estimatedFuelLiters, avgFuelL100Km, fuelSource,
+                    fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
+                    speedZoneMs, rpmBandMs,
+                    channels, alertEvents, totalObservedAlerts,
+                    samples, savedFileName, compacted, truncated, "", "", 0.0, 0.0, -1);
+        }
+
+        TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
+                    String adapterInfo, String profileKey, String maskedVin, String supportedPids,
+                    String startMilSummary, String endMilSummary, FuelType fuelType,
+                    long durationMs, long movingTimeMs, long idleTimeMs,
+                    int totalSamples, int gpsFixCount, double sampleRateHz,
+                    double gpsDistanceKm, double obdDistanceKm, double distanceKm, String distanceSource,
+                    double avgSpeedKmh, double avgMovingSpeedKmh, double maxSpeedKmh, double maxGpsSpeedKmh,
+                    boolean hasSpeedoOffset, double speedoOffsetPct,
+                    boolean hasAltitude, double elevationGainM, double elevationLossM,
+                    double minAltitudeM, double maxAltitudeM,
+                    double estimatedFuelLiters, double avgFuelL100Km, String fuelSource,
+                    int fuelCoveragePct, int pairedFuelDistCoveragePct, int gpsCoveragePct,
+                    long[] speedZoneMs, long[] rpmBandMs,
+                    Map<String, ChannelStats> channels, List<AlertEvent> alertEvents, int totalObservedAlerts,
+                    List<Sample> samples, String savedFileName, boolean compacted, boolean truncated,
+                    String notes, String tags) {
+            this(tripId, appVersion, startedIso, endedIso, stopReason,
+                    adapterInfo, profileKey, maskedVin, supportedPids,
+                    startMilSummary, endMilSummary, fuelType,
+                    durationMs, movingTimeMs, idleTimeMs,
+                    totalSamples, gpsFixCount, sampleRateHz,
+                    gpsDistanceKm, obdDistanceKm, distanceKm, distanceSource,
+                    avgSpeedKmh, avgMovingSpeedKmh, maxSpeedKmh, maxGpsSpeedKmh,
+                    hasSpeedoOffset, speedoOffsetPct,
+                    hasAltitude, elevationGainM, elevationLossM,
+                    minAltitudeM, maxAltitudeM,
+                    estimatedFuelLiters, avgFuelL100Km, fuelSource,
+                    fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
+                    speedZoneMs, rpmBandMs,
+                    channels, alertEvents, totalObservedAlerts,
+                    samples, savedFileName, compacted, truncated, notes, tags, 0.0, 0.0, -1);
+        }
+
+        TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
+                    String adapterInfo, String profileKey, String maskedVin, String supportedPids,
+                    String startMilSummary, String endMilSummary, FuelType fuelType,
+                    long durationMs, long movingTimeMs, long idleTimeMs,
+                    int totalSamples, int gpsFixCount, double sampleRateHz,
+                    double gpsDistanceKm, double obdDistanceKm, double distanceKm, String distanceSource,
+                    double avgSpeedKmh, double avgMovingSpeedKmh, double maxSpeedKmh, double maxGpsSpeedKmh,
+                    boolean hasSpeedoOffset, double speedoOffsetPct,
+                    boolean hasAltitude, double elevationGainM, double elevationLossM,
+                    double minAltitudeM, double maxAltitudeM,
+                    double estimatedFuelLiters, double avgFuelL100Km, String fuelSource,
+                    int fuelCoveragePct, int pairedFuelDistCoveragePct, int gpsCoveragePct,
+                    long[] speedZoneMs, long[] rpmBandMs,
+                    Map<String, ChannelStats> channels, List<AlertEvent> alertEvents, int totalObservedAlerts,
+                    List<Sample> samples, String savedFileName, boolean compacted, boolean truncated,
+                    String notes, String tags, double pairedFuelLiters, double pairedDistanceKm, int dpfExcursionCount) {
             this.tripId = tripId == null ? "" : tripId;
             this.appVersion = appVersion == null ? InspectionReport.APP_VERSION : appVersion;
             this.startedIso = startedIso == null ? "" : startedIso;
@@ -512,6 +583,11 @@ final class TripRecorder {
             this.savedFileName = savedFileName == null ? "" : savedFileName;
             this.compacted = compacted || (totalSamples > this.samples.size() && !truncated);
             this.truncated = truncated;
+            this.notes = notes == null ? "" : notes.trim();
+            this.tags = normalizeTags(tags);
+            this.pairedFuelLiters = Math.max(0.0, pairedFuelLiters);
+            this.pairedDistanceKm = Math.max(0.0, pairedDistanceKm);
+            this.dpfExcursionCount = dpfExcursionCount >= 0 ? dpfExcursionCount : countDpfExcursions(this.samples);
         }
 
         TripSummary withSavedFileName(String fileName) {
@@ -522,7 +598,24 @@ final class TripRecorder {
                     maxSpeedKmh, maxGpsSpeedKmh, hasSpeedoOffset, speedoOffsetPct,
                     hasAltitude, elevationGainM, elevationLossM, minAltitudeM, maxAltitudeM,
                     estimatedFuelLiters, avgFuelL100Km, fuelSource, fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
-                    speedZoneMs, rpmBandMs, channels, alertEvents, totalObservedAlerts, samples, fileName, compacted, truncated);
+                    speedZoneMs, rpmBandMs, channels, alertEvents, totalObservedAlerts, samples, fileName, compacted, truncated,
+                    notes, tags, pairedFuelLiters, pairedDistanceKm, dpfExcursionCount);
+        }
+
+        TripSummary withNotesAndTags(String newNotes, String newTags) {
+            return new TripSummary(tripId, appVersion, startedIso, endedIso, stopReason,
+                    adapterInfo, profileKey, maskedVin, supportedPids, startMilSummary, endMilSummary, fuelType,
+                    durationMs, movingTimeMs, idleTimeMs, totalSamples, gpsFixCount, sampleRateHz,
+                    gpsDistanceKm, obdDistanceKm, distanceKm, distanceSource, avgSpeedKmh, avgMovingSpeedKmh,
+                    maxSpeedKmh, maxGpsSpeedKmh, hasSpeedoOffset, speedoOffsetPct,
+                    hasAltitude, elevationGainM, elevationLossM, minAltitudeM, maxAltitudeM,
+                    estimatedFuelLiters, avgFuelL100Km, fuelSource, fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
+                    speedZoneMs, rpmBandMs, channels, alertEvents, totalObservedAlerts, samples, savedFileName, compacted, truncated,
+                    newNotes, newTags, pairedFuelLiters, pairedDistanceKm, dpfExcursionCount);
+        }
+
+        List<String> tagList() {
+            return splitTags(tags);
         }
 
         /** Formats vehicle title without duplicating maskedVin when profileKey already embeds it (#119). */
@@ -701,10 +794,20 @@ final class TripRecorder {
         final boolean complete;
         final boolean truncated;
         final long lastModified;
+        final String notes;
+        final String tags;
 
         SavedTripEntry(File file, String startedIso, String profileKey, String headline,
                        long durationMs, double distanceKm, int totalSamples, int retainedSamples,
                        int gpsFixCount, int alertCount, boolean complete, boolean truncated) {
+            this(file, startedIso, profileKey, headline, durationMs, distanceKm, totalSamples,
+                    retainedSamples, gpsFixCount, alertCount, complete, truncated, "", "");
+        }
+
+        SavedTripEntry(File file, String startedIso, String profileKey, String headline,
+                       long durationMs, double distanceKm, int totalSamples, int retainedSamples,
+                       int gpsFixCount, int alertCount, boolean complete, boolean truncated,
+                       String notes, String tags) {
             this.file = file;
             this.fileName = file.getName();
             this.startedIso = startedIso == null ? "" : startedIso;
@@ -719,6 +822,8 @@ final class TripRecorder {
             this.complete = complete;
             this.truncated = truncated;
             this.lastModified = file.lastModified();
+            this.notes = notes == null ? "" : notes.trim();
+            this.tags = normalizeTags(tags);
         }
     }
 
@@ -1423,7 +1528,8 @@ final class TripRecorder {
                 hasAltitude ? minAltitudeM : 0.0, hasAltitude ? maxAltitudeM : 0.0,
                 estimatedFuelLiters, avgFuel, fSource, fuelCovPct, pairedCovPct, gpsCovPct,
                 speedZoneMs, rpmBandMs,
-                channels, alertEvents, totalObservedAlerts, samples, "", compacted, false);
+                channels, alertEvents, totalObservedAlerts, samples, "", compacted, false,
+                "", "", effPairedFuelL, effPairedDistKm, countDpfExcursions(samples));
     }
 
     private String buildFuelSourceLabel(int fuelCovPct, int pairedCovPct) {
@@ -1461,16 +1567,34 @@ final class TripRecorder {
 
     static File saveToDirectory(File tripsDir, TripSummary trip) {
         if (tripsDir == null || trip == null) return null;
+        if (!tripsDir.exists() && !tripsDir.mkdirs()) return null;
+        if (!tripsDir.isDirectory()) return null;
+        String baseName = trip.suggestedFileName("");
+        File out = uniqueTripFile(tripsDir, baseName);
+        if (out == null) return null;
+        return writeTripFile(out, trip) ? out : null;
+    }
+
+    /**
+     * Atomically updates notes and tags on an existing saved .dctrip file in place,
+     * preserving the exact filename and every recorded sample, channel, and alert.
+     */
+    static boolean updateTripMetadata(File tripFile, String notes, String tags) {
+        if (tripFile == null || !tripFile.isFile()) return false;
+        TripSummary existing = loadFromFile(tripFile);
+        if (existing == null || existing.truncated) return false;
+        TripSummary updated = existing.withNotesAndTags(notes, tags);
+        return writeTripFile(tripFile, updated);
+    }
+
+    private static boolean writeTripFile(File out, TripSummary trip) {
+        if (out == null || trip == null) return false;
+        File dir = out.getParentFile();
+        if (dir == null) return false;
         File tmp = null;
         try {
-            if (!tripsDir.exists() && !tripsDir.mkdirs()) return null;
-            if (!tripsDir.isDirectory()) return null;
-
-            String baseName = trip.suggestedFileName("");
-            File out = uniqueTripFile(tripsDir, baseName);
-            if (out == null) return null;
-
-            tmp = new File(tripsDir, "." + out.getName() + "." + System.nanoTime() + ".tmp");
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            tmp = new File(dir, "." + out.getName() + "." + System.nanoTime() + ".tmp");
             try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8))) {
                 w.write(FORMAT_V3 + "\n");
                 writeMeta(w, "tripId", trip.tripId);
@@ -1511,6 +1635,9 @@ final class TripRecorder {
                 writeMeta(w, "maxAltitudeM", fmtD(trip.maxAltitudeM));
                 writeMeta(w, "estimatedFuelLiters", fmtD(trip.estimatedFuelLiters));
                 writeMeta(w, "avgFuelL100Km", fmtD(trip.avgFuelL100Km));
+                writeMeta(w, "pairedFuelLiters", fmtD(trip.pairedFuelLiters));
+                writeMeta(w, "pairedDistanceKm", fmtD(trip.pairedDistanceKm));
+                writeMeta(w, "dpfExcursionCount", Integer.toString(trip.dpfExcursionCount));
                 writeMeta(w, "fuelSource", trip.fuelSource);
                 writeMeta(w, "fuelCoveragePct", Integer.toString(trip.fuelCoveragePct));
                 writeMeta(w, "pairedFuelDistCoveragePct", Integer.toString(trip.pairedFuelDistCoveragePct));
@@ -1518,6 +1645,12 @@ final class TripRecorder {
                 writeMeta(w, "totalObservedAlerts", Integer.toString(trip.totalObservedAlerts));
                 writeMeta(w, "speedZoneMs", trip.speedZoneMs[0] + "," + trip.speedZoneMs[1] + "," + trip.speedZoneMs[2] + "," + trip.speedZoneMs[3]);
                 writeMeta(w, "rpmBandMs", trip.rpmBandMs[0] + "," + trip.rpmBandMs[1] + "," + trip.rpmBandMs[2] + "," + trip.rpmBandMs[3]);
+                if (!trip.tags.isEmpty()) {
+                    writeMeta(w, "tags", trip.tags);
+                }
+                if (!trip.notes.isEmpty()) {
+                    w.write("notes\t" + encodeMultilineMeta(trip.notes) + "\n");
+                }
 
                 w.write("#CHANNELS\n");
                 for (ChannelStats cs : trip.channels.values()) {
@@ -1565,12 +1698,12 @@ final class TripRecorder {
 
             if (!tmp.renameTo(out)) {
                 tmp.delete();
-                return null;
+                return false;
             }
-            return out;
+            return true;
         } catch (IOException | RuntimeException e) {
             if (tmp != null && tmp.exists()) tmp.delete();
-            return null;
+            return false;
         }
     }
 
@@ -1675,13 +1808,27 @@ final class TripRecorder {
                 head = "[Partial / Truncated: " + sampleRows + " rows] " + head;
             }
             return new SavedTripEntry(f, meta.get("startedIso"), meta.get("profileKey"),
-                    head, dur, dist, total, sampleRows, gpsN, observedAlerts, complete, !complete);
+                    head, dur, dist, total, sampleRows, gpsN, observedAlerts, complete, !complete,
+                    decodeMultilineMeta(meta.get("notes")), meta.get("tags"));
         } catch (IOException | RuntimeException e) {
             return null;
         }
     }
 
     static TripSummary loadFromFile(File f) {
+        return loadFromFileInternal(f, true);
+    }
+
+    /**
+     * Streaming compact loader for TripTrends & vault indexing (#156): parses metadata, channels,
+     * and alerts, validates exact sample row counts & #END integrity footer, and counts distinct
+     * >= 550 °C DPF temperature excursions while streaming without retaining Sample objects in heap.
+     */
+    static TripSummary loadSummaryOnly(File f) {
+        return loadFromFileInternal(f, false);
+    }
+
+    private static TripSummary loadFromFileInternal(File f, boolean retainSamples) {
         if (f == null || !f.isFile()) return null;
         try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
             String first = r.readLine();
@@ -1693,7 +1840,7 @@ final class TripRecorder {
             Map<String, String> meta = new HashMap<>();
             Map<String, ChannelStats> chMap = new LinkedHashMap<>();
             List<AlertEvent> alerts = new ArrayList<>();
-            List<Sample> loadedSamples = new ArrayList<>();
+            List<Sample> loadedSamples = retainSamples ? new ArrayList<Sample>() : Collections.<Sample>emptyList();
             List<String> valCols = new ArrayList<>();
             int section = 0; // 0=meta, 1=channels, 2=alerts, 3=samples, 4=end
             boolean sawChannels = false;
@@ -1701,6 +1848,11 @@ final class TripRecorder {
             boolean sawSamples = false;
             boolean sawEnd = false;
             int endReportedRows = -1;
+            int sampleRowCount = 0;
+            int dpfCol1 = -1;
+            int dpfCol2 = -1;
+            int streamedDpfExcursions = 0;
+            boolean inDpfExcursion = false;
             String line;
             int seqIdx = 0;
             while ((line = r.readLine()) != null) {
@@ -1710,7 +1862,11 @@ final class TripRecorder {
                     section = 3;
                     sawSamples = true;
                     String[] hdr = line.split("\t", -1);
-                    for (int i = 1; i < hdr.length; i++) valCols.add(hdr[i]);
+                    for (int i = 1; i < hdr.length; i++) {
+                        valCols.add(hdr[i]);
+                        if (ChannelKey.CATALYST_B1S1.matches(hdr[i])) dpfCol1 = i - 1;
+                        else if (ChannelKey.CATALYST_B1S2.matches(hdr[i])) dpfCol2 = i - 1;
+                    }
                     continue;
                 }
                 if (line.startsWith("#END")) {
@@ -1754,6 +1910,29 @@ final class TripRecorder {
                     int base = hasIdx ? 1 : 0;
                     int minCols = (isV3 ? 10 : 9) + base;
                     if (p.length >= minCols) {
+                        sampleRowCount++;
+                        int alertsCol = base + (isV3 ? 9 : 8);
+                        int valStart = alertsCol + 1;
+                        if (!retainSamples) {
+                            double dpfMax = Double.NaN;
+                            if (dpfCol1 >= 0 && (valStart + dpfCol1) < p.length && !p[valStart + dpfCol1].isEmpty()) {
+                                double v = SensorAlerts.parseLeadingNumber(p[valStart + dpfCol1]);
+                                if (!Double.isNaN(v)) dpfMax = v;
+                            }
+                            if (dpfCol2 >= 0 && (valStart + dpfCol2) < p.length && !p[valStart + dpfCol2].isEmpty()) {
+                                double v = SensorAlerts.parseLeadingNumber(p[valStart + dpfCol2]);
+                                if (!Double.isNaN(v) && (Double.isNaN(dpfMax) || v > dpfMax)) dpfMax = v;
+                            }
+                            if (!Double.isNaN(dpfMax)) {
+                                if (!inDpfExcursion && dpfMax >= TripTrends.DPF_REGEN_TEMP_C) {
+                                    inDpfExcursion = true;
+                                    streamedDpfExcursions++;
+                                } else if (inDpfExcursion && dpfMax < 500.0) {
+                                    inDpfExcursion = false;
+                                }
+                            }
+                            continue;
+                        }
                         seqIdx++;
                         int rowIdx = hasIdx ? (int) parseLong(p[0], seqIdx) : seqIdx;
                         long el = parseLong(p[base], 0L);
@@ -1774,7 +1953,6 @@ final class TripRecorder {
                             GpsFix cand = new GpsFix(gpsTs, lat, lon, alt, hAlt, spd, hSpd, 0f, false, acc, hAcc, "gps");
                             if (cand.validCoords()) gps = cand;
                         }
-                        int alertsCol = base + (isV3 ? 9 : 8);
                         List<String> sAlerts = new ArrayList<>();
                         if (!p[alertsCol].isEmpty()) {
                             for (String a : p[alertsCol].split(" ; ")) {
@@ -1783,7 +1961,6 @@ final class TripRecorder {
                         }
                         Map<String, String> vMap = new LinkedHashMap<>();
                         Map<String, Double> nMap = new LinkedHashMap<>();
-                        int valStart = alertsCol + 1;
                         for (int ci = 0; ci < valCols.size() && (valStart + ci) < p.length; ci++) {
                             String v = p[valStart + ci];
                             if (!v.isEmpty()) {
@@ -1803,32 +1980,37 @@ final class TripRecorder {
             // Files truncated before #SAMPLES cannot be safely loaded at all (#102).
             if (meta.isEmpty() || !sawChannels || !sawAlerts || !sawSamples) return null;
 
-            int totalMeta = (int) parseLong(meta.get("totalSamples"), loadedSamples.size());
+            int totalMeta = (int) parseLong(meta.get("totalSamples"), sampleRowCount);
             int expectedRetained = meta.containsKey("retainedSamples")
                     ? (int) parseLong(meta.get("retainedSamples"), -1L) : -1;
             boolean truncated;
             if (isV3 || isV2) {
                 truncated = !sawEnd || expectedRetained < 0
-                        || loadedSamples.size() != expectedRetained
+                        || sampleRowCount != expectedRetained
                         || endReportedRows != expectedRetained;
             } else {
                 truncated = (totalMeta > 0 && (totalMeta <= MAX_RETAINED_SAMPLES
-                        ? loadedSamples.size() != totalMeta
-                        : loadedSamples.size() < MAX_RETAINED_SAMPLES / 3));
+                        ? sampleRowCount != totalMeta
+                        : sampleRowCount < MAX_RETAINED_SAMPLES / 3));
             }
 
             FuelType loadedFuelType = FuelType.fromWire(meta.get("fuelType"), Boolean.parseBoolean(meta.get("diesel")));
             boolean wasCompacted = Boolean.parseBoolean(meta.get("compacted"))
-                    || (!truncated && totalMeta > loadedSamples.size());
+                    || (!truncated && totalMeta > sampleRowCount);
             String stopReason = meta.get("stopReason");
             if (truncated) {
-                String prefix = "Partial recovery (truncated file: " + loadedSamples.size()
+                String prefix = "Partial recovery (truncated file: " + sampleRowCount
                         + (expectedRetained >= 0 ? " of " + expectedRetained : "") + " stored rows)";
                 stopReason = (stopReason == null || stopReason.isEmpty()) ? prefix : (prefix + " · " + stopReason);
             }
             int fuelCov = (int) parseLong(meta.get("fuelCoveragePct"), 100L);
             int pairedCov = (int) parseLong(meta.get("pairedFuelDistCoveragePct"), fuelCov);
             int observedAlerts = Math.max(alerts.size(), (int) parseLong(meta.get("totalObservedAlerts"), alerts.size()));
+            double loadedPairedFuel = parseDouble(meta.get("pairedFuelLiters"), 0.0);
+            double loadedPairedDist = parseDouble(meta.get("pairedDistanceKm"), 0.0);
+            int loadedExcursions = meta.containsKey("dpfExcursionCount")
+                    ? (int) parseLong(meta.get("dpfExcursionCount"), -1L)
+                    : (retainSamples ? -1 : streamedDpfExcursions);
 
             return new TripSummary(
                     meta.get("tripId"), meta.get("appVersion"), meta.get("startedIso"), meta.get("endedIso"),
@@ -1853,14 +2035,134 @@ final class TripRecorder {
                     fuelCov, pairedCov,
                     (int) parseLong(meta.get("gpsCoveragePct"), 0L),
                     parseLongArray4(meta.get("speedZoneMs")), parseLongArray4(meta.get("rpmBandMs")),
-                    chMap, alerts, observedAlerts, loadedSamples, f.getName(), wasCompacted, truncated);
+                    chMap, alerts, observedAlerts, loadedSamples, f.getName(), wasCompacted, truncated,
+                    decodeMultilineMeta(meta.get("notes")), meta.get("tags"),
+                    loadedPairedFuel, loadedPairedDist, loadedExcursions);
         } catch (IOException | RuntimeException e) {
             return null;
         }
     }
 
+    /** Counts distinct >= 550 °C Catalyst/DPF excursions (with 500 °C hysteresis) across samples (#165). */
+    static int countDpfExcursions(List<Sample> sampleList) {
+        if (sampleList == null || sampleList.isEmpty()) return 0;
+        int count = 0;
+        boolean inExcursion = false;
+        for (Sample s : sampleList) {
+            Double v1 = s.numericFor(ChannelKey.CATALYST_B1S1);
+            Double v2 = s.numericFor(ChannelKey.CATALYST_B1S2);
+            double peak = Double.NaN;
+            if (v1 != null) peak = v1.doubleValue();
+            if (v2 != null && (Double.isNaN(peak) || v2.doubleValue() > peak)) peak = v2.doubleValue();
+            if (Double.isNaN(peak)) continue;
+            if (!inExcursion && peak >= TripTrends.DPF_REGEN_TEMP_C) {
+                inExcursion = true;
+                count++;
+            } else if (inExcursion && peak < 500.0) {
+                inExcursion = false;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Parses a stored trip timestamp ("yyyy-MM-dd HH:mm:ss Z" or ISO-8601) into exact UTC epoch
+     * milliseconds so DST fall-back and cross-timezone trips sort accurately (#168).
+     * Returns Long.MIN_VALUE if unparseable.
+     */
+    static long parseIsoEpochMs(String iso) {
+        if (iso == null) return Long.MIN_VALUE;
+        String s = iso.trim();
+        if (s.isEmpty()) return Long.MIN_VALUE;
+        String[] patterns = {
+                "yyyy-MM-dd HH:mm:ss Z",
+                "yyyy-MM-dd'T'HH:mm:ssZ",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        };
+        for (int i = 0; i < patterns.length; i++) {
+            try {
+                SimpleDateFormat fmt = new SimpleDateFormat(patterns[i], Locale.ROOT);
+                fmt.setLenient(false);
+                if (i == 2) fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                Date d = fmt.parse(s);
+                if (d != null) return d.getTime();
+            } catch (java.text.ParseException ignored) {
+                // try next format
+            }
+        }
+        // Fallback: handle RFC-3339 offsets with colon like +02:00 / -05:00
+        if (s.length() >= 25 && (s.charAt(s.length() - 3) == ':')
+                && (s.charAt(s.length() - 6) == '+' || s.charAt(s.length() - 6) == '-')) {
+            String noColon = s.substring(0, s.length() - 3) + s.substring(s.length() - 2);
+            try {
+                SimpleDateFormat fmt = new SimpleDateFormat(
+                        noColon.indexOf('T') >= 0 ? "yyyy-MM-dd'T'HH:mm:ssZ" : "yyyy-MM-dd HH:mm:ss Z", Locale.ROOT);
+                fmt.setLenient(false);
+                Date d = fmt.parse(noColon);
+                if (d != null) return d.getTime();
+            } catch (java.text.ParseException ignored) {}
+        }
+        return Long.MIN_VALUE;
+    }
+
     static boolean deleteTrip(File f) {
         return f != null && f.isFile() && f.delete();
+    }
+
+    static String normalizeTags(String raw) {
+        List<String> list = splitTags(raw);
+        if (list.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(list.get(i));
+        }
+        return sb.toString();
+    }
+
+    static List<String> splitTags(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return Collections.emptyList();
+        List<String> out = new ArrayList<>();
+        Set<String> seenLower = new HashSet<>();
+        for (String part : raw.split("[,;]")) {
+            String t = cleanTab(part).trim();
+            if (t.isEmpty()) continue;
+            if (t.length() > 32) t = t.substring(0, 32).trim();
+            String key = t.toLowerCase(Locale.ROOT);
+            if (!t.isEmpty() && seenLower.add(key)) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    static String encodeMultilineMeta(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\') sb.append("\\\\");
+            else if (c == '\n') sb.append("\\n");
+            else if (c == '\r') continue;
+            else if (c == '\t') sb.append(' ');
+            else sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    static String decodeMultilineMeta(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length()) {
+                char nxt = s.charAt(i + 1);
+                if (nxt == 'n') { sb.append('\n'); i++; continue; }
+                if (nxt == '\\') { sb.append('\\'); i++; continue; }
+            }
+            sb.append(c);
+        }
+        return sb.toString().trim();
     }
 
     // =========================================================================

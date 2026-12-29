@@ -3105,7 +3105,7 @@ public final class VehicleTest {
         }
 
         // 28h. #93: Shared APP_VERSION constant matches InspectionReport output
-        assert InspectionReport.APP_VERSION.equals("1.4.1")
+        assert InspectionReport.APP_VERSION.equals("1.5.0")
                 && inspRep.appVersion.equals(InspectionReport.APP_VERSION);
 
         // 28i. #94: PDF and Markdown never label missing sensors or active warnings (11.9V, MIL ON) as OK
@@ -3558,7 +3558,9 @@ public final class VehicleTest {
         runV140AuditTests(t0, boostInit, dropStream, tripSum, tripPdfText, tripHtml);
         runV141CalibrationAndMapTests(t0, tripSum);
         runV141AuditTests(t0);
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), and v1.4.1 calibrations, map & audit (#125-#150) checks passed");
+        runV150FeatureTests(t0);
+        runV150AuditTests(t0);
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), v1.4.1 calibrations, map & audit (#125-#150), and v1.5.0 features + audit (#151-#171) checks passed");
     }
 
     // ========================================================================================================
@@ -5447,6 +5449,310 @@ public final class VehicleTest {
         return sb.toString();
     }
 
+    // ========================================================================================================
+    // Section 33: v1.5.0 Features (4N13 Mode 21, ETACS Live & Body Status, Interactive Map, Notes/Tags, Trends, Vault ZIP)
+    // ========================================================================================================
+    private static void runV150FeatureTests(long t0) throws Exception {
+        // 33a. EnhancedEngineScan curated 4N13 scan: extended session fallback (7F 21 7E -> 10 03 -> 61 10 multi-frame),
+        //      strict read-only command discipline, guaranteed 10 01 cleanup, and VIN masking
+        final List<String> engTx = new ArrayList<>();
+        final boolean[] engExtOpen = {false};
+        Etacs.Exchange engMock = cmd -> {
+            engTx.add(cmd);
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1003".equals(cmd)) { engExtOpen[0] = true; return singleFrameFor("7E8", "5003"); }
+            if ("1001".equals(cmd)) { engExtOpen[0] = false; return singleFrameFor("7E8", "5001"); }
+            if ("2110".equals(cmd)) {
+                if (!engExtOpen[0]) return singleFrameFor("7E8", "7F217E");
+                return framesFor("7E8", "61100102030405060708090A");
+            }
+            if ("2102".equals(cmd)) return singleFrameFor("7E8", "6102123456");
+            if ("211A".equals(cmd)) return singleFrameFor("7E8", "611A0010");
+            if (cmd.startsWith("21")) return singleFrameFor("7E8", "7F2131");
+            return "NO DATA";
+        };
+        EnhancedEngineScan engScan = new EnhancedEngineScan(engMock, engMock, null, () -> false, ms -> {}, () -> 1000L);
+        EnhancedEngineScan.Report engRep = engScan.run(
+                EnhancedEngineScan.ProbeScope.CURATED_4N13, "2026-12-29 10:00:00 +0000",
+                "ELM327 v1.5 · 12.6 V", "JMBXNGA2WCZ000001");
+        assert engRep.respondingCount == 3 : "Expected 3 responding curated 4N13 blocks, got " + engRep.respondingCount;
+        assert engRep.nrcCount == EnhancedEngineScan.CURATED_4N13_PIDS.size() - 3 : "Unexpected NRC count: " + engRep.nrcCount;
+        assert engRep.sessionUsed.contains("10 03") : "Expected UDS 10 03 fallback: " + engRep.sessionUsed;
+        assert !engExtOpen[0] && engTx.contains("1001") : "Expected guaranteed 10 01 session close";
+        assert engRep.text.contains("01 02 03 04 05 06 07 08 09 0A") : "Multi-frame 21 10 payload missing";
+        assert !engRep.text.contains("JMBXNGA2WCZ000001") && engRep.text.contains("JMBXNGA2WCZ******")
+                : "VIN must be masked in Mode 21 export";
+        for (String c : engTx) {
+            assert !c.startsWith("3B") && !c.startsWith("2E") && !c.startsWith("27")
+                    && !c.startsWith("30") && !c.startsWith("31") : "Forbidden write/security cmd in read-only scan: " + c;
+        }
+
+        // 33b. EnhancedEngineScan live byte/bit watch detects bit transition (0x10 -> 0x18, bit 3: 0->1)
+        final int[] engCycle = {0};
+        final long[] engMono = {0L};
+        final boolean[] engStop = {false};
+        Etacs.Exchange engLiveMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("211A".equals(cmd)) {
+                engCycle[0]++;
+                if (engCycle[0] == 1) return singleFrameFor("7E8", "611A0010");
+                engMono[0] += 500L;
+                engStop[0] = true;
+                return singleFrameFor("7E8", "611A0018");
+            }
+            return "NO DATA";
+        };
+        EnhancedEngineScan liveEng = new EnhancedEngineScan(engLiveMock, engLiveMock, null,
+                () -> engStop[0], ms -> {}, () -> engMono[0]);
+        EnhancedEngineScan.Report liveEngRep = liveEng.run(
+                EnhancedEngineScan.ProbeScope.LIVE_WATCH, "2026-12-29 10:05:00 +0000", "ELM327 v1.5", "");
+        assert !liveEngRep.liveActive : "Final live report must not remain liveActive";
+        assert liveEngRep.changeLog.size() == 1 : "Expected 1 live change event, got " + liveEngRep.changeLog.size();
+        assert liveEngRep.changeLog.get(0).detail.contains("B[1]: 10→18")
+                && liveEngRep.changeLog.get(0).detail.contains("b3:0→1")
+                : "Expected bit 3 transition detail, got: " + liveEngRep.changeLog.get(0).detail;
+
+        // 33c. EtacsLiveData ETACS Live Switch Monitor: opens 10 92, skips 21 B0 / 21 B2, detects bit toggle, closes 10 81
+        final List<String> etacsTx = new ArrayList<>();
+        final int[] etacsPoll2105 = {0};
+        final boolean[] etacsStop = {false};
+        final long[] etacsMono = {0L};
+        Etacs.Exchange etacsLiveMock = cmd -> {
+            etacsTx.add(cmd);
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+            if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+            if ("1A87".equals(cmd)) return framesFor("504", ID);
+            if ("1A9C".equals(cmd)) return framesFor("504", SW);
+            if ("1A90".equals(cmd)) return framesFor("504", VIN_HEX);
+            if ("2105".equals(cmd)) {
+                etacsPoll2105[0]++;
+                if (etacsPoll2105[0] == 1) return singleFrameFor("504", "61050000");
+                etacsMono[0] += 400L;
+                etacsStop[0] = true;
+                return singleFrameFor("504", "61050004"); // byte[1] bit 2: 0 -> 1
+            }
+            if (cmd.startsWith("21")) return singleFrameFor("504", "7F2112");
+            return "NO DATA";
+        };
+        EtacsLiveData etacsLive = new EtacsLiveData(etacsLiveMock, etacsLiveMock, null,
+                () -> etacsStop[0], ms -> {}, () -> etacsMono[0]);
+        EtacsLiveData.Report etacsRep = etacsLive.run(
+                EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29 10:10:00 +0000", "ELM327 v1.5", "");
+        assert !etacsTx.contains("21B0") && !etacsTx.contains("21B2")
+                : "ETACS coding tables 21 B0 and 21 B2 must be excluded from live data watch";
+        assert etacsTx.contains("1081") : "ETACS session 10 81 close missing";
+        assert etacsRep.modules.size() == 1 && "8637A644".equals(etacsRep.modules.get(0).partNumber)
+                : "Expected ETACS part 8637A644, got " + etacsRep.modules.get(0).partNumber;
+        assert etacsRep.toggles.size() == 1 : "Expected 1 bit toggle, got " + etacsRep.toggles.size();
+        assert etacsRep.toggles.get(0).byteIndex == 1 && etacsRep.toggles.get(0).bitIndex == 2
+                && etacsRep.toggles.get(0).oldBit == 0 && etacsRep.toggles.get(0).newBit == 1
+                : "Unexpected toggle details: " + etacsRep.toggles.get(0).summary;
+        assert !etacsRep.text.contains("JMBXNGA2WCZ000001") && etacsRep.text.contains("JMBXNGA2WCZ******")
+                : "VIN must be masked in ETACS live report";
+
+        // 33d. EtacsLiveData Companion Body Modules Snapshot (ETACS + Meter + A/C + silent TPMS + ABS)
+        final String[] curTx = {""};
+        final List<String> bodyClosed = new ArrayList<>();
+        Etacs.Exchange bodyMock = cmd -> {
+            if (cmd.startsWith("ATSH")) { curTx[0] = cmd.substring(4); return "OK"; }
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1092".equals(cmd)) {
+                if ("620".equals(curTx[0])) return singleFrameFor("504", "5092");
+                if ("6A0".equals(curTx[0])) return singleFrameFor("514", "5092");
+                if ("688".equals(curTx[0])) return singleFrameFor("511", "5092");
+                if ("784".equals(curTx[0])) return singleFrameFor("785", "5092");
+                return "NO DATA"; // TPMS 600 silent
+            }
+            if ("1081".equals(cmd)) { bodyClosed.add(curTx[0]); return "OK"; }
+            if ("1A87".equals(cmd) && "620".equals(curTx[0])) return framesFor("504", ID);
+            if ("2101".equals(cmd) && "620".equals(curTx[0])) return singleFrameFor("504", "6101AA55");
+            if ("21A3".equals(cmd) && "6A0".equals(curTx[0])) return singleFrameFor("514", "61A3112233");
+            if ("2110".equals(cmd) && "688".equals(curTx[0])) return singleFrameFor("511", "61104455");
+            if ("2101".equals(cmd) && "784".equals(curTx[0])) return singleFrameFor("785", "610100000000");
+            return "NO DATA";
+        };
+        EtacsLiveData bodyScan = new EtacsLiveData(bodyMock, bodyMock, null, () -> false, ms -> {}, () -> 0L);
+        EtacsLiveData.Report bodyRep = bodyScan.run(
+                EtacsLiveData.ScanMode.BODY_STATUS_SNAPSHOT, "2026-12-29 10:15:00 +0000", "ELM327 v1.5", "");
+        assert bodyRep.modules.size() == 5 : "Expected 5 body modules (ETACS + 4 companions)";
+        assert bodyRep.respondedModules() == 4 : "Expected 4 responding modules (TPMS silent), got " + bodyRep.respondedModules();
+        assert bodyRep.totalRespondingPids() == 4 : "Expected 4 total Mode 21 blocks across body modules";
+        assert bodyClosed.contains("620") && bodyClosed.contains("6A0") && bodyClosed.contains("688") && bodyClosed.contains("784")
+                : "All opened body module sessions must close cleanly: " + bodyClosed;
+
+        // 33e. MapProjection interactive transformed(scale, panX, panY, maxTiles) & nearestPointIndex hit-testing
+        List<double[]> routePts = Arrays.asList(
+                new double[]{59.3293, 18.0686, 50.0},
+                new double[]{59.3350, 18.0750, 65.0},
+                new double[]{59.3410, 18.0820, 80.0}
+        );
+        MapProjection.Viewport baseVp = MapProjection.Viewport.fitRoute(routePts, 800.0, 500.0, 32.0, 20);
+        MapProjection.Viewport zoom2Vp = baseVp.transformed(2.0, 0.0, 0.0, 20);
+        assert zoom2Vp.zoom >= baseVp.zoom : "2x zoom should increase integer zoom";
+        assert Math.abs((baseVp.metersPerPx() / zoom2Vp.metersPerPx()) - 2.0) < 0.05
+                : "2x zoom should halve metersPerPx";
+        assert zoom2Vp.tileCount() <= 20 : "Transformed viewport must honor maxTiles budget: " + zoom2Vp.tileCount();
+        MapProjection.Viewport panVp = baseVp.transformed(2.0, 45.0, -30.0, 20);
+        double midLat = 59.3350, midLon = 18.0750;
+        assert Math.abs((panVp.projectX(midLon) - zoom2Vp.projectX(midLon)) - 45.0) < 0.5
+                : "panX=+45 must shift projected X right by 45 px";
+        assert Math.abs((panVp.projectY(midLat) - zoom2Vp.projectY(midLat)) - (-30.0)) < 0.5
+                : "panY=-30 must shift projected Y up by 30 px";
+        double tapX = panVp.projectX(routePts.get(1)[1]) + 3.0;
+        double tapY = panVp.projectY(routePts.get(1)[0]) - 2.0;
+        assert panVp.nearestPointIndex(routePts, tapX, tapY, 24.0) == 1 : "Expected hit on middle route point";
+        assert panVp.nearestPointIndex(routePts, -500.0, -500.0, 24.0) == -1 : "Far tap must return -1";
+        // Date-line route survives zoom & pan cleanly
+        List<double[]> dlPts = Arrays.asList(
+                new double[]{10.0, 179.99, 60.0},
+                new double[]{10.01, -179.99, 70.0}
+        );
+        MapProjection.Viewport dlBase = MapProjection.Viewport.fitRoute(dlPts, 600.0, 400.0, 24.0, 20);
+        MapProjection.Viewport dlVp = dlBase.transformed(2.5, 20.0, 10.0, 20);
+        double dlBaseDx = Math.abs(dlBase.projectX(179.99) - dlBase.projectX(-179.99));
+        double dlZoomDx = Math.abs(dlVp.projectX(179.99) - dlVp.projectX(-179.99));
+        assert dlBaseDx < 600.0 && Math.abs(dlZoomDx - dlBaseDx * 2.5) < 1.0
+                : "Date-line route must stay compact and scale 2.5x cleanly: base=" + dlBaseDx + " zoom=" + dlZoomDx;
+
+        // 33f. TripRecorder notes & tags (#DCTRIP-3), atomic updateTripMetadata, backward compatibility & report exports
+        File v150Dir = java.nio.file.Files.createTempDirectory("dc-v150-trips").toFile();
+        try {
+            TripRecorder tr1 = new TripRecorder(t0, t0, "2026-12-20 08:00:00 +0000", "1.5.0");
+            tr1.setMetadata("ELM327 v1.5", "ETACS 8637A644", "JMBXNGA2WCZ000001", "01 05 0C 0D 3C 5E",
+                    TripRecorder.FuelType.DIESEL, true);
+            tr1.record(t0, t0, "2026-12-20 08:00:00 +0000", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "72 km/h", "Driving", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", "1850 rpm", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "4.3 L/h", "Fuel", false),
+                    new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "612.0 °C", "Exhaust", false)
+            ), new TripRecorder.GpsFix(t0, 59.3293, 18.0686, 20.0, true, 72.0, true, 0f, false, 5f, true, "gps"));
+            tr1.record(t0 + 600_000L, t0 + 600_000L, "2026-12-20 08:10:00 +0000", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "72 km/h", "Driving", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", "1850 rpm", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine fuel rate", "4.3 L/h", "Fuel", false),
+                    new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "620.0 °C", "Exhaust", false)
+            ), new TripRecorder.GpsFix(t0 + 600_000L, 59.4370, 18.0686, 35.0, true, 72.0, true, 0f, false, 5f, true, "gps"));
+            TripRecorder.TripSummary sum1 = tr1.buildSummary("Stopped by user", t0 + 600_000L, t0 + 600_000L, "2026-12-20 08:10:00 +0000");
+            File saved1 = TripRecorder.saveToDirectory(v150Dir, sum1);
+            assert saved1 != null && saved1.isFile() : "Failed to save trip 1";
+
+            String rawNotes = "Highway commute\nDPF regen observed <script>x</script> \\ ok";
+            String rawTags = "commute, highway, DPF-Regen, commute ";
+            assert TripRecorder.updateTripMetadata(saved1, rawNotes, rawTags) : "updateTripMetadata failed";
+            TripRecorder.TripSummary reloaded1 = TripRecorder.loadFromFile(saved1);
+            assert reloaded1 != null && !reloaded1.truncated : "Reload after updateTripMetadata failed";
+            assert reloaded1.notes.equals(rawNotes) : "Multiline notes mismatch: [" + reloaded1.notes + "]";
+            assert reloaded1.tags.equals("commute, highway, DPF-Regen") : "Normalized tags mismatch: " + reloaded1.tags;
+            assert reloaded1.samples.size() == sum1.samples.size() : "Sample count changed after metadata rewrite";
+            List<TripRecorder.SavedTripEntry> listed = TripRecorder.listSaved(v150Dir);
+            assert listed.size() == 1 && listed.get(0).tags.equals("commute, highway, DPF-Regen")
+                    : "SavedTripEntry missing tags";
+
+            // Verify tags & notes render safely in PDF, HTML (XSS-escaped), and Markdown
+            String html1 = TripReport.formatHtml(reloaded1);
+            assert html1.contains("commute, highway, DPF-Regen") && !html1.contains("<script>x</script>")
+                    && html1.contains("&lt;script&gt;x&lt;/script&gt;") : "HTML notes/tags missing or unescaped";
+            String md1 = TripReport.formatMarkdown(reloaded1);
+            assert md1.contains("| Tags | commute, highway, DPF-Regen |") && md1.contains("| Notes |") : "MD missing tags/notes";
+            String pdf1 = assertValidPdf(TripReport.pdfBytes(reloaded1), 1);
+            assert pdf1.contains("commute, highway, DPF-Regen") && pdf1.contains("Highway commute") : "PDF missing tags/notes";
+
+            // 33g. TripTrends multi-trip analytics & DPF regeneration intervals
+            TripRecorder.TripSummary tA = makeSyntheticTrendTrip("T1", "2026-12-01 08:00:00 +0000",
+                    "ETACS 8637A644", "commute, dpf-regen", 100.0, 3_600_000L, 6.0, 6.0, 610.0);
+            TripRecorder.TripSummary tB = makeSyntheticTrendTrip("T2", "2026-12-05 08:00:00 +0000",
+                    "ETACS 8637A644", "commute", 120.0, 4_200_000L, 5.5, 6.6, 340.0);
+            TripRecorder.TripSummary tC = makeSyntheticTrendTrip("T3", "2026-12-10 08:00:00 +0000",
+                    "ETACS 8637A644", "highway, dpf-regen", 100.0, 3_000_000L, 5.0, 5.0, 635.0);
+            TripRecorder.TripSummary tD = makeSyntheticTrendTrip("T4", "2026-12-15 08:00:00 +0000",
+                    "ETACS 8637A644", "commute", 85.0, 3_200_000L, 6.2, 5.27, 310.0);
+            TripTrends.Report trendAll = TripTrends.analyze(Arrays.asList(tD, tB, tA, tC), "", "");
+            assert trendAll.tripCount == 4 : "Expected 4 trips";
+            assert Math.abs(trendAll.totalDistanceKm - 405.0) < 0.01 : "Total distance mismatch: " + trendAll.totalDistanceKm;
+            assert trendAll.dpfTripsMonitored == 4 && trendAll.dpfRegenCount == 2
+                    : "Expected 2 DPF regens, got " + trendAll.dpfRegenCount;
+            assert Math.abs(trendAll.avgKmBetweenRegens - 220.0) < 0.01
+                    : "Expected 220.0 km between regens (120 + 100), got " + trendAll.avgKmBetweenRegens;
+            assert Math.abs(trendAll.kmSinceLastRegen - 85.0) < 0.01
+                    : "Expected 85.0 km since last regen, got " + trendAll.kmSinceLastRegen;
+            assert trendAll.fuelSeries.length == 4 && Math.abs(trendAll.bestFuelL100Km - 5.0) < 0.01
+                    && Math.abs(trendAll.worstFuelL100Km - 6.2) < 0.01 : "Fuel series stats mismatch";
+            TripTrends.Report trendTag = TripTrends.analyze(Arrays.asList(tA, tB, tC, tD), "", "commute");
+            assert trendTag.tripCount == 3 : "Expected 3 trips tagged commute, got " + trendTag.tripCount;
+            assert trendAll.formatMarkdownReport().contains("220.0 km") && trendAll.formatMarkdownReport().contains("85.0 km")
+                    : "Trends Markdown missing DPF interval metrics";
+
+            // 33h. TripVaultArchive ZIP export/import round-trip, deduplication, and zip-slip / corrupt rejection
+            File saved2 = TripRecorder.saveToDirectory(v150Dir, tB);
+            assert saved2 != null && saved2.isFile() : "Failed to save trip 2";
+            byte[] zipBytes = TripVaultArchive.exportZip(v150Dir);
+            assert zipBytes != null && zipBytes.length > 100 : "Vault ZIP export failed";
+
+            File importDir = java.nio.file.Files.createTempDirectory("dc-v150-import").toFile();
+            try {
+                TripVaultArchive.ImportResult imp1 = TripVaultArchive.importZip(new ByteArrayInputStream(zipBytes), importDir);
+                assert imp1.importedCount == 2 && imp1.skippedDuplicates == 0 && imp1.rejectedInvalid == 0
+                        : "First import mismatch: " + imp1.summary;
+                // Re-import must deduplicate cleanly by tripId
+                TripVaultArchive.ImportResult imp2 = TripVaultArchive.importZip(new ByteArrayInputStream(zipBytes), importDir);
+                assert imp2.importedCount == 0 && imp2.skippedDuplicates == 2 && imp2.rejectedInvalid == 0
+                        : "Duplicate import mismatch: " + imp2.summary;
+
+                // Malicious ZIP with zip-slip traversal, nested path, non-.dctrip, and truncated .dctrip
+                ByteArrayOutputStream badZip = new ByteArrayOutputStream();
+                try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(badZip)) {
+                    for (String badName : new String[]{"../escape.dctrip", "sub/nested.dctrip", "evil.sh", "corrupt.dctrip"}) {
+                        zos.putNextEntry(new java.util.zip.ZipEntry(badName));
+                        zos.write("#DCTRIP-3\ntripId\tBAD\n".getBytes(StandardCharsets.UTF_8));
+                        zos.closeEntry();
+                    }
+                }
+                TripVaultArchive.ImportResult badRes = TripVaultArchive.importZip(
+                        new ByteArrayInputStream(badZip.toByteArray()), importDir);
+                assert badRes.importedCount == 0 && badRes.rejectedInvalid == 4
+                        : "All 4 malicious/corrupt entries must be rejected: " + badRes.summary;
+                assert !new File(importDir.getParentFile(), "escape.dctrip").exists()
+                        : "Zip-slip file escaped destination directory!";
+            } finally {
+                deleteRec(importDir);
+            }
+        } finally {
+            deleteRec(v150Dir);
+        }
+    }
+
+    private static TripRecorder.TripSummary makeSyntheticTrendTrip(
+            String tripId, String startedIso, String profileKey, String tags,
+            double distKm, long durMs, double avgFuelL100, double estFuelL, double peakDpfC) {
+        Map<String, TripRecorder.ChannelStats> ch = new LinkedHashMap<>();
+        TripRecorder.ChannelStats dpf = new TripRecorder.ChannelStats("Catalyst / DPF temp", "°C");
+        dpf.record(240.0, 0L, null);
+        dpf.record(peakDpfC, durMs / 2, null);
+        ch.put("Catalyst / DPF temp", dpf);
+        return new TripRecorder.TripSummary(
+                tripId, "1.5.0", startedIso, startedIso, "Stopped by user",
+                "ELM327 v1.5", profileKey, "JMBXNGA2WCZ000001", "", "", "", TripRecorder.FuelType.DIESEL,
+                durMs, durMs, 0L, 2, 0, 1.0,
+                distKm, distKm, distKm, "GPS", 60.0, 60.0, 110.0, 110.0,
+                false, 0.0, false, 0.0, 0.0, 0.0, 0.0,
+                estFuelL, avgFuelL100, "ECU Fuel Rate (01 5E)", 100, 100, 100,
+                new long[]{0L, 0L, durMs, 0L}, new long[]{0L, durMs, 0L, 0L},
+                ch, Collections.<TripRecorder.AlertEvent>emptyList(), 0,
+                Collections.<TripRecorder.Sample>emptyList(), "", false, false, "", tags);
+    }
+
+    private static void deleteRec(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteRec(k);
+            }
+        }
+        f.delete();
+    }
+
     /**
      * Verifies no body text (Td) or shaded rectangle (re) in any PDF page stream drops into the footer zone or negative Y (#85).
      */
@@ -5504,6 +5810,705 @@ public final class VehicleTest {
         assert pages >= minPages : "Expected >= " + minPages + " PDF pages, got " + pages;
         // Unescape basic PDF literal escapes so substring checks match visible text
         return raw.replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\");
+    }
+
+    // ========================================================================================================
+    // Section 34: v1.5.0 Audit Hardening Regression Tests (#151-#171)
+    // ========================================================================================================
+    private static void runV150AuditTests(long t0) throws Exception {
+        // 34a (#151). ETACS_LIVE_DATA and BODY_STATUS_SCAN enforce stationary preflight (7E8, RPM=0, Speed=0)
+        //             BEFORE sending any physical CAN setup (ATSH620) or diagnostic session (1092).
+        String wrongSrcInit = "ELM327 v1.5>OBDII>AUTO>12.4V>OK>OK>OK>OK>OK>OK>6>7E906410000180000>";
+        VehicleTest etacsWrongSrc = new VehicleTest(Mode.ETACS_LIVE_DATA, wrongSrcInit + "OK>");
+        assert !etacsWrongSrc.commands.contains("ATSH620") && !etacsWrongSrc.commands.contains("1092")
+                : "#151 wrong responder must block ETACS_LIVE_DATA before ATSH620/1092: " + etacsWrongSrc.commands;
+        VehicleTest bodyWrongSrc = new VehicleTest(Mode.BODY_STATUS_SCAN, wrongSrcInit + "OK>");
+        assert !bodyWrongSrc.commands.contains("ATSH620") && !bodyWrongSrc.commands.contains("1092")
+                : "#151 wrong responder must block BODY_STATUS_SCAN before ATSH620/1092: " + bodyWrongSrc.commands;
+
+        // Missing speed PID (0100 advertises only 0C = 0x00100000, omits 0D)
+        String noSpeedInit = "ELM327 v1.5>OBDII>AUTO>12.4V>OK>OK>OK>OK>OK>OK>6>7E806410000100000>";
+        VehicleTest etacsNoSpeed = new VehicleTest(Mode.ETACS_LIVE_DATA, noSpeedInit + "OK>");
+        assert !etacsNoSpeed.commands.contains("ATSH620") && !etacsNoSpeed.commands.contains("1092")
+                : "#151 missing speed PID must block ETACS_LIVE_DATA: " + etacsNoSpeed.commands;
+
+        // Moving vehicle (010C=0000, 010D=1E = 30 km/h)
+        String movingInit = INIT + "7E804410C0000>7E803410D1E>";
+        VehicleTest etacsMoving = new VehicleTest(Mode.ETACS_LIVE_DATA, movingInit + "OK>");
+        assert !etacsMoving.commands.contains("ATSH620") && !etacsMoving.commands.contains("1092")
+                : "#151 nonzero speed must block ETACS_LIVE_DATA: " + etacsMoving.commands;
+        VehicleTest bodyMoving = new VehicleTest(Mode.BODY_STATUS_SCAN, movingInit + "OK>");
+        assert !bodyMoving.commands.contains("ATSH620") && !bodyMoving.commands.contains("1092")
+                : "#151 nonzero speed must block BODY_STATUS_SCAN: " + bodyMoving.commands;
+
+        // Running engine (010C=0BB8 = 750 rpm, 010D=00)
+        String runningRpmInit = INIT + "7E804410C0BB8>7E803410D00>";
+        VehicleTest etacsRunningRpm = new VehicleTest(Mode.ETACS_LIVE_DATA, runningRpmInit + "OK>");
+        assert !etacsRunningRpm.commands.contains("ATSH620") && !etacsRunningRpm.commands.contains("1092")
+                : "#151 nonzero RPM must block ETACS_LIVE_DATA: " + etacsRunningRpm.commands;
+        assert etacsRunningRpm.summary.toLowerCase(Locale.ROOT).contains("parked")
+                || etacsRunningRpm.summary.toLowerCase(Locale.ROOT).contains("engine off")
+                || etacsRunningRpm.summary.toLowerCase(Locale.ROOT).contains("zero rpm")
+                : "#151 refusal summary should explain stationary requirement: " + etacsRunningRpm.summary;
+
+        // 34b (#152). Cooperative cancellation closes 10 81 / 10 01 BEFORE final ATD, and unconfirmed close is disclosed
+        final boolean[] coopEtacsCancel = {false};
+        final int[] coopEtacs2105 = {0};
+        final List<String> coopEtacsCmds = new ArrayList<>();
+        ByteArrayOutputStream coopEtacsOut = new ByteArrayOutputStream();
+        // Build a stream-driven mock via PipedInputStream/OutputStream? Even cleaner: test VehicleCheck end-to-end
+        // with pre-fed responses matching exact command sequence when parked + cancel flips after first 2105 poll!
+        final StringBuilder coopEtacsFeed = new StringBuilder();
+        coopEtacsFeed.append(PARK);
+        // ATAL, ATSH620, ATCRA504, ATCFC1, ATFCSH620, ATFCSD30000A, ATFCSM1, ATST19 -> 8 OKs
+        coopEtacsFeed.append(repeatOk(8));
+        // 1092 -> 5092
+        coopEtacsFeed.append(singleFrameFor("504", "5092")).append('>');
+        // 1A87, 1A9C, 1A90
+        coopEtacsFeed.append(framesFor("504", ID)).append('>');
+        coopEtacsFeed.append(framesFor("504", SW)).append('>');
+        coopEtacsFeed.append(framesFor("504", VIN_HEX)).append('>');
+        // 2100..21FF discovery (254 PIDs: 0x00..0xFF skipping 0xB0 and 0xB2); respond on 2105 only
+        for (int pid = 0x00; pid <= 0xFF; pid++) {
+            if (pid == 0xB0 || pid == 0xB2) continue;
+            if (pid == 0x05) coopEtacsFeed.append(singleFrameFor("504", "61050000")).append('>');
+            else coopEtacsFeed.append(singleFrameFor("504", "7F2112")).append('>');
+        }
+        // ATST32 before live polling
+        coopEtacsFeed.append("OK>");
+        // Live poll #1 (cycle 2) of 2105 -> 61050004 (listener flips cancel = true!)
+        coopEtacsFeed.append(singleFrameFor("504", "61050004")).append('>');
+        // Cooperative teardown: 1081 -> 5081, then final ATD -> OK
+        coopEtacsFeed.append(singleFrameFor("504", "5081")).append('>');
+        coopEtacsFeed.append("OK>");
+        VehicleCheck coopEtacsCheck = new VehicleCheck(
+                new ByteArrayInputStream(coopEtacsFeed.toString().getBytes(StandardCharsets.US_ASCII)),
+                coopEtacsOut, text -> {}, () -> coopEtacsCancel[0], null, NO_SLEEP);
+        coopEtacsCheck.setEtacsLiveListener(rep -> {
+            if (rep.liveActive && rep.cycleCount >= 2) {
+                coopEtacs2105[0]++;
+                coopEtacsCancel[0] = true;
+            }
+        });
+        String coopEtacsRes = coopEtacsCheck.run(Mode.ETACS_LIVE_DATA);
+        String coopEtacsWire = new String(coopEtacsOut.toByteArray(), StandardCharsets.US_ASCII);
+        int idx1081 = coopEtacsWire.lastIndexOf("1081\r");
+        int idxFinalAtd = coopEtacsWire.lastIndexOf("ATD\r");
+        assert coopEtacs2105[0] >= 1 : "#152 expected at least 1 live ETACS poll before cooperative stop (res=" + coopEtacsRes + " tail=" + coopEtacsWire.substring(Math.max(0, coopEtacsWire.length() - 120)).replace("\r", "|") + ")";
+        assert idx1081 > 0 && idxFinalAtd > idx1081
+                : "#152 cooperative stop must send 1081 BEFORE final ATD: idx1081=" + idx1081 + " idxAtd=" + idxFinalAtd;
+        assert coopEtacsCheck.lastEtacsLiveReport() != null && !coopEtacsCheck.lastEtacsLiveReport().liveActive
+                : "#152 final ETACS report must have liveActive=false";
+
+        // Unconfirmed close (1081 returns NO DATA -> disclosed in statusNote; 1001 returns NO DATA -> disclosed)
+        final boolean[] unconfEtacsStop = {false};
+        Etacs.Exchange unconfEtacsMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+            if ("1081".equals(cmd)) return "NO DATA";
+            if ("2105".equals(cmd)) { unconfEtacsStop[0] = true; return singleFrameFor("504", "61050000"); }
+            return "NO DATA";
+        };
+        EtacsLiveData.Report unconfEtacsRep = new EtacsLiveData(
+                unconfEtacsMock, unconfEtacsMock, null, () -> unconfEtacsStop[0], NO_SLEEP, () -> 0L)
+                .run(EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29 11:00:00 +0000", "ELM327", "");
+        assert unconfEtacsRep.statusNote.toLowerCase(Locale.ROOT).contains("unconfirmed")
+                || unconfEtacsRep.statusNote.toLowerCase(Locale.ROOT).contains("not confirmed")
+                : "#152 unconfirmed 10 81 close must be disclosed: " + unconfEtacsRep.statusNote;
+
+        Etacs.Exchange unconfEngMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1003".equals(cmd)) return singleFrameFor("7E8", "5003");
+            if ("1001".equals(cmd)) return "NO DATA";
+            if ("2110".equals(cmd)) return singleFrameFor("7E8", "7F217E");
+            return "NO DATA";
+        };
+        EnhancedEngineScan.Report unconfEngRep = new EnhancedEngineScan(
+                unconfEngMock, unconfEngMock, null, () -> false, NO_SLEEP, () -> 0L)
+                .run(EnhancedEngineScan.ProbeScope.CURATED_4N13, "2026-12-29 11:00:00 +0000", "ELM327", "");
+        assert unconfEngRep.statusNote.toLowerCase(Locale.ROOT).contains("unconfirmed")
+                || unconfEngRep.statusNote.toLowerCase(Locale.ROOT).contains("not confirmed")
+                : "#152 unconfirmed 10 01 close must be disclosed: " + unconfEngRep.statusNote;
+
+        // 34c (#153). Live monitors mark missed PIDs STALE (preserving last-good payload), set hadFreshReplies=false,
+        //             auto-stop after SILENT_STOP_CYCLES, and recover back to OK when ECU replies again.
+        final int[] staleEngPoll = {0};
+        final long[] staleEngMono = {0L};
+        final List<EnhancedEngineScan.Report> staleEngUpdates = new ArrayList<>();
+        Etacs.Exchange staleEngMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("211A".equals(cmd)) {
+                staleEngPoll[0]++;
+                staleEngMono[0] += 300L;
+                if (staleEngPoll[0] == 1) return singleFrameFor("7E8", "611A00AA");
+                return "NO DATA"; // 4 consecutive silent cycles -> auto-stop!
+            }
+            return "NO DATA";
+        };
+        EnhancedEngineScan staleEng = new EnhancedEngineScan(
+                staleEngMock, staleEngMock, null, () -> false, NO_SLEEP, () -> staleEngMono[0]);
+        staleEng.setUpdateListener(staleEngUpdates::add);
+        EnhancedEngineScan.Report staleEngFinal = staleEng.run(
+                EnhancedEngineScan.ProbeScope.LIVE_WATCH, "2026-12-29 11:05:00 +0000", "ELM327", "");
+        assert !staleEngFinal.liveActive && !staleEngFinal.hadFreshReplies
+                : "#153 silent engine live watch must auto-stop with hadFreshReplies=false";
+        assert staleEngFinal.readings.size() == 1
+                && staleEngFinal.readings.get(0).status == EnhancedEngineScan.PidStatus.STALE
+                && "00 AA".equals(staleEngFinal.readings.get(0).rawHex)
+                : "#153 missed PID must be marked STALE while preserving last-good hex 00 AA: " + staleEngFinal.readings.get(0).rawHex;
+        assert staleEngFinal.statusNote.toLowerCase(Locale.ROOT).contains("silent")
+                : "#153 auto-stop note must explain ECU silence: " + staleEngFinal.statusNote;
+        assert staleEngUpdates.size() >= 4 && !staleEngUpdates.get(staleEngUpdates.size() - 1).hadFreshReplies
+                : "#153 silent updates must expose hadFreshReplies=false";
+
+        // Engine recovery: fresh -> NO DATA (STALE) -> fresh (OK again)
+        final int[] recEngPoll = {0};
+        final boolean[] recEngStop = {false};
+        final List<EnhancedEngineScan.PidStatus> recEngStates = new ArrayList<>();
+        Etacs.Exchange recEngMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("211A".equals(cmd)) {
+                recEngPoll[0]++;
+                if (recEngPoll[0] == 1) return singleFrameFor("7E8", "611A0010");
+                if (recEngPoll[0] == 2) return "NO DATA";
+                recEngStop[0] = true;
+                return singleFrameFor("7E8", "611A0011");
+            }
+            return "NO DATA";
+        };
+        EnhancedEngineScan recEng = new EnhancedEngineScan(
+                recEngMock, recEngMock, null, () -> recEngStop[0], NO_SLEEP, () -> recEngPoll[0] * 250L);
+        recEng.setUpdateListener(r -> {
+            if (!r.readings.isEmpty()) recEngStates.add(r.readings.get(0).status);
+        });
+        EnhancedEngineScan.Report recEngFinal = recEng.run(
+                EnhancedEngineScan.ProbeScope.LIVE_WATCH, "2026-12-29 11:06:00 +0000", "ELM327", "");
+        assert recEngStates.contains(EnhancedEngineScan.PidStatus.STALE)
+                && recEngFinal.readings.get(0).status == EnhancedEngineScan.PidStatus.OK
+                && recEngFinal.hadFreshReplies
+                : "#153 engine live PID must transition OK -> STALE -> OK on recovery: " + recEngStates;
+
+        // ETACS silent auto-stop & stale marking
+        final int[] staleEtacsPoll = {0};
+        final long[] staleEtacsMono = {0L};
+        Etacs.Exchange staleEtacsMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+            if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+            if ("2105".equals(cmd)) {
+                staleEtacsPoll[0]++;
+                staleEtacsMono[0] += 300L;
+                if (staleEtacsPoll[0] == 1) return singleFrameFor("504", "61051234");
+                return "NO DATA";
+            }
+            return "NO DATA";
+        };
+        EtacsLiveData.Report staleEtacsFinal = new EtacsLiveData(
+                staleEtacsMock, staleEtacsMock, null, () -> false, NO_SLEEP, () -> staleEtacsMono[0])
+                .run(EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29 11:07:00 +0000", "ELM327", "");
+        assert !staleEtacsFinal.liveActive && !staleEtacsFinal.hadFreshReplies
+                : "#153 silent ETACS live monitor must auto-stop with hadFreshReplies=false";
+        assert staleEtacsFinal.totalStalePids() == 1
+                && staleEtacsFinal.modules.get(0).pids.get(0).stale
+                && "12 34".equals(staleEtacsFinal.modules.get(0).pids.get(0).rawHex)
+                : "#153 missed ETACS PID must be STALE with preserved 12 34 payload";
+
+        // 34g (#157). Exact diagnostic session echo (50 92 / 50 03) and 7F 10 78 ResponsePending handling
+        // 1) ETACS 1092 -> 5081 (wrong session echo): SESSION_ERROR, ZERO 21xx probes
+        final List<String> wrongEchoTx = new ArrayList<>();
+        Etacs.Exchange wrongEchoMock = cmd -> {
+            wrongEchoTx.add(cmd);
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1092".equals(cmd)) return singleFrameFor("504", "5081");
+            return "NO DATA";
+        };
+        EtacsLiveData.Report wrongEchoRep = new EtacsLiveData(
+                wrongEchoMock, wrongEchoMock, null, () -> false, NO_SLEEP, () -> 0L)
+                .run(EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29 11:10:00 +0000", "ELM327", "");
+        assert wrongEchoRep.modules.get(0).status == EtacsLiveData.ModuleStatus.SESSION_ERROR
+                : "#157 wrong session echo 5081 must report SESSION_ERROR, got " + wrongEchoRep.modules.get(0).status;
+        for (String c : wrongEchoTx) {
+            assert !c.startsWith("21") : "#157 must not send Mode 21 probes after mismatched session echo: " + c;
+        }
+
+        // 2) Companion module 1092 -> persistent 7F 10 78 (ResponsePending): must NOT fall back to 1003 or send 21xx!
+        final List<String> pendTx = new ArrayList<>();
+        final String[] pendCur = {""};
+        Etacs.Exchange pendMock = cmd -> {
+            if (cmd.startsWith("ATSH")) { pendCur[0] = cmd.substring(4); return "OK"; }
+            if (cmd.startsWith("AT")) return "OK";
+            if ("6A0".equals(pendCur[0])) {
+                pendTx.add(cmd);
+                if ("1092".equals(cmd)) return singleFrameFor("514", "7F1078");
+            }
+            return "NO DATA";
+        };
+        EtacsLiveData.Report pendRep = new EtacsLiveData(
+                pendMock, pendMock, null, () -> false, NO_SLEEP, () -> 0L)
+                .run(EtacsLiveData.ScanMode.BODY_STATUS_SNAPSHOT, "2026-12-29 11:11:00 +0000", "ELM327", "");
+        assert pendRep.modules.get(1).status == EtacsLiveData.ModuleStatus.SESSION_ERROR
+                : "#157 unresolved 7F 10 78 must be SESSION_ERROR, got " + pendRep.modules.get(1).status;
+        assert !pendTx.contains("1003") : "#157 must not fall back to 1003 on 7F 10 78 pending: " + pendTx;
+        for (String c : pendTx) {
+            assert !c.startsWith("21") : "#157 must not probe 21xx after unresolved 7F 10 78: " + c;
+        }
+
+        // 3) 1092 -> 7F 10 78 then 50 92 succeeds cleanly; explicit 7F 10 12 falls back to 1003 -> 5003
+        final int[] pendOkCount = {0};
+        final String[] okCur = {""};
+        Etacs.Exchange pendThenOkMock = cmd -> {
+            if (cmd.startsWith("ATSH")) { okCur[0] = cmd.substring(4); return "OK"; }
+            if (cmd.startsWith("AT")) return "OK";
+            if ("620".equals(okCur[0])) {
+                if ("1092".equals(cmd)) {
+                    pendOkCount[0]++;
+                    return pendOkCount[0] == 1 ? singleFrameFor("504", "7F1078") : singleFrameFor("504", "5092");
+                }
+                if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+                if ("2101".equals(cmd)) return singleFrameFor("504", "6101AA");
+            } else if ("6A0".equals(okCur[0])) {
+                if ("1092".equals(cmd)) return singleFrameFor("514", "7F1012"); // explicit non-pending NRC
+                if ("1003".equals(cmd)) return singleFrameFor("514", "5003");
+                if ("1001".equals(cmd)) return singleFrameFor("514", "5001");
+                if ("21A3".equals(cmd)) return singleFrameFor("514", "61A31122");
+            }
+            return "NO DATA";
+        };
+        EtacsLiveData.Report pendThenOkRep = new EtacsLiveData(
+                pendThenOkMock, pendThenOkMock, null, () -> false, NO_SLEEP, () -> 0L)
+                .run(EtacsLiveData.ScanMode.BODY_STATUS_SNAPSHOT, "2026-12-29 11:12:00 +0000", "ELM327", "");
+        assert pendThenOkRep.modules.get(0).status == EtacsLiveData.ModuleStatus.OK
+                && pendThenOkRep.modules.get(0).pids.size() == 1
+                : "#157 ETACS 7F 10 78 -> 50 92 must succeed";
+        assert pendThenOkRep.modules.get(1).status == EtacsLiveData.ModuleStatus.OK
+                && pendThenOkRep.modules.get(1).detail.contains("UDS")
+                && pendThenOkRep.modules.get(1).pids.size() == 1
+                : "#157 companion 7F 10 12 -> 10 03 -> 50 03 fallback must succeed: " + pendThenOkRep.modules.get(1).detail;
+
+        // 4) EnhancedEngineScan: 1003 -> 5001 mismatch rejected; 1003 -> 7F1078 -> 5003 succeeds
+        Etacs.Exchange engBadEchoMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("2110".equals(cmd)) return singleFrameFor("7E8", "7F217E");
+            if ("1003".equals(cmd)) return singleFrameFor("7E8", "5001"); // wrong session echo!
+            if ("1092".equals(cmd)) return singleFrameFor("7E8", "5081"); // wrong session echo!
+            return "NO DATA";
+        };
+        EnhancedEngineScan.Report engBadEchoRep = new EnhancedEngineScan(
+                engBadEchoMock, engBadEchoMock, null, () -> false, NO_SLEEP, () -> 0L)
+                .run(EnhancedEngineScan.ProbeScope.CURATED_4N13, "2026-12-29 11:13:00 +0000", "ELM327", "");
+        assert !engBadEchoRep.sessionUsed.contains("10 03") && !engBadEchoRep.sessionUsed.contains("10 92")
+                : "#157 mismatched 5001/5081 echo must NOT be accepted as extended session: " + engBadEchoRep.sessionUsed;
+
+        final int[] engPendTries = {0};
+        Etacs.Exchange engPendOkMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1003".equals(cmd)) {
+                engPendTries[0]++;
+                return engPendTries[0] == 1 ? singleFrameFor("7E8", "7F1078") : singleFrameFor("7E8", "5003");
+            }
+            if ("1001".equals(cmd)) return singleFrameFor("7E8", "5001");
+            if ("2110".equals(cmd)) {
+                return engPendTries[0] >= 2 ? singleFrameFor("7E8", "6110ABCD") : singleFrameFor("7E8", "7F217E");
+            }
+            return "NO DATA";
+        };
+        EnhancedEngineScan.Report engPendOkRep = new EnhancedEngineScan(
+                engPendOkMock, engPendOkMock, null, () -> false, NO_SLEEP, () -> 0L)
+                .run(EnhancedEngineScan.ProbeScope.CURATED_4N13, "2026-12-29 11:14:00 +0000", "ELM327", "");
+        assert engPendOkRep.sessionUsed.contains("10 03") && engPendOkRep.respondingCount == 1
+                : "#157 engine 7F 10 78 -> 50 03 must open cleanly and read 2110";
+
+        // 34h (#158). BODY_STATUS_SNAPSHOT emits periodic progress updates during ETACS 254-PID sweep
+        final int[] bodyProgressCount = {0};
+        Etacs.Exchange bodyProgMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+            if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+            return "NO DATA";
+        };
+        new EtacsLiveData(bodyProgMock, bodyProgMock, txt -> bodyProgressCount[0]++, () -> false, NO_SLEEP, () -> 0L)
+                .run(EtacsLiveData.ScanMode.BODY_STATUS_SNAPSHOT, "2026-12-29 11:15:00 +0000", "ELM327", "");
+        assert bodyProgressCount[0] >= 15
+                : "#158 BODY_STATUS_SNAPSHOT must emit periodic progress during ETACS sweep, got " + bodyProgressCount[0];
+
+        // 34i (#159). Rolling ring buffers retain LATEST 150 (Engine) / 200 (ETACS) events while tracking exact totals
+        final int[] engTogglePoll = {0};
+        final boolean[] engToggleStop = {false};
+        Etacs.Exchange engRingMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("211A".equals(cmd)) {
+                int n = engTogglePoll[0]++;
+                if (n >= 205) engToggleStop[0] = true;
+                int val = n & 0xFF; // changes every cycle for 205 transitions!
+                return singleFrameFor("7E8", String.format(Locale.ROOT, "611A%02X%02X", (n >> 8) & 0xFF, val));
+            }
+            return "NO DATA";
+        };
+        EnhancedEngineScan.Report engRingRep = new EnhancedEngineScan(
+                engRingMock, engRingMock, null, () -> engToggleStop[0], NO_SLEEP, () -> engTogglePoll[0] * 100L)
+                .run(EnhancedEngineScan.ProbeScope.LIVE_WATCH, "2026-12-29 11:20:00 +0000", "ELM327", "");
+        assert engRingRep.totalObservedChanges == 205
+                : "#159 expected 205 total engine changes, got " + engRingRep.totalObservedChanges;
+        assert engRingRep.changeLog.size() == EnhancedEngineScan.MAX_CHANGE_LOG
+                : "#159 expected rolling cap of " + EnhancedEngineScan.MAX_CHANGE_LOG + ", got " + engRingRep.changeLog.size();
+        // Last transition is 204 (0xCC) -> 205 (0xCD)
+        assert engRingRep.changeLog.get(engRingRep.changeLog.size() - 1).detail.contains("CC→CD")
+                : "#159 rolling buffer must contain latest transition CC→CD, got "
+                + engRingRep.changeLog.get(engRingRep.changeLog.size() - 1).detail;
+
+        final int[] etacsTogglePoll = {0};
+        final boolean[] etacsToggleStop = {false};
+        Etacs.Exchange etacsRingMock = cmd -> {
+            if (cmd.startsWith("AT")) return "OK";
+            if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+            if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+            if ("2105".equals(cmd)) {
+                int n = etacsTogglePoll[0]++;
+                if (n >= 205) etacsToggleStop[0] = true;
+                // Flip bit 0 on every cycle -> 205 single-bit toggle events!
+                int bit0 = (n & 1);
+                return singleFrameFor("504", String.format(Locale.ROOT, "610500%02X", bit0));
+            }
+            return "NO DATA";
+        };
+        EtacsLiveData.Report etacsRingRep = new EtacsLiveData(
+                etacsRingMock, etacsRingMock, null, () -> etacsToggleStop[0], NO_SLEEP, () -> etacsTogglePoll[0] * 100L)
+                .run(EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29 11:21:00 +0000", "ELM327", "");
+        assert etacsRingRep.totalObservedToggles == 205
+                : "#159 expected 205 total ETACS toggles, got " + etacsRingRep.totalObservedToggles;
+        assert etacsRingRep.toggles.size() == EtacsLiveData.MAX_TOGGLE_EVENTS
+                : "#159 expected rolling cap of " + EtacsLiveData.MAX_TOGGLE_EVENTS + ", got " + etacsRingRep.toggles.size();
+        // Transition #205 is 204(0)->205(1) at timestamp 20600ms (strictly newer than transition #200!)
+        assert etacsRingRep.toggles.get(etacsRingRep.toggles.size() - 1).elapsedMs
+                > etacsRingRep.toggles.get(0).elapsedMs
+                && etacsRingRep.toggles.get(etacsRingRep.toggles.size() - 1).newBit == 1
+                : "#159 ETACS rolling buffer must retain latest toggle #205";
+
+        // 34j (#160, #162). Stopped live report finalization & isolated Trends Markdown cache binding
+        EnhancedEngineScan.Report fakeLiveEng = new EnhancedEngineScan.Report(
+                "2026-12-29 11:25:00 +0000", "ELM327", "", "7E0", "7E8",
+                EnhancedEngineScan.ProbeScope.LIVE_WATCH, "Default", 1, 5, 1, true, false,
+                "Live", Collections.<EnhancedEngineScan.PidReading>emptyList(),
+                Collections.<EnhancedEngineScan.ChangeEvent>emptyList(), 0);
+        EnhancedEngineScan.Report finalizedEng = fakeLiveEng.stopped("Live watch stopped when the screen closed.");
+        assert !finalizedEng.liveActive && finalizedEng.statusNote.contains("screen closed")
+                && finalizedEng.text.contains("screen closed")
+                : "#160 stopped(reason) must clear liveActive and record reason";
+
+        EtacsLiveData.Report fakeLiveEtacs = new EtacsLiveData.Report(
+                "2026-12-29 11:25:00 +0000", "ELM327", "", EtacsLiveData.ScanMode.ETACS_LIVE_WATCH,
+                5, 1, true, false, "Live", Collections.<EtacsLiveData.ModuleBlock>emptyList(),
+                Collections.<EtacsLiveData.ToggleEvent>emptyList(), 0);
+        EtacsLiveData.Report finalizedEtacs = fakeLiveEtacs.stopped("Live watch stopped when the screen closed.");
+        assert !finalizedEtacs.liveActive && finalizedEtacs.statusNote.contains("screen closed")
+                : "#160 ETACS stopped(reason) must clear liveActive and record reason";
+
+        File cacheDir = java.nio.file.Files.createTempDirectory("dc-v150-cache").toFile();
+        try {
+            byte[] trendMd = "# Trip Trends & DPF\n".getBytes(StandardCharsets.UTF_8);
+            byte[] reportMd = "# Single Trip Report\n".getBytes(StandardCharsets.UTF_8);
+            assert RetainedDiagnostics.writePendingMarkdown(cacheDir, reportMd, 12);
+            assert RetainedDiagnostics.writePendingTrendsMarkdown(cacheDir, trendMd, 17);
+            assert Arrays.equals(trendMd, RetainedDiagnostics.readPendingTrendsMarkdown(cacheDir, 17))
+                    : "#162 Trends Markdown must round-trip with request code 17";
+            assert RetainedDiagnostics.readPendingTrendsMarkdown(cacheDir, 12) == null
+                    : "#162 Trends Markdown must reject mismatched request code 12";
+            assert Arrays.equals(reportMd, RetainedDiagnostics.readPendingMarkdown(cacheDir, 12))
+                    : "#162 Generic Markdown cache must stay isolated from Trends cache";
+            RetainedDiagnostics.clearPendingTrendsMarkdown(cacheDir);
+            assert RetainedDiagnostics.readPendingTrendsMarkdown(cacheDir, 17) == null
+                    : "#162 clearPendingTrendsMarkdown must remove cached file";
+        } finally {
+            deleteRec(cacheDir);
+        }
+
+        // 34d, 34e, 34f, 34k, 34l, 34m, 34n, 34o: TripRecorder streaming loader, TripTrends analytics, TripVaultArchive
+        File auditDir = java.nio.file.Files.createTempDirectory("dc-v150-audit").toFile();
+        try {
+            // 34f (#156). TripRecorder.loadSummaryOnly streaming loader: zero Sample allocations, exact integrity & excursions
+            TripRecorder trStream = new TripRecorder(t0, t0, "2026-12-21 08:00:00 +0000", "1.5.0");
+            trStream.setMetadata("ELM327 v1.5", "ETACS 8637A644", "JMBXNGA2WCZ000001", "01 05 0C 0D 3C 5E",
+                    TripRecorder.FuelType.DIESEL, true);
+            for (int i = 0; i < 50; i++) {
+                // Two distinct DPF excursions: i in [5..10] (>=550C), drop to 420C (<500C), i in [30..35] (>=550C)
+                double dpfC = (i >= 5 && i <= 10) ? 605.0 : ((i >= 30 && i <= 35) ? 615.0 : 420.0);
+                long ts = t0 + i * 2000L;
+                trStream.record(ts, ts, "2026-12-21 08:00:00 +0000", Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "72 km/h", "Driving", false),
+                        new VehicleCheck.TelemetryItem("Engine speed", "1900 rpm", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine fuel rate", "4.5 L/h", "Fuel", false),
+                        new VehicleCheck.TelemetryItem("Catalyst / DPF temp", String.format(Locale.ROOT, "%.1f °C", dpfC), "Exhaust", false)
+                ), new TripRecorder.GpsFix(ts, 59.30 + i * 0.0005, 18.06, 20.0, true, 72.0, true, 0f, false, 5f, true, "gps"));
+            }
+            TripRecorder.TripSummary fullBuilt = trStream.buildSummary("Stopped by user", t0 + 100_000L, t0 + 100_000L, "2026-12-21 08:01:40 +0000");
+            File streamFile = TripRecorder.saveToDirectory(auditDir, fullBuilt);
+            assert streamFile != null && streamFile.isFile();
+            TripRecorder.TripSummary loadedFull = TripRecorder.loadFromFile(streamFile);
+            TripRecorder.TripSummary loadedSumOnly = TripRecorder.loadSummaryOnly(streamFile);
+            assert loadedFull != null && loadedSumOnly != null && !loadedSumOnly.truncated;
+            assert loadedFull.samples.size() == 50 && loadedSumOnly.samples.isEmpty()
+                    : "#156 loadSummaryOnly must retain 0 Sample objects in memory";
+            assert loadedSumOnly.totalSamples == 50 && loadedSumOnly.dpfExcursionCount == 2
+                    : "#156 loadSummaryOnly expected 50 samples & 2 DPF excursions, got "
+                    + loadedSumOnly.totalSamples + " / " + loadedSumOnly.dpfExcursionCount;
+            assert Math.abs(loadedSumOnly.pairedFuelLiters - loadedFull.pairedFuelLiters) < 1e-6
+                    && Math.abs(loadedSumOnly.pairedDistanceKm - loadedFull.pairedDistanceKm) < 1e-6
+                    && loadedSumOnly.pairedDistanceKm > 0.0
+                    : "#156/#167 persisted pairedFuelLiters & pairedDistanceKm must match";
+
+            // Truncate a copy (drop #END) -> both loadFromFile and loadSummaryOnly must flag truncated=true
+            File truncFile = new File(auditDir, "trip_truncated_test.dctrip");
+            String origText = new String(java.nio.file.Files.readAllBytes(streamFile.toPath()), StandardCharsets.UTF_8);
+            int endPos = origText.lastIndexOf("#END");
+            java.nio.file.Files.write(truncFile.toPath(), origText.substring(0, endPos).getBytes(StandardCharsets.UTF_8));
+            assert TripRecorder.loadFromFile(truncFile).truncated && TripRecorder.loadSummaryOnly(truncFile).truncated
+                    : "#156 truncated file must be detected identically by loadSummaryOnly";
+
+            // 34o (#169). analyzeDirectory excludes truncated/partial trips by default & discloses excludedPartialCount
+            TripTrends.Report dirRep = TripTrends.analyzeDirectory(auditDir, "", "");
+            assert dirRep.tripCount == 1 && dirRep.excludedPartialCount == 1
+                    : "#169 analyzeDirectory must exclude 1 truncated trip, got trips=" + dirRep.tripCount
+                    + " excl=" + dirRep.excludedPartialCount;
+            assert dirRep.formatMarkdownReport().contains("1 partial/truncated excluded")
+                    && dirRep.formatTextReport().contains("1 partial/truncated trip excluded")
+                    : "#169 Markdown/text must disclose excluded partial trip count";
+            truncFile.delete();
+
+            // 34e (#155) & 34j (#163). Streamed exportZipToFile + damaged local trip recovery
+            File recoverDir = java.nio.file.Files.createTempDirectory("dc-v150-recover").toFile();
+            File streamedZip = new File(auditDir, "streamed_backup.zip");
+            try {
+                TripVaultArchive.ExportResult expRes = TripVaultArchive.exportZipToFile(auditDir, streamedZip);
+                assert expRes.exportedCount == 1 && !expRes.incomplete && streamedZip.isFile() && streamedZip.length() > 100
+                        : "#163 exportZipToFile failed: " + expRes.summary;
+                // Write a corrupted/truncated local copy with the SAME tripId into recoverDir
+                File brokenLocal = new File(recoverDir, streamFile.getName());
+                java.nio.file.Files.write(brokenLocal.toPath(), origText.substring(0, endPos).getBytes(StandardCharsets.UTF_8));
+                assert TripRecorder.loadSummaryOnly(brokenLocal).truncated;
+                // Import valid backup over damaged local copy -> MUST recover and preserve damaged copy as .damaged!
+                TripVaultArchive.ImportResult recImp;
+                try (InputStream zin = new FileInputStream(streamedZip)) {
+                    recImp = TripVaultArchive.importZip(zin, recoverDir);
+                }
+                assert recImp.importedCount == 1 && recImp.recoveredDamagedCount == 1 && recImp.skippedDuplicates == 0
+                        : "#155 damaged local trip must NOT block valid backup restore: " + recImp.summary;
+                File preservedDamaged = new File(recoverDir, streamFile.getName() + ".damaged");
+                assert preservedDamaged.isFile() : "#155 damaged local file must be preserved as .damaged";
+                List<TripRecorder.TripSummary> recoveredTrips = TripTrends.loadDirectorySummaries(recoverDir);
+                assert recoveredTrips.size() == 1 && !recoveredTrips.get(0).truncated
+                        : "#155 restored trip must load cleanly as complete";
+                // Re-importing same backup now deduplicates cleanly (0 imported, 1 duplicate)
+                TripVaultArchive.ImportResult recImp2;
+                try (InputStream zin = new FileInputStream(streamedZip)) {
+                    recImp2 = TripVaultArchive.importZip(zin, recoverDir);
+                }
+                assert recImp2.importedCount == 0 && recImp2.skippedDuplicates == 1 && recImp2.recoveredDamagedCount == 0
+                        : "#155 second import after recovery must deduplicate cleanly: " + recImp2.summary;
+            } finally {
+                deleteRec(recoverDir);
+            }
+
+            // 34d (#154). Vault archive symmetric 500-trip boundary (manifest.txt doesn't consume slot 500)
+            File bigVaultSrc = java.nio.file.Files.createTempDirectory("dc-v150-502-src").toFile();
+            File bigVaultDst = java.nio.file.Files.createTempDirectory("dc-v150-502-dst").toFile();
+            File bigZip = new File(auditDir, "vault_502.zip");
+            try {
+                // Create 502 minimal valid #DCTRIP-3 files
+                for (int i = 0; i < 502; i++) {
+                    String tid = String.format(Locale.ROOT, "TRIP-%04d", i);
+                    String body = "#DCTRIP-3\n"
+                            + "tripId\t" + tid + "\n"
+                            + "appVersion\t1.5.0\n"
+                            + "startedIso\t2026-12-01 08:00:00 +0000\n"
+                            + "endedIso\t2026-12-01 08:05:00 +0000\n"
+                            + "stopReason\tStopped by user\n"
+                            + "profileKey\tETACS 8637A644\n"
+                            + "fuelType\tDIESEL\n"
+                            + "durationMs\t300000\n"
+                            + "distanceKm\t5.000\n"
+                            + "totalSamples\t0\n"
+                            + "retainedSamples\t0\n"
+                            + "#CHANNELS\n"
+                            + "#ALERTS\n"
+                            + "#SAMPLES\n"
+                            + "#END\t0\n";
+                    java.nio.file.Files.write(new File(bigVaultSrc, String.format(Locale.ROOT, "trip_%04d.dctrip", i)).toPath(),
+                            body.getBytes(StandardCharsets.UTF_8));
+                }
+                TripVaultArchive.ExportResult exp502 = TripVaultArchive.exportZipToFile(bigVaultSrc, bigZip);
+                assert exp502.exportedCount == TripVaultArchive.MAX_ENTRIES
+                        && exp502.skippedExcessCount == 2 && exp502.incomplete
+                        : "#154 502 trips must export 500 and report 2 skipped/incomplete: " + exp502.summary;
+                // Importing the 500-trip ZIP (which has 501 ZIP entries including manifest.txt!) MUST restore all 500!
+                TripVaultArchive.ImportResult imp500;
+                try (InputStream zin = new FileInputStream(bigZip)) {
+                    imp500 = TripVaultArchive.importZip(zin, bigVaultDst);
+                }
+                assert imp500.importedCount == TripVaultArchive.MAX_ENTRIES && imp500.rejectedInvalid == 0 && !imp500.incomplete
+                        : "#154 500-trip archive + manifest.txt must restore all 500 trips cleanly: " + imp500.summary;
+
+                // Handcrafted archive with 501 .dctrip entries + manifest.txt -> must cap at 500 and flag incomplete=true!
+                File zip501 = new File(auditDir, "vault_501_raw.zip");
+                try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new FileOutputStream(zip501))) {
+                    zos.putNextEntry(new java.util.zip.ZipEntry("manifest.txt"));
+                    zos.write("manifest\n".getBytes(StandardCharsets.UTF_8));
+                    zos.closeEntry();
+                    for (int i = 0; i < 501; i++) {
+                        String body = "#DCTRIP-3\ntripId\tRAW-" + i + "\nappVersion\t1.5.0\n"
+                                + "startedIso\t2026-12-01 08:00:00 +0000\nendedIso\t2026-12-01 08:05:00 +0000\n"
+                                + "totalSamples\t0\nretainedSamples\t0\n#CHANNELS\n#ALERTS\n#SAMPLES\n#END\t0\n";
+                        zos.putNextEntry(new java.util.zip.ZipEntry(String.format(Locale.ROOT, "raw_%04d.dctrip", i)));
+                        zos.write(body.getBytes(StandardCharsets.UTF_8));
+                        zos.closeEntry();
+                    }
+                }
+                File rawDst = java.nio.file.Files.createTempDirectory("dc-v150-501-dst").toFile();
+                try (InputStream zin = new FileInputStream(zip501)) {
+                    TripVaultArchive.ImportResult imp501 = TripVaultArchive.importZip(zin, rawDst);
+                    assert imp501.importedCount == 500 && imp501.incomplete && imp501.rejectedInvalid >= 1
+                            : "#154 501-trip archive must cap at 500 and report incomplete: " + imp501.summary;
+                } finally {
+                    deleteRec(rawDst);
+                }
+            } finally {
+                deleteRec(bigVaultSrc);
+                deleteRec(bigVaultDst);
+            }
+
+            // 34k (#165). Fuel-type DPF isolation + excursion count (petrol excluded, unknown separated)
+            TripRecorder.TripSummary petrolHot = makeSyntheticTrendTripEx(
+                    "P1", "2026-12-01 08:00:00 +0000", "2026-12-01 09:00:00 +0000",
+                    "Petrol Car", "", TripRecorder.FuelType.PETROL,
+                    50.0, 3_600_000L, 7.0, 3.5, 3.5, 50.0, 620.0, 2, false);
+            TripRecorder.TripSummary unknownHot = makeSyntheticTrendTripEx(
+                    "U1", "2026-12-02 08:00:00 +0000", "2026-12-02 09:00:00 +0000",
+                    "Unknown Car", "", TripRecorder.FuelType.UNKNOWN,
+                    60.0, 3_600_000L, 6.5, 3.9, 3.9, 60.0, 595.0, 1, false);
+            TripRecorder.TripSummary dieselTwoExc = makeSyntheticTrendTripEx(
+                    "D1", "2026-12-03 08:00:00 +0000", "2026-12-03 09:00:00 +0000",
+                    "ETACS 8637A644", "", TripRecorder.FuelType.DIESEL,
+                    80.0, 3_600_000L, 5.5, 4.4, 4.4, 80.0, 610.0, 2, false);
+            TripTrends.Report fuelIsoRep = TripTrends.analyze(Arrays.asList(petrolHot, unknownHot, dieselTwoExc), "", "");
+            assert fuelIsoRep.dpfTripsMonitored == 1 && fuelIsoRep.dpfRegenCount == 1
+                    && fuelIsoRep.dpfExcursionTotal == 2 && fuelIsoRep.unknownFuelDpfCandidates == 1
+                    : "#165 petrol must be excluded & unknown separated from diesel DPF stats: mon="
+                    + fuelIsoRep.dpfTripsMonitored + " reg=" + fuelIsoRep.dpfRegenCount
+                    + " exc=" + fuelIsoRep.dpfExcursionTotal + " unk=" + fuelIsoRep.unknownFuelDpfCandidates;
+
+            // 34l (#166). Multi-vehicle DPF ambiguity + tag-filtered pre-tag chronology + endedIso
+            TripRecorder.TripSummary vA1 = makeSyntheticTrendTripEx(
+                    "VA1", "2026-12-01 08:00:00 +0000", "2026-12-01 09:15:00 +0000",
+                    "ETACS A", "commute", TripRecorder.FuelType.DIESEL,
+                    100.0, 4_500_000L, 6.0, 6.0, 6.0, 100.0, 610.0, 1, false);
+            TripRecorder.TripSummary vB1 = makeSyntheticTrendTripEx(
+                    "VB1", "2026-12-02 08:00:00 +0000", "2026-12-02 08:20:00 +0000",
+                    "ETACS B", "", TripRecorder.FuelType.DIESEL,
+                    10.0, 1_200_000L, 5.0, 0.5, 0.5, 10.0, 320.0, 0, false);
+            TripRecorder.TripSummary vA2 = makeSyntheticTrendTripEx(
+                    "VA2", "2026-12-03 08:00:00 +0000", "2026-12-03 09:30:00 +0000",
+                    "ETACS A", "", TripRecorder.FuelType.DIESEL, // untagged intermediate trip!
+                    150.0, 5_400_000L, 5.5, 8.25, 8.25, 150.0, 330.0, 0, false);
+            TripRecorder.TripSummary vA3 = makeSyntheticTrendTripEx(
+                    "VA3", "2026-12-04 08:00:00 +0000", "2026-12-04 09:45:00 +0000",
+                    "ETACS A", "commute", TripRecorder.FuelType.DIESEL,
+                    100.0, 6_300_000L, 5.8, 5.8, 5.8, 100.0, 625.0, 1, false);
+            TripRecorder.TripSummary vA4 = makeSyntheticTrendTripEx(
+                    "VA4", "2026-12-05 08:00:00 +0000", "2026-12-05 08:40:00 +0000",
+                    "ETACS A", "", TripRecorder.FuelType.DIESEL,
+                    50.0, 2_400_000L, 5.2, 2.6, 2.6, 50.0, 310.0, 0, false);
+
+            // All-vehicle view mixes ETACS A & ETACS B -> dpfIntervalsAmbiguous=true, intervals omitted (0.0)
+            TripTrends.Report multiVehRep = TripTrends.analyze(Arrays.asList(vA1, vB1, vA2, vA3, vA4), "", "");
+            assert multiVehRep.dpfIntervalsAmbiguous && multiVehRep.avgKmBetweenRegens == 0.0
+                    && multiVehRep.kmSinceLastRegen == 0.0
+                    : "#166 multi-vehicle unfiltered view must flag dpfIntervalsAmbiguous and omit blended km";
+
+            // Vehicle A + tagFilter="commute": tripCount=2, YET DPF intervals use Vehicle A's full chronology!
+            // Between VA1 and VA3: VA2 (150 km) + VA3 (100 km) = 250.0 km; since VA3: VA4 = 50.0 km; lastRegenIso = VA3.endedIso!
+            TripTrends.Report vehATagRep = TripTrends.analyze(Arrays.asList(vA1, vB1, vA2, vA3, vA4), "ETACS A", "commute");
+            assert vehATagRep.tripCount == 2 && !vehATagRep.dpfIntervalsAmbiguous
+                    && Math.abs(vehATagRep.avgKmBetweenRegens - 250.0) < 0.01
+                    && Math.abs(vehATagRep.kmSinceLastRegen - 50.0) < 0.01
+                    && "2026-12-04 09:45:00 +0000".equals(vehATagRep.lastRegenIso)
+                    : "#166 tag-filtered view must compute intervals from full vehicle chronology & use endedIso: avg="
+                    + vehATagRep.avgKmBetweenRegens + " since=" + vehATagRep.kmSinceLastRegen + " last=" + vehATagRep.lastRegenIso;
+
+            // 34m (#167). Distance-weighted fuel aggregation uses persisted pairedFuelLiters & pairedDistanceKm
+            TripRecorder.TripSummary f1 = makeSyntheticTrendTripEx(
+                    "F1", "2026-12-01 08:00:00 +0000", "2026-12-01 08:10:00 +0000",
+                    "ETACS 8637A644", "", TripRecorder.FuelType.DIESEL,
+                    2.0, 600_000L, 5.0, 0.05, 0.05, 1.0, 300.0, 0, false); // 1 km paired @ 5 L/100
+            TripRecorder.TripSummary f2 = makeSyntheticTrendTripEx(
+                    "F2", "2026-12-02 08:00:00 +0000", "2026-12-02 08:10:00 +0000",
+                    "ETACS 8637A644", "", TripRecorder.FuelType.DIESEL,
+                    2.0, 600_000L, 10.0, 0.20, 0.20, 2.0, 300.0, 0, false); // 2 km paired @ 10 L/100
+            TripTrends.Report fuelExactRep = TripTrends.analyze(Arrays.asList(f1, f2), "", "");
+            assert !fuelExactRep.fuelAggregateEstimated
+                    && Math.abs(fuelExactRep.overallFuelL100Km - (0.25 / 3.0 * 100.0)) < 0.02
+                    : "#167 expected exact paired weighted avg 8.33 L/100km (not 7.50), got " + fuelExactRep.overallFuelL100Km;
+
+            // Legacy trip with partial paired coverage (60%) and no persisted paired totals sets fuelAggregateEstimated=true
+            TripRecorder.TripSummary fLegacy = new TripRecorder.TripSummary(
+                    "FL1", "1.4.1", "2026-12-03 08:00:00 +0000", "2026-12-03 08:10:00 +0000", "Stopped by user",
+                    "ELM327 v1.5", "ETACS 8637A644", "JMBXNGA2WCZ000001", "", "", "", TripRecorder.FuelType.DIESEL,
+                    600_000L, 600_000L, 0L, 2, 0, 1.0,
+                    20.0, 20.0, 20.0, "GPS", 60.0, 60.0, 110.0, 110.0,
+                    false, 0.0, false, 0.0, 0.0, 0.0, 0.0,
+                    1.2, 6.0, "ECU Fuel Rate (01 5E)", 60, 60, 100,
+                    new long[]{0L, 0L, 600_000L, 0L}, new long[]{0L, 600_000L, 0L, 0L},
+                    Collections.<String, TripRecorder.ChannelStats>emptyMap(), Collections.<TripRecorder.AlertEvent>emptyList(), 0,
+                    Collections.<TripRecorder.Sample>emptyList(), "", false, false, "", "",
+                    0.0, 0.0, 0);
+            TripTrends.Report fuelLegacyRep = TripTrends.analyze(Collections.singletonList(fLegacy), "", "");
+            assert fuelLegacyRep.fuelAggregateEstimated
+                    : "#167 legacy partial-coverage trip without paired totals must set fuelAggregateEstimated=true";
+
+            // 34n (#168). Timezone & DST fall-back chronological sorting (UTC epoch millis, not lexicographic)
+            long dstBefore = TripRecorder.parseIsoEpochMs("2025-11-02 01:55:00 -0400"); // 05:55 UTC
+            long dstAfter = TripRecorder.parseIsoEpochMs("2025-11-02 01:05:00 -0500");  // 06:05 UTC
+            assert dstBefore > 0 && dstAfter > dstBefore && (dstAfter - dstBefore) == 600_000L
+                    : "#168 DST fall-back epoch diff must be +600s, got " + (dstAfter - dstBefore);
+            TripRecorder.TripSummary dst1 = makeSyntheticTrendTripEx(
+                    "DST1", "2025-11-02 01:55:00 -0400", "2025-11-02 01:59:00 -0400",
+                    "ETACS 8637A644", "", TripRecorder.FuelType.DIESEL,
+                    10.0, 240_000L, 5.0, 0.5, 0.5, 10.0, 300.0, 0, false);
+            TripRecorder.TripSummary dst2 = makeSyntheticTrendTripEx(
+                    "DST2", "2025-11-02 01:05:00 -0500", "2025-11-02 01:15:00 -0500",
+                    "ETACS 8637A644", "", TripRecorder.FuelType.DIESEL,
+                    12.0, 600_000L, 8.0, 0.96, 0.96, 12.0, 300.0, 0, false);
+            // Pass out of order -> must sort DST1 (5.0 L/100) BEFORE DST2 (8.0 L/100)
+            TripTrends.Report dstRep = TripTrends.analyze(Arrays.asList(dst2, dst1), "", "");
+            assert dstRep.fuelSeries.length == 2
+                    && Math.abs(dstRep.fuelSeries[0] - 5.0) < 0.01
+                    && Math.abs(dstRep.fuelSeries[1] - 8.0) < 0.01
+                    : "#168 DST fall-back trips must sort chronologically in UTC (5.0 then 8.0), got "
+                    + Arrays.toString(dstRep.fuelSeries);
+        } finally {
+            deleteRec(auditDir);
+        }
+    }
+
+    private static TripRecorder.TripSummary makeSyntheticTrendTripEx(
+            String tripId, String startedIso, String endedIso, String profileKey, String tags,
+            TripRecorder.FuelType fuelType, double distKm, long durMs,
+            double avgFuelL100, double estFuelL, double pairedFuelL, double pairedDistKm,
+            double peakDpfC, int dpfExcursionCount, boolean truncated) {
+        Map<String, TripRecorder.ChannelStats> ch = new LinkedHashMap<>();
+        TripRecorder.ChannelStats dpf = new TripRecorder.ChannelStats("Catalyst / DPF temp", "°C");
+        dpf.record(240.0, 0L, null);
+        dpf.record(peakDpfC, durMs / 2, null);
+        ch.put("Catalyst / DPF temp", dpf);
+        return new TripRecorder.TripSummary(
+                tripId, "1.5.0", startedIso, endedIso, "Stopped by user",
+                "ELM327 v1.5", profileKey, "JMBXNGA2WCZ000001", "", "", "", fuelType,
+                durMs, durMs, 0L, 2, 0, 1.0,
+                distKm, distKm, distKm, "GPS", 60.0, 60.0, 110.0, 110.0,
+                false, 0.0, false, 0.0, 0.0, 0.0, 0.0,
+                estFuelL, avgFuelL100, "ECU Fuel Rate (01 5E)", 100, 100, 100,
+                new long[]{0L, 0L, durMs, 0L}, new long[]{0L, durMs, 0L, 0L},
+                ch, Collections.<TripRecorder.AlertEvent>emptyList(), 0,
+                Collections.<TripRecorder.Sample>emptyList(), "", false, truncated, "", tags,
+                pairedFuelL, pairedDistKm, dpfExcursionCount);
     }
 
     private static String singleFrameFor(String rxId, String payload) {
