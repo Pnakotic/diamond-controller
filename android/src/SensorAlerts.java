@@ -44,6 +44,30 @@ final class SensorAlerts {
         }
     }
 
+    static final int MAP_1BYTE_MAX_KPA = 255;
+    static final int BOOST_WARN_KPA = 175;
+    static final int BOOST_CRIT_KPA = 195;
+
+    /**
+     * Reports when 1-byte OBD-II PID 01 0B (MAP 0..255 kPa) cannot reach the boost warning or
+     * critical thresholds at the given barometric pressure (#140). Returns "" when both are reachable.
+     */
+    static String boostRangeLimitationNote(int baroKpa) {
+        int clampedBaro = Math.max(0, Math.min(MAP_1BYTE_MAX_KPA, baroKpa));
+        int maxGauge = MAP_1BYTE_MAX_KPA - clampedBaro;
+        if (maxGauge < BOOST_WARN_KPA) {
+            return String.format(Locale.ROOT,
+                    "1-byte OBD MAP (01 0B) max +%d kPa at %d kPa baro — +%d/+%d kPa overboost alerts unreachable",
+                    maxGauge, clampedBaro, BOOST_WARN_KPA, BOOST_CRIT_KPA);
+        }
+        if (maxGauge < BOOST_CRIT_KPA) {
+            return String.format(Locale.ROOT,
+                    "1-byte OBD MAP (01 0B) max +%d kPa at %d kPa baro — +%d kPa critical overboost alert unreachable",
+                    maxGauge, clampedBaro, BOOST_CRIT_KPA);
+        }
+        return "";
+    }
+
     static Alert evaluate(String label, String value) {
         if (label == null || value == null) return Alert.NONE;
         double num = parseLeadingNumber(value);
@@ -63,8 +87,14 @@ final class SensorAlerts {
             return Alert.NONE;
         }
         if (lower.contains("boost")) {
-            if (num >= 180.0) return new Alert(Level.CRITICAL, "Overboost (>=+180 kPa)");
-            if (num >= 155.0) return new Alert(Level.WARN, "High boost (>=+155 kPa)");
+            if (num >= BOOST_CRIT_KPA) return new Alert(Level.CRITICAL, "Overboost (>=+195 kPa)");
+            if (num >= BOOST_WARN_KPA) return new Alert(Level.WARN, "High boost (>=+175 kPa)");
+            if (value.contains("MAP 255 kPa ceiling") || value.contains("saturated")) {
+                return new Alert(Level.INFO,
+                        String.format(Locale.ROOT,
+                                "1-byte OBD MAP saturated at 255 kPa ceiling (actual boost >=+%d kPa; overboost limit unmeasurable)",
+                                Math.round(num)));
+            }
             return Alert.NONE;
         }
         if (lower.contains("egr error")) {

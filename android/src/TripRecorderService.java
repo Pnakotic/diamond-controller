@@ -107,6 +107,18 @@ public final class TripRecorderService extends Service {
         if (ACTION_STOP.equals(action)) {
             TripSessionHost.shared().requestStop();
             stopLocationUpdatesMain();
+            if (TripSessionHost.shared().isRunning()) {
+                // Keep foreground service alive until TripSessionHost finishes saving to Trip Vault (#127).
+                ensureChannel();
+                Notification savingNotif = buildNotification("Stopping & saving trip to Trip Vault…");
+                if (!foregroundStarted) {
+                    startForegroundConnectedOnly(savingNotif);
+                } else {
+                    notifyNowMain(savingNotif);
+                }
+                TripSessionHost.shared().attachService(bridge);
+                return START_NOT_STICKY;
+            }
             if (foregroundStarted) {
                 stopForegroundCompat();
                 foregroundStarted = false;
@@ -132,10 +144,14 @@ public final class TripRecorderService extends Service {
                 : "Starting OBD-only trip recording (GPS disabled or unavailable)…");
         boolean locationFgsActive = startForegroundWithFallback(notif, canUseLocation);
         if (!foregroundStarted) {
-            // Foreground promotion failed completely; stop service cleanly while in-app host continues OBD recording.
+            // Foreground promotion failed completely; warn UI honestly while in-app host continues OBD recording (#127).
+            TripSessionHost.shared().setForegroundState(TripSessionHost.ForegroundState.UNAVAILABLE);
             stopSelf();
             return START_NOT_STICKY;
         }
+        TripSessionHost.shared().setForegroundState(locationFgsActive
+                ? TripSessionHost.ForegroundState.ACTIVE_WITH_GPS
+                : TripSessionHost.ForegroundState.ACTIVE_OBD_ONLY);
         if (locationFgsActive) {
             startLocationUpdatesMain();
         }
@@ -146,6 +162,9 @@ public final class TripRecorderService extends Service {
     @Override public void onDestroy() {
         destroyed = true;
         mainHandler.removeCallbacksAndMessages(null);
+        if (TripSessionHost.shared().isRunning()) {
+            TripSessionHost.shared().setForegroundState(TripSessionHost.ForegroundState.UNAVAILABLE);
+        }
         TripSessionHost.shared().detachService(bridge);
         stopLocationUpdatesMain();
         if (foregroundStarted) {
@@ -155,16 +174,21 @@ public final class TripRecorderService extends Service {
         super.onDestroy();
     }
 
-    private void handleNotificationUpdateMain(String line) {
-        if (destroyed || !foregroundStarted) return;
-        long now = System.currentTimeMillis();
-        if (now - lastNotifMs < 1500L) return;
-        lastNotifMs = now;
+    private void notifyNowMain(Notification notif) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
-            try { nm.notify(NOTIF_ID, buildNotification(line)); }
+            try { nm.notify(NOTIF_ID, notif); }
             catch (RuntimeException ignored) {}
         }
+    }
+
+    private void handleNotificationUpdateMain(String line) {
+        if (destroyed || !foregroundStarted) return;
+        boolean urgent = line != null && (line.startsWith("Saving") || line.startsWith("Stopping"));
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (!urgent && lastNotifMs > 0L && (now - lastNotifMs) < 1500L) return;
+        lastNotifMs = now;
+        notifyNowMain(buildNotification(line));
     }
 
     private void handleTripEndedMain() {

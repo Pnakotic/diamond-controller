@@ -2301,7 +2301,9 @@ public final class VehicleTest {
         assert SensorAlerts.evaluate("Adapter voltage", "12.6V").level == SensorAlerts.Level.OK;
         assert SensorAlerts.evaluate("Coolant", "109 °C").level == SensorAlerts.Level.CRITICAL;
         assert SensorAlerts.evaluate("Coolant", "88 °C").level == SensorAlerts.Level.OK;
-        assert SensorAlerts.evaluate("Boost (gauge)", "+185 kPa (+1.85 bar)").level == SensorAlerts.Level.CRITICAL;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+155 kPa (+1.55 bar)").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+180 kPa (+1.80 bar)").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+200 kPa (+2.00 bar)").level == SensorAlerts.Level.CRITICAL;
         assert SensorAlerts.evaluate("EGR error", "-35.0%").level == SensorAlerts.Level.WARN;
         assert SensorAlerts.evaluate("Catalyst / DPF temp", "620.0 °C").level == SensorAlerts.Level.INFO;
         assert SensorAlerts.evaluate("Catalyst / DPF temp", "780.0 °C").level == SensorAlerts.Level.CRITICAL;
@@ -2316,12 +2318,12 @@ public final class VehicleTest {
         dieselLog.record(new VehicleCheck.TelemetryFrame(2, "2026-12-28 12:10:01 +0000", true, true, false,
                 Arrays.asList(
                         new VehicleCheck.TelemetryItem("Coolant", "104 °C", "Engine", true),
-                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+160 kPa (+1.60 bar)", "Air & Turbo", true),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+180 kPa (+1.80 bar)", "Air & Turbo", true),
                         new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "630.0 °C", "Fuel & Emissions", false))), 2000L);
         dieselLog.record(new VehicleCheck.TelemetryFrame(3, "2026-12-28 12:10:02 +0000", true, true, false,
                 Arrays.asList(
                         new VehicleCheck.TelemetryItem("Coolant", "94 °C", "Engine", false),
-                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+130 kPa (+1.30 bar)", "Air & Turbo", false),
+                        new VehicleCheck.TelemetryItem("Boost (gauge)", "+110 kPa (+1.10 bar)", "Air & Turbo", false),
                         new VehicleCheck.TelemetryItem("Catalyst / DPF temp", "620.0 °C", "Fuel & Emissions", false))), 3000L);
         assert dieselLog.durationMs() == 2000L && Math.abs(dieselLog.sampleRateHz() - 1.0) < 0.01;
         assert Math.abs(dieselLog.peakFor("Coolant").avg() - 96.0) < 0.01;
@@ -3103,7 +3105,7 @@ public final class VehicleTest {
         }
 
         // 28h. #93: Shared APP_VERSION constant matches InspectionReport output
-        assert InspectionReport.APP_VERSION.equals("1.4.0")
+        assert InspectionReport.APP_VERSION.equals("1.4.1")
                 && inspRep.appVersion.equals(InspectionReport.APP_VERSION);
 
         // 28i. #94: PDF and Markdown never label missing sensors or active warnings (11.9V, MIL ON) as OK
@@ -3353,7 +3355,7 @@ public final class VehicleTest {
             File savedTripFile = TripRecorder.saveToDirectory(tmpTrips, tripSum);
             assert savedTripFile != null && savedTripFile.isFile() && savedTripFile.getName().endsWith(".dctrip");
             String rawDctrip = new String(java.nio.file.Files.readAllBytes(savedTripFile.toPath()), StandardCharsets.UTF_8);
-            assert rawDctrip.startsWith("#DCTRIP-2\n") && !rawDctrip.contains("JMBXNGA2WCZ999888") : "Raw VIN leaked into .dctrip";
+            assert rawDctrip.startsWith("#DCTRIP-3\n") && !rawDctrip.contains("JMBXNGA2WCZ999888") : "Raw VIN leaked into .dctrip";
 
             List<TripRecorder.SavedTripEntry> vaultList = TripRecorder.listSaved(tmpTrips);
             assert vaultList.size() == 1 && vaultList.get(0).totalSamples == 13 && vaultList.get(0).gpsFixCount == 12;
@@ -3391,12 +3393,12 @@ public final class VehicleTest {
                 + "7E804410C0000>7E803410D00>7E803410B64>"
                 // Cycle 3 (driving again, pollSlow=false): fast(0C=2000rpm, 0D=50km/h, 0B=160kPa)
                 + "7E804410C1F40>7E803410D32>7E803410BA0>"
-                // Cycle 4 (ignition turned OFF -> t=6s polls ATRV first, then silent cycle 1, firstSilentMs=t0+6s): NO DATA x3
-                + "12.4V>NO DATA>NO DATA>NO DATA>"
-                // Cycle 5 (silent cycle 2 at t0+11.5s, 5.5s silent): CAN ERROR / NO DATA x3
-                + "CAN ERROR>NO DATA>NO DATA>"
-                // Cycle 6 (silent cycle 3 at t0+17s, 11s silent >= 10s -> AUTO-STOP!): NO DATA x3
-                + "NO DATA>NO DATA>NO DATA>"
+                // Cycle 4 (ignition turned OFF -> t=6s polls ATRV first, then silent cycle 1: fast x3 + slow probe x1):
+                + "12.4V>NO DATA>NO DATA>NO DATA>NO DATA>"
+                // Cycle 5 (silent cycle 2 at t0+11.5s, 5.5s silent: fast x3 + slow probe x1):
+                + "CAN ERROR>NO DATA>NO DATA>NO DATA>"
+                // Cycle 6 (silent cycle 3 at t0+17s, 11s silent >= 10s -> AUTO-STOP!: fast x3 + slow probe x1):
+                + "NO DATA>NO DATA>NO DATA>NO DATA>"
                 + "OK>"; // final ATD
         List<TripRecorder.LiveState> tripLiveStates = new ArrayList<>();
         VehicleCheck tripCheck = new VehicleCheck(
@@ -3554,7 +3556,9 @@ public final class VehicleTest {
                 && !tripGpx.contains("JMBXNGA2WCZ999888") : tripGpx;
 
         runV140AuditTests(t0, boostInit, dropStream, tripSum, tripPdfText, tripHtml);
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), and v1.4.0 Continuous Trip Recorder + audit (#97-#122) checks passed");
+        runV141CalibrationAndMapTests(t0, tripSum);
+        runV141AuditTests(t0);
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), and v1.4.1 calibrations, map & audit (#125-#150) checks passed");
     }
 
     // ========================================================================================================
@@ -4300,6 +4304,1115 @@ public final class VehicleTest {
             if (rem != null) for (File rf : rem) rf.delete();
             dir111.delete();
         }
+    }
+
+    // ========================================================================================================
+    // 31. v1.4.1 Real-World 4N13 Calibrations & Background Road Map Suite
+    // ========================================================================================================
+    private static void runV141CalibrationAndMapTests(long t0, TripRecorder.TripSummary tripSum) {
+        // 31a. 4N13 boost thresholds: stock +155 kPa is OK, +175 kPa is WARN, +195 kPa is CRITICAL
+        assert SensorAlerts.evaluate("Boost (gauge)", "+155 kPa (+1.55 bar)").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+174 kPa (+1.74 bar)").level == SensorAlerts.Level.OK;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+175 kPa (+1.75 bar)").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+194 kPa (+1.94 bar)").level == SensorAlerts.Level.WARN;
+        assert SensorAlerts.evaluate("Boost (gauge)", "+195 kPa (+1.95 bar)").level == SensorAlerts.Level.CRITICAL;
+
+        // 31b. Closed-EGR (<10%) transition spikes & 1-2 sample spikes suppressed; sustained (>=3) fires & respects 30s cooldown even when flickering
+        {
+            TripRecorder egrRec = new TripRecorder(t0, "2026-12-28 17:48:08 +0100", InspectionReport.APP_VERSION);
+            // 10 samples of Commanded EGR 0.4%..3.5% with EGR error -100% / +99.2% (exact real-world ASX transition spikes) -> MUST emit 0 alerts!
+            for (int i = 0; i < 10; i++) {
+                egrRec.record(t0 + i * 1000L, "t" + i, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", (i % 2 == 0 ? "0.8%" : "3.5%"), "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", (i % 2 == 0 ? "-100.0%" : "99.2%"), "Fuel & Emissions", true)), null);
+            }
+            // 2 consecutive samples with Commanded EGR = 25% & EGR error = -45% followed by OK -> debounced, still 0 alerts!
+            egrRec.record(t0 + 11_000L, "t11", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "-45.0%", "Fuel & Emissions", true)), null);
+            egrRec.record(t0 + 12_000L, "t12", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "-45.0%", "Fuel & Emissions", true)), null);
+            egrRec.record(t0 + 13_000L, "t13", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "2.0%", "Fuel & Emissions", false)), null);
+            assert egrRec.buildSummary("mid", t0 + 13_000L, "mid").alertEvents.isEmpty()
+                    : "Closed-EGR or <3-sample transient spikes must emit 0 alerts";
+
+            // 3 consecutive samples with Commanded EGR = 25% & EGR error = -50% (t=14..16s) -> fires 1st alert at t=16s!
+            for (int s = 14; s <= 16; s++) {
+                egrRec.record(t0 + s * 1000L, "t" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", "-50.0%", "Fuel & Emissions", true)), null);
+            }
+            // Dip to OK at t=17s, then another 3-sample burst at t=18..20s (only 4s after first alert!) -> MUST NOT bypass 30s cooldown!
+            egrRec.record(t0 + 17_000L, "t17", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "0.0%", "Fuel & Emissions", false)), null);
+            for (int s = 18; s <= 20; s++) {
+                egrRec.record(t0 + s * 1000L, "t" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", "-50.0%", "Fuel & Emissions", true)), null);
+            }
+            // After 30s cooldown (t=47..49s), sustained burst fires 2nd alert!
+            egrRec.record(t0 + 46_000L, "t46", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                    new VehicleCheck.TelemetryItem("EGR error", "0.0%", "Fuel & Emissions", false)), null);
+            for (int s = 47; s <= 49; s++) {
+                egrRec.record(t0 + s * 1000L, "t" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", "-50.0%", "Fuel & Emissions", true)), null);
+            }
+            TripRecorder.TripSummary egrSum = egrRec.buildSummary("Done", t0 + 49_000L, "end");
+            assert egrSum.alertEvents.size() == 2 : "Expected 2 deduplicated EGR alerts (cooldown respected across flicker), got " + egrSum.alertEvents.size();
+        }
+
+        // 31c. Load- & overrun-aware diesel MAF fuel model + integer unitless channel formatting (Warm-ups = 255, not 255.0)
+        {
+            TripRecorder fuelRec = new TripRecorder(t0, "2026-12-28 17:48:08 +0100", InspectionReport.APP_VERSION);
+            fuelRec.setMetadata("ELM327", "ASX", "", "04 0D 10 30 49", TripRecorder.FuelType.DIESEL, true);
+            // Anchor at t=0
+            fuelRec.record(t0, "t0", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine load", "20.0%", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Pedal position D", "18.0%", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Air mass flow", "28.00 g/s", "Air & Turbo", false),
+                    new VehicleCheck.TelemetryItem("Warm-ups", "255", "Status", false)), null);
+            // 30s of overrun/coasting decel (Pedal D = 0%, Load = 0%, Speed = 60 km/h, MAF = 20 g/s) -> MUST integrate 0.00 L!
+            for (int i = 1; i <= 6; i++) {
+                fuelRec.record(t0 + i * 5000L, "ov" + i, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine load", "0.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Pedal position D", "0.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Air mass flow", "20.00 g/s", "Air & Turbo", false),
+                        new VehicleCheck.TelemetryItem("Warm-ups", "255", "Status", false)), null);
+            }
+            TripRecorder.TripSummary ovSum = fuelRec.buildSummary("ov", t0 + 30_000L, "ov");
+            assert ovSum.estimatedFuelLiters == 0.0 : "Overrun decel should integrate 0.0 L, got " + ovSum.estimatedFuelLiters;
+            assert ovSum.channels.get("Warm-ups").formatVal(255.0).equals("255") : ovSum.channels.get("Warm-ups").formatVal(255.0);
+
+            // Next 60s of steady 60 km/h light cruise (Load = 20%, Pedal = 18%, MAF = 28 g/s -> AFR = 58 - 11 = 47:1 -> 0.0428 L for 1.0 km => ~4.3 L/100km)
+            for (int i = 7; i <= 18; i++) {
+                fuelRec.record(t0 + i * 5000L, "cr" + i, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine load", "20.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Pedal position D", "18.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Air mass flow", "28.00 g/s", "Air & Turbo", false)), null);
+            }
+            TripRecorder.TripSummary crSum = fuelRec.buildSummary("Done", t0 + 90_000L, "end");
+            assert crSum.fuelSource.contains("load-adjusted AFR")
+                    && crSum.estimatedFuelLiters > 0.038 && crSum.estimatedFuelLiters < 0.050
+                    : "Load-adjusted diesel fuel wrong: " + crSum.fuelSource + " L=" + crSum.estimatedFuelLiters;
+        }
+
+        // 31d. MapProjection Web Mercator math & PdfReportWriter JPEG XObject background map embedding + exact xref validation
+        {
+            // Real Umea route bounding box from on-car test drive
+            MapProjection.Viewport vp = MapProjection.Viewport.fit(63.832, 63.848, 20.304, 20.330, 1022.0, 372.0, 32.0, 24);
+            assert vp.zoom >= 11 && vp.zoom <= 16 && vp.tileCount() > 0 && vp.tileCount() <= 24
+                    : "Bad viewport zoom=" + vp.zoom + " tiles=" + vp.tileCount();
+            double xMin = vp.projectX(20.304), xMax = vp.projectX(20.330);
+            double yTop = vp.projectY(63.848), yBot = vp.projectY(63.832);
+            assert xMin >= 20.0 && xMax <= 1002.0 && xMax > xMin : "X out of bounds: " + xMin + ".." + xMax;
+            assert yTop >= 20.0 && yBot <= 352.0 && yBot > yTop : "Y out of bounds: " + yTop + ".." + yBot;
+            assert MapProjection.wrapTileX(-1, 4) == 15 && MapProjection.wrapTileX(16, 4) == 0;
+            assert vp.metersPerPx() > 0.5 && vp.metersPerPx() < 50.0;
+
+            // Embed a synthetic valid JPEG stub into TripReport.pdfBytes(tripSum, bgMap) using tripSum's Stockholm bounds and verify PDF 1.4 structure & xref offsets!
+            MapProjection.Viewport vpTrip = MapProjection.Viewport.fit(59.329, 59.354, 18.068, 18.095, 1022.0, 372.0, 32.0, 24);
+            byte[] fakeJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10,
+                    'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, (byte) 0xFF, (byte) 0xD9};
+            PdfReportWriter.MapBackgroundImage bgImg = new PdfReportWriter.MapBackgroundImage(fakeJpeg, 1022, 372, vpTrip);
+            byte[] mappedPdf = TripReport.pdfBytes(tripSum, bgImg);
+            String mappedRaw = assertValidPdf(mappedPdf, 2);
+            assertPdfBodyWithinBounds(mappedPdf);
+            assert mappedRaw.contains("/Subtype /Image")
+                    && mappedRaw.contains("/Filter /DCTDecode")
+                    && mappedRaw.contains("/XObject << /Im1 ")
+                    && !mappedRaw.contains("/Im2 ") // Deduplicated: shared across both Speed & Boost heatmaps!
+                    && mappedRaw.contains("Map (c) OpenStreetMap") : "PDF background map XObject validation failed";
+        }
+    }
+
+    // ========================================================================================================
+    // 32. v1.4.1 Audit Regression Suite (#125-#150)
+    // ========================================================================================================
+    private static void runV141AuditTests(long t0) throws Exception {
+        // 32a (#125). Cross-vehicle staged write guard (EditorState adapter switch + Etacs VIN/software check before backup/DTC/transfer)
+        {
+            byte[] customBytes = EtacsCatalog.parseHex(DATA);
+            byte[] variantBytes = EtacsCatalog.parseHex(VARIANT_DATA);
+            Etacs.Capture cap125 = new Etacs.Capture("8637A644", "8637A644-B", 0, "JMBXNGA2WCZ000001",
+                    variantBytes, EtacsCatalog.parseHex(VARIANT_TRAILER), customBytes, null, "live");
+            EditorState ed = new EditorState();
+            ed.loadCapture(cap125, true, false, "AA:BB:CC:DD:EE:01");
+            ed.exportedCuf = true;
+            ed.exportedKon = true;
+            assert ed.canDirectWriteForAdapter(EtacsCatalog.Bank.CUSTOM, "AA:BB:CC:DD:EE:01");
+            assert !ed.canDirectWriteForAdapter(EtacsCatalog.Bank.CUSTOM, "AA:BB:CC:DD:EE:02")
+                    : "Direct write must be rejected for a different adapter address";
+            assert ed.onAdapterSelected("AA:BB:CC:DD:EE:02") : "Switching adapters must invalidate live capture";
+            assert !ed.liveSessionCapture && !ed.exportedCuf && !ed.exportedKon;
+            assert !ed.canDirectWriteForAdapter(EtacsCatalog.Bank.CUSTOM, "AA:BB:CC:DD:EE:02");
+
+            // Etacs staged write on mismatched VIN (Vehicle B: JMBXNGA2WCZ000002) MUST abort BEFORE coding read (21B2), backup, 8502, 2705, or 3BB2!
+            String vinBHex = "5A904A4D42584E47413257435A303030303032";
+            String readIdentMismatch = SETUP_WRITE + singleFrame("5092") + ">"
+                    + frames(ID) + ">" + frames(SW) + ">" + frames(vinBHex) + ">"
+                    + singleFrame("5081") + ">OK>";
+            VehicleTest cwMismatch = new VehicleTest(Mode.WRITE_CUSTOM, readIdentMismatch,
+                    new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(DATA_NOT_AUTO),
+                            customBytes, false, "JMBXNGA2WCZ000001", "8637A644-B"));
+            assert cwMismatch.writeOutcome != null && !cwMismatch.writeOutcome.ok && !cwMismatch.writeOutcome.wrote
+                    : "Staged Custom write must fail on VIN mismatch: " + cwMismatch.summary;
+            assert cwMismatch.summary.toLowerCase(Locale.ROOT).contains("mismatch")
+                    || cwMismatch.summary.toLowerCase(Locale.ROOT).contains("vin") : cwMismatch.summary;
+            assert !cwMismatch.commands.contains("21B2") && !cwMismatch.commands.contains("8502")
+                    && !cwMismatch.commands.contains("2705") && !cwMismatch.commands.contains("3BB2")
+                    : "No coding read/DTC/unlock/write frames may be sent on VIN mismatch: " + cwMismatch.commands;
+
+            // Variant staged write when live VIN is missing (7F 1A 12) MUST also block before 21B0/backup/DTC/unlock/3BB0!
+            String readIdentMissingVin = SETUP_WRITE + singleFrame("5092") + ">"
+                    + frames(ID) + ">" + frames(SW) + ">" + singleFrame("7F1A12") + ">"
+                    + singleFrame("5081") + ">OK>";
+            VehicleTest vwMissing = new VehicleTest(Mode.WRITE_VARIANT, readIdentMissingVin,
+                    new VehicleCheck.WriteRequest("8637A644", EtacsCatalog.parseHex(VARIANT_EDITED),
+                            variantBytes, false, "JMBXNGA2WCZ000001", "8637A644-B"));
+            assert vwMissing.writeOutcome != null && !vwMissing.writeOutcome.ok && !vwMissing.writeOutcome.wrote
+                    : "Staged Variant write must fail when live VIN vanishes: " + vwMissing.summary;
+            assert !vwMissing.commands.contains("21B0") && !vwMissing.commands.contains("8502")
+                    && !vwMissing.commands.contains("2705") && !vwMissing.commands.contains("3BB0")
+                    : "No coding read/DTC/unlock/write frames may be sent when live VIN vanishes: " + vwMissing.commands;
+        }
+
+        // 32b (#126). Unsaved trip recovery persists across RetainedDiagnostics.clear() until explicitly saved or discarded
+        {
+            TripRecorder r126 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            r126.record(t0, "t0", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "40 km/h", "Engine", false)), null);
+            TripRecorder.TripSummary unsaved = r126.buildSummary("Stopped", t0 + 1000L, "t1");
+            RetainedDiagnostics rd = RetainedDiagnostics.shared();
+            try {
+                rd.setUnsavedTripRecovery(unsaved);
+                assert rd.hasUnsavedTripRecovery() && rd.unsavedTripRecovery() == unsaved;
+                rd.clear(); // Simulates viewing another trip, clearing diagnostics, or recreating UI
+                assert rd.hasUnsavedTripRecovery() && rd.unsavedTripRecovery() == unsaved
+                        : "Unsaved trip recovery must survive RetainedDiagnostics.clear()";
+                rd.clearUnsavedTripRecovery();
+                assert !rd.hasUnsavedTripRecovery();
+            } finally {
+                rd.clearUnsavedTripRecovery();
+            }
+        }
+
+        // 32c (#127). ForegroundState banner honesty + TripSessionHost keeps running/SAVING until vault save finishes
+        {
+            String unavail = TripSessionHost.foregroundBannerText(TripSessionHost.ForegroundState.UNAVAILABLE);
+            assert unavail.toLowerCase(Locale.ROOT).contains("screen") && !unavail.toLowerCase(Locale.ROOT).contains("safe to lock")
+                    : "UNAVAILABLE banner must never promise safe screen-off recording: " + unavail;
+            String obdOnly = TripSessionHost.foregroundBannerText(TripSessionHost.ForegroundState.ACTIVE_OBD_ONLY);
+            assert obdOnly.toLowerCase(Locale.ROOT).contains("obd-only") : obdOnly;
+
+            // Verify SAVING state fires and ServiceBridge.onTripEnded() is invoked ONLY AFTER vault save completes
+            File dir127 = new File(System.getProperty("java.io.tmpdir"), "dc_127_" + System.nanoTime());
+            dir127.mkdirs();
+            try {
+                TripSessionHost host127 = new TripSessionHost();
+                final List<String> order = Collections.synchronizedList(new ArrayList<String>());
+                final java.util.concurrent.CountDownLatch endedLatch = new java.util.concurrent.CountDownLatch(1);
+                final java.util.concurrent.CountDownLatch attachedLatch = new java.util.concurrent.CountDownLatch(1);
+                String quickStream = "ELM327 v1.5>OBDII>AUTO>13.8V>OK>OK>OK>OK>OK>OK>6>7E806410008180000>"
+                        + "13.8V>7E804410C0FA0>7E803410D28>7E80341055A>";
+                final java.util.concurrent.CountDownLatch compLatch = new java.util.concurrent.CountDownLatch(1);
+                assert host127.start(new WriteSessionHost.Transport() {
+                    @Override public void connect() {
+                        try { attachedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    }
+                    @Override public InputStream input() { return new ByteArrayInputStream(quickStream.getBytes(StandardCharsets.US_ASCII)); }
+                    @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                    @Override public void settle(InputStream in) {}
+                    @Override public void close() {}
+                }, dir127, "OBD Vehicle", "", new TripSessionHost.Listener() {
+                    @Override public void onTripStatus(String text) {}
+                    @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                    @Override public void onForegroundStateChanged(TripSessionHost.ForegroundState state) {
+                        order.add("fg:" + state.name());
+                    }
+                    @Override public void onTripCompleted(TripSessionHost.Completion c) {
+                        order.add("completed:saved=" + (c.savedFile != null));
+                        compLatch.countDown();
+                    }
+                });
+                host127.attachService(new TripSessionHost.ServiceBridge() {
+                    @Override public void onNotificationUpdate(String line) {}
+                    @Override public void onTripEnded() {
+                        order.add("onTripEnded:running=" + host127.isRunning());
+                        endedLatch.countDown();
+                    }
+                });
+                attachedLatch.countDown();
+                assert compLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert endedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert order.contains("fg:SAVING") : "Expected SAVING state transition: " + order;
+                int idxSaving = order.indexOf("fg:SAVING");
+                int idxEnded = -1;
+                for (int i = 0; i < order.size(); i++) {
+                    if (order.get(i).startsWith("onTripEnded")) idxEnded = i;
+                }
+                assert idxEnded > idxSaving && order.get(idxEnded).equals("onTripEnded:running=false")
+                        : "onTripEnded must fire after SAVING completes: " + order;
+            } finally {
+                File[] rem = dir127.listFiles();
+                if (rem != null) for (File rf : rem) rf.delete();
+                dir127.delete();
+            }
+        }
+
+        // 32d (#128). SecurityException during connect saves nothing; mid-trip SecurityException preserves partial samples
+        {
+            File dir128 = new File(System.getProperty("java.io.tmpdir"), "dc_128_" + System.nanoTime());
+            dir128.mkdirs();
+            try {
+                // Pre-loop SecurityException on connect()
+                TripSessionHost hostPre = new TripSessionHost();
+                final java.util.concurrent.CountDownLatch lPre = new java.util.concurrent.CountDownLatch(1);
+                final TripSessionHost.Completion[] cPre = new TripSessionHost.Completion[1];
+                assert hostPre.start(new WriteSessionHost.Transport() {
+                    @Override public void connect() { throw new SecurityException("BLUETOOTH_CONNECT revoked"); }
+                    @Override public InputStream input() { return new ByteArrayInputStream(new byte[0]); }
+                    @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                    @Override public void settle(InputStream in) {}
+                    @Override public void close() {}
+                }, dir128, "OBD Vehicle", "", new TripSessionHost.Listener() {
+                    @Override public void onTripStatus(String text) {}
+                    @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                    @Override public void onTripCompleted(TripSessionHost.Completion c) { cPre[0] = c; lPre.countDown(); }
+                });
+                assert lPre.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert cPre[0] != null && cPre[0].savedFile == null && cPre[0].summary == null
+                        && cPre[0].message.toLowerCase(Locale.ROOT).contains("permission") : cPre[0].message;
+                assert dir128.listFiles().length == 0 : "No empty trip file should be saved on connect SecurityException";
+
+                // Mid-trip SecurityException after 1 valid cycle MUST preserve partial summary and save to vault
+                final byte[] initAndFirst = ("ELM327 v1.5>OBDII>AUTO>13.8V>OK>OK>OK>OK>OK>OK>6>7E806410008180000>"
+                        + "13.8V>7E804410C0FA0>7E803410D32>7E80341055A>").getBytes(StandardCharsets.US_ASCII);
+                TripSessionHost hostMid = new TripSessionHost();
+                final java.util.concurrent.CountDownLatch lMid = new java.util.concurrent.CountDownLatch(1);
+                final TripSessionHost.Completion[] cMid = new TripSessionHost.Completion[1];
+                assert hostMid.start(new WriteSessionHost.Transport() {
+                    @Override public void connect() {}
+                    @Override public InputStream input() {
+                        return new InputStream() {
+                            int pos = 0;
+                            @Override public int read() {
+                                if (pos < initAndFirst.length) return initAndFirst[pos++] & 0xFF;
+                                throw new SecurityException("Bluetooth permission revoked mid-trip");
+                            }
+                        };
+                    }
+                    @Override public OutputStream output() { return new ByteArrayOutputStream(); }
+                    @Override public void settle(InputStream in) {}
+                    @Override public void close() {}
+                }, dir128, "OBD Vehicle", "", new TripSessionHost.Listener() {
+                    @Override public void onTripStatus(String text) {}
+                    @Override public void onTripProgress(TripRecorder.LiveState state, String summary) {}
+                    @Override public void onTripCompleted(TripSessionHost.Completion c) { cMid[0] = c; lMid.countDown(); }
+                });
+                assert lMid.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert cMid[0] != null && cMid[0].summary != null && cMid[0].summary.totalSamples >= 1
+                        && cMid[0].savedFile != null && cMid[0].savedFile.isFile()
+                        && cMid[0].summary.stopReason.toLowerCase(Locale.ROOT).contains("permission")
+                        : "Mid-trip SecurityException must save partial trip";
+            } finally {
+                File[] rem = dir128.listFiles();
+                if (rem != null) for (File rf : rem) rf.delete();
+                dir128.delete();
+            }
+        }
+
+        // 32e (#129). Slow-tier coolant responsiveness keeps recording alive while fast-tier RPM/Speed drop out
+        {
+            final long[] mono = {100_000L};
+            StringBuilder s129 = new StringBuilder();
+            // Init + Mode 01 00 advertising Coolant (05), RPM (0C), Speed (0D) -> bit 5,12,13 -> 0x08180000
+            s129.append("ELM327 v1.5>OBDII>AUTO>14.0V>OK>OK>OK>OK>OK>OK>6>7E806410008180000>");
+            // Cycle 1 (t=0): ATRV (14.0V), RPM=1000, Speed=40, Coolant=85 C (0x7D)
+            s129.append("14.0V>7E804410C0FA0>7E803410D28>7E80341057D>");
+            // Next 4 cycles (+5s each -> 20s): ATRV + RPM & Speed NO DATA, but targeted slow probe (Coolant 01 05) STILL responds!
+            for (int c = 0; c < 4; c++) {
+                s129.append("14.0V>NO DATA>NO DATA>7E80341057D>");
+            }
+            // Silent cycle 1 (silentCycles==0 -> ATRV + fast x2 + slow probe x1), then silent cycles 2 & 3 (fast x2 + slow probe x1, >=10s silent) -> Ignition OFF
+            s129.append("12.4V>NO DATA>NO DATA>NO DATA>");
+            s129.append("NO DATA>NO DATA>NO DATA>");
+            s129.append("NO DATA>NO DATA>NO DATA>");
+            s129.append("OK>"); // final ATD
+            VehicleCheck vc129 = new VehicleCheck(
+                    new ByteArrayInputStream(s129.toString().getBytes(StandardCharsets.US_ASCII)),
+                    new ByteArrayOutputStream(), text -> {}, () -> false, null, ms -> mono[0] += 5_000L);
+            vc129.setClock(() -> t0 + mono[0]);
+            vc129.setMonotonicClock(() -> mono[0]);
+            vc129.setTripProfile("OBD Vehicle", "");
+            vc129.run(Mode.TRIP_RECORD);
+            TripRecorder.TripSummary sum129 = vc129.lastTripSummary();
+            assert sum129 != null && sum129.totalSamples >= 5
+                    : "Coolant responsiveness should keep trip recording past 10s of RPM/Speed silence, got samples=" + (sum129 == null ? 0 : sum129.totalSamples);
+            assert sum129.stopReason.contains("Ignition OFF")
+                    : "Full fast+slow silence should still trigger Ignition OFF, got: " + sum129.stopReason;
+        }
+
+        // 32f (#130). Held GPS fixes at 2 Hz / 4 Hz never erase GPS distance or double-count across tunnels
+        {
+            // 61 unique 1-Hz GPS fixes moving north ~10 m/s (~600 m total), no OBD speed
+            double dLatPerSec = 10.0 / 111_320.0;
+            double[] distAtHz = new double[3];
+            int[] rates = {1, 2, 4};
+            for (int ri = 0; ri < rates.length; ri++) {
+                int hz = rates[ri];
+                TripRecorder rec = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+                int totalSteps = 60 * hz;
+                for (int k = 0; k <= totalSteps; k++) {
+                    int fixSec = k / hz;
+                    long sampleMs = t0 + (k * 1000L) / hz;
+                    long fixMs = t0 + fixSec * 1000L;
+                    TripRecorder.GpsFix fix = gpsFix(fixMs, 59.330 + fixSec * dLatPerSec, 18.070, 20.0, 36.0, 5.0f);
+                    rec.record(sampleMs, "t" + k, Collections.singletonList(
+                            new VehicleCheck.TelemetryItem("Engine speed", "1800 rpm", "Engine", false)), fix);
+                }
+                TripRecorder.TripSummary s = rec.buildSummary("Done", t0 + 60_000L, "end");
+                distAtHz[ri] = s.distanceKm;
+                assert s.distanceKm >= 0.58 && s.distanceKm <= 0.62
+                        : "Rate " + hz + " Hz distance wrong: " + s.distanceKm;
+                assert s.distanceSource.equals("GPS") || s.distanceSource.contains("GPS 100%")
+                        : "Expected pure GPS source at " + hz + " Hz, got: " + s.distanceSource;
+            }
+            assert Math.abs(distAtHz[0] - distAtHz[1]) < 0.005 && Math.abs(distAtHz[0] - distAtHz[2]) < 0.005;
+
+            // Real tunnel GPS outage (10s gap) with OBD speed 36 km/h (=10 m/s) -> must NOT double-count when GPS returns!
+            TripRecorder tunnel = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            for (int sec = 0; sec <= 20; sec++) {
+                // GPS valid at sec 0..5 and sec 15..20; held old fix from sec 5 during tunnel sec 6..14
+                int gpsSec = (sec <= 5) ? sec : (sec < 15 ? 5 : sec);
+                TripRecorder.GpsFix fix = gpsFix(t0 + gpsSec * 1000L, 59.330 + gpsSec * dLatPerSec, 18.070, 20.0, 36.0, 5.0f);
+                tunnel.record(t0 + sec * 1000L, "s" + sec, Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "36 km/h", "Engine", false)), fix);
+            }
+            TripRecorder.TripSummary tunSum = tunnel.buildSummary("Done", t0 + 20_000L, "end");
+            // Total true distance is 20s * 10 m/s = 0.200 km (never ~0.300 km from double-counting tunnel!)
+            assert tunSum.distanceKm >= 0.18 && tunSum.distanceKm <= 0.22
+                    : "Tunnel outage must not double-count distance: got " + tunSum.distanceKm + " km";
+        }
+
+        // 32g (#131). Paired fuel+distance economy never understates L/100 km on partial fuel coverage
+        {
+            // Full drive: 60 km/h + 6.0 L/h for 60s -> 1.0 km, 0.10 L -> 10.0 L/100 km
+            TripRecorder full = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            for (int s = 0; s <= 60; s += 5) {
+                full.record(t0 + s * 1000L, "f" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel & Emissions", false)), null);
+            }
+            TripRecorder.TripSummary fullSum = full.buildSummary("Done", t0 + 60_000L, "end");
+            assert Math.abs(fullSum.avgFuelL100Km - 10.0) < 0.2 : "Full drive expected 10.0 L/100km, got " + fullSum.avgFuelL100Km;
+
+            // Half fuel coverage: 60 km/h for 120s (2.0 km), fuel rate 6.0 L/h only in first 60s (1.0 km) -> MUST report ~10.0 L/100 km (NOT 5.0!)
+            TripRecorder half = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            for (int s = 0; s <= 120; s += 5) {
+                List<VehicleCheck.TelemetryItem> its = new ArrayList<>();
+                its.add(new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false));
+                if (s <= 60) its.add(new VehicleCheck.TelemetryItem("Engine fuel rate", "6.00 L/h", "Fuel & Emissions", false));
+                half.record(t0 + s * 1000L, "h" + s, its, null);
+            }
+            TripRecorder.TripSummary halfSum = half.buildSummary("Done", t0 + 120_000L, "end");
+            assert Math.abs(halfSum.distanceKm - 2.0) < 0.05;
+            assert Math.abs(halfSum.estimatedFuelLiters - 0.10) < 0.005;
+            assert Math.abs(halfSum.avgFuelL100Km - 10.0) < 0.3
+                    : "Partial fuel coverage must compute paired 10.0 L/100km, never 5.0: got " + halfSum.avgFuelL100Km;
+
+            // Disjoint fuel (idle only) and distance (moving without fuel) -> avgFuelL100Km MUST be 0.0 (withheld)
+            TripRecorder disj = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            for (int s = 0; s <= 30; s += 5) {
+                disj.record(t0 + s * 1000L, "d" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "0 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine fuel rate", "1.20 L/h", "Fuel & Emissions", false)), null);
+            }
+            for (int s = 35; s <= 95; s += 5) {
+                disj.record(t0 + s * 1000L, "d" + s, Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false)), null);
+            }
+            TripRecorder.TripSummary disjSum = disj.buildSummary("Done", t0 + 95_000L, "end");
+            assert disjSum.estimatedFuelLiters > 0.005 && disjSum.distanceKm > 0.9;
+            assert disjSum.avgFuelL100Km == 0.0 : "Disjoint fuel and distance must withhold L/100km, got " + disjSum.avgFuelL100Km;
+        }
+
+        // 32h (#132). HTML JSON downsampling independently preserves GPS fixes even when aligned to odd indices
+        {
+            TripRecorder rec132 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            for (int i = 0; i < 3201; i++) {
+                TripRecorder.GpsFix fix = (i % 2 == 1)
+                        ? gpsFix(t0 + i * 500L, 59.300 + i * 0.00001, 18.050 + i * 0.00001, 10.0, 50.0, 4.0f)
+                        : null;
+                rec132.record(t0 + i * 500L, "s" + i, Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "Engine", false)), fix);
+            }
+            TripRecorder.TripSummary sum132 = rec132.buildSummary("Done", t0 + 3201 * 500L, "end");
+            String html132 = TripReport.formatHtml(sum132);
+            assert html132.contains("\"hasGps\":true");
+            // First GPS fix is at i=1 (59.300010), last GPS fix is at i=3199 (59.331990)
+            assert html132.contains("59.300010") && html132.contains("59.331990")
+                    : "HTML JSON must retain odd-indexed GPS route endpoints";
+        }
+
+        // 32i (#133). Late critical alerts survive MAX_ALERT_EVENTS cap, vault round-trip, and PDF/HTML/MD reports
+        {
+            TripRecorder rec133 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            for (int i = 0; i < 200; i++) {
+                long ts = t0 + i * 35_000L; // >30s apart so every warning logs
+                rec133.record(ts, "w" + i, Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Coolant", "103 °C", "Engine", true)), null);
+                rec133.record(ts + 1000L, "ok" + i, Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Coolant", "90 °C", "Engine", false)), null);
+            }
+            long critTs = t0 + 200 * 35_000L;
+            rec133.record(critTs, "crit", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Coolant", "112 °C", "Engine", true)), null);
+            TripRecorder.TripSummary sum133 = rec133.buildSummary("Done", critTs + 1000L, "end");
+            assert sum133.totalObservedAlerts == 201 : "Expected 201 observed alerts, got " + sum133.totalObservedAlerts;
+            assert sum133.criticalAlertCount() == 1 : "Critical alert must never be dropped at cap";
+            List<TripRecorder.AlertEvent> top25 = sum133.prioritizedAlerts(25);
+            boolean critIn25 = false;
+            for (TripRecorder.AlertEvent ae : top25) if (ae.level == SensorAlerts.Level.CRITICAL) critIn25 = true;
+            assert critIn25 : "Critical alert must appear in top-25 prioritized alerts";
+
+            File dir133 = new File(System.getProperty("java.io.tmpdir"), "dc_133_" + System.nanoTime());
+            dir133.mkdirs();
+            try {
+                File f133 = TripRecorder.saveToDirectory(dir133, sum133);
+                TripRecorder.TripSummary reloaded133 = TripRecorder.loadFromFile(f133);
+                assert reloaded133.totalObservedAlerts == 201 && reloaded133.criticalAlertCount() == 1;
+                String pdf133 = extractPdfText(TripReport.pdfBytes(reloaded133));
+                assert pdf133.contains("112") && pdf133.contains("201") : "PDF must include late critical alert and observed count";
+                String html133 = TripReport.formatHtml(reloaded133);
+                assert html133.contains("112") && html133.contains("201 observed");
+                String md133 = TripReport.formatMarkdown(reloaded133);
+                assert md133.contains("112") && md133.contains("201 observed");
+            } finally {
+                File[] rem = dir133.listFiles();
+                if (rem != null) for (File rf : rem) rf.delete();
+                dir133.delete();
+            }
+        }
+
+        // 32j (#134). Monotonic clock keeps elapsed/duration/movingTime/cooldown intact across backward & forward wall-clock jumps
+        {
+            long mono0 = 500_000L;
+            TripRecorder rec134 = new TripRecorder(t0, mono0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            // Sample 0 at wall t0, mono0
+            rec134.record(t0, mono0, "2026-12-28 18:00:00 +0100", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false)), null);
+            // Sample 1: wall jumps BACKWARD 1 hour, mono advances +5s
+            rec134.record(t0 - 3_600_000L, mono0 + 5_000L, "2026-12-28 17:00:05 +0100", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Coolant", "103 °C", "Engine", true)), null);
+            // Sample 2: wall jumps FORWARD 2 hours, mono advances +10s (still within 30s cooldown -> must NOT duplicate WARN!)
+            rec134.record(t0 + 7_200_000L, mono0 + 10_000L, "2026-12-28 20:00:10 +0100", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Coolant", "103 °C", "Engine", true)), null);
+            TripRecorder.TripSummary sum134 = rec134.buildSummary("Done", t0 + 7_200_000L, mono0 + 10_000L, "2026-12-28 20:00:10 +0100");
+            assert sum134.durationMs == 10_000L : "Expected monotonic duration 10s, got " + sum134.durationMs;
+            assert sum134.movingTimeMs <= sum134.durationMs && sum134.movingTimeMs == 10_000L;
+            assert sum134.samples.get(1).elapsedMs == 5_000L && sum134.samples.get(2).elapsedMs == 10_000L;
+            assert sum134.alertEvents.size() == 1 : "Wall-clock jump must not bypass monotonic 30s cooldown";
+            assert sum134.samples.get(1).isoTime.contains("17:00:05") : "Wall-clock timestamp preserved for export";
+        }
+
+        // 32k (#135). Neutral profile key by default; explicit profile preserved; local nickname kept out of .dctrip and GPX
+        {
+            assert TripRecorder.resolveTripProfile(null, null).equals("OBD Vehicle");
+            assert TripRecorder.resolveTripProfile("", "").equals("OBD Vehicle");
+            assert TripRecorder.resolveTripProfile("My ASX 4N13", "").equals("My ASX 4N13");
+            String disp = TripRecorder.formatVehicleDisplayLabel("JMBX****0001", "JMBX****0001", "Family Daily");
+            assert disp.contains("Family Daily") && disp.contains("JMBX****0001");
+
+            TripRecorder rec135 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            rec135.setMetadata("ELM327", TripRecorder.resolveTripProfile(null, null), "", "", TripRecorder.FuelType.UNKNOWN, false);
+            TripRecorder.GpsFix g135 = gpsFix(t0, 59.33, 18.07, 15.0, 30.0, 5.0f);
+            rec135.record(t0, "t0", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "30 km/h", "Engine", false)), g135);
+            TripRecorder.TripSummary sum135 = rec135.buildSummary("Done", t0 + 1000L, "t1");
+            assert sum135.profileKey.equals("OBD Vehicle");
+            File dir135 = new File(System.getProperty("java.io.tmpdir"), "dc_135_" + System.nanoTime());
+            dir135.mkdirs();
+            try {
+                File f135 = TripRecorder.saveToDirectory(dir135, sum135);
+                String raw135 = new String(java.nio.file.Files.readAllBytes(f135.toPath()), StandardCharsets.UTF_8);
+                assert !raw135.contains("Family Daily");
+                assert !TripReport.formatGpx(sum135).contains("Family Daily");
+            } finally {
+                File[] rem = dir135.listFiles();
+                if (rem != null) for (File rf : rem) rf.delete();
+                dir135.delete();
+            }
+        }
+
+        // 32l (#136). GPX emits actual GPS fix timestamp across #DCTRIP-3 round-trip + legacy #DCTRIP-1/2 load compatibility
+        {
+            long fixTime = 1766908800_000L; // 2025-12-28T08:00:00Z
+            long sampleTime = fixTime + 4_000L; // 4s later -> 08:00:04Z
+            TripRecorder rec136 = new TripRecorder(sampleTime, "2025-12-28 08:00:04 +0000", InspectionReport.APP_VERSION);
+            rec136.record(sampleTime, "2025-12-28 08:00:04 +0000", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "40 km/h", "Engine", false)),
+                    gpsFix(fixTime, 59.330, 18.070, 20.0, 40.0, 4.0f));
+            TripRecorder.TripSummary sum136 = rec136.buildSummary("Done", sampleTime + 1000L, "end");
+            String gpxBefore = TripReport.formatGpx(sum136);
+            assert gpxBefore.contains("<time>2025-12-28T08:00:00Z</time>") : gpxBefore;
+
+            File dir136 = new File(System.getProperty("java.io.tmpdir"), "dc_136_" + System.nanoTime());
+            dir136.mkdirs();
+            try {
+                File f136 = TripRecorder.saveToDirectory(dir136, sum136);
+                TripRecorder.TripSummary reload136 = TripRecorder.loadFromFile(f136);
+                String gpxAfter = TripReport.formatGpx(reload136);
+                assert gpxAfter.contains("<time>2025-12-28T08:00:00Z</time>") : gpxAfter;
+
+                // Legacy #DCTRIP-2 file without gpsTs column must still load cleanly
+                File legacyV2 = new File(dir136, "legacy_v2.dctrip");
+                String v2Content = "#DCTRIP-2\n"
+                        + "tripId\tleg2\n"
+                        + "startedMs\t1766908800000\n"
+                        + "endedMs\t1766908805000\n"
+                        + "startedIso\t2025-12-28 08:00:00 +0000\n"
+                        + "endedIso\t2025-12-28 08:00:05 +0000\n"
+                        + "appVersion\t1.4.0\n"
+                        + "profileKey\tASX\n"
+                        + "stopReason\tStopped\n"
+                        + "totalSamples\t1\n"
+                        + "retainedSamples\t1\n"
+                        + "#CHANNELS\n"
+                        + "#ALERTS\n"
+                        + "#SAMPLES\tVehicle speed\n"
+                        + "1\t0\t1766908800000\t2025-12-28 08:00:00 +0000\t59.330000\t18.070000\t20.0\t36.0\t5.0\t36 km/h\t\n"
+                        + "#END\t1\n";
+                java.nio.file.Files.write(legacyV2.toPath(), v2Content.getBytes(StandardCharsets.UTF_8));
+                TripRecorder.TripSummary loadedV2 = TripRecorder.loadFromFile(legacyV2);
+                assert loadedV2 != null && loadedV2.samples.size() == 1 && loadedV2.samples.get(0).gps != null;
+            } finally {
+                File[] rem = dir136.listFiles();
+                if (rem != null) for (File rf : rem) rf.delete();
+                dir136.delete();
+            }
+        }
+
+        // 32m (#137). LiveState distinguishes missing speed/RPM from measured zero
+        {
+            TripRecorder rec137 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            // Load-only sample -> both speed and RPM absent
+            TripRecorder.LiveState ls1 = rec137.record(t0, "t0", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Engine load", "22.0%", "Engine", false)), null);
+            assert !ls1.hasSpeed && Double.isNaN(ls1.currentSpeedKmh) && ls1.formattedSpeed().equals("—");
+            assert !ls1.hasRpm && Double.isNaN(ls1.currentRpm) && ls1.formattedRpm().equals("—");
+            assert ls1.notificationLine().contains("Speed —") : ls1.notificationLine();
+
+            // Valid speed & RPM followed by dropout -> reverts to absent
+            TripRecorder.LiveState ls2 = rec137.record(t0 + 1000L, "t1", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "52 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", "1950 rpm", "Engine", false)), null);
+            assert ls2.hasSpeed && ls2.currentSpeedKmh == 52.0 && ls2.hasRpm && ls2.currentRpm == 1950.0;
+            TripRecorder.LiveState ls3 = rec137.record(t0 + 2000L, "t2", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Engine load", "18.0%", "Engine", false)), null);
+            assert !ls3.hasSpeed && !ls3.hasRpm && ls3.formattedSpeed().equals("—") && ls3.formattedRpm().equals("—");
+
+            // Measured stationary zeros -> hasSpeed=true, 0 km/h, hasRpm=true, 0
+            TripRecorder.LiveState ls4 = rec137.record(t0 + 3000L, "t3", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Vehicle speed", "0 km/h", "Engine", false),
+                    new VehicleCheck.TelemetryItem("Engine speed", "0 rpm", "Engine", false)), null);
+            assert ls4.hasSpeed && ls4.formattedSpeed().equals("0 km/h") && ls4.hasRpm && ls4.formattedRpm().equals("0");
+
+            // Fresh GPS speed fallback when OBD speed absent
+            TripRecorder.LiveState ls5 = rec137.record(t0 + 4000L, "t4", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Engine load", "30.0%", "Engine", false)),
+                    gpsFix(t0 + 4000L, 59.33, 18.07, 10.0, 64.0, 5.0f));
+            assert ls5.hasSpeed && Math.abs(ls5.currentSpeedKmh - 64.0) < 0.1;
+        }
+
+        // 32n (#138). Android 12+ precise location request includes BOTH ACCESS_FINE_LOCATION and ACCESS_COARSE_LOCATION
+        {
+            List<String> initial = TripSessionHost.buildTripPermissionRequest(false, false, false, true);
+            assert initial.contains("android.permission.ACCESS_FINE_LOCATION")
+                    && initial.contains("android.permission.ACCESS_COARSE_LOCATION")
+                    && initial.contains("android.permission.POST_NOTIFICATIONS") : initial;
+            List<String> upgrade = TripSessionHost.buildTripPermissionRequest(false, true, true, false);
+            assert upgrade.contains("android.permission.ACCESS_FINE_LOCATION")
+                    && upgrade.contains("android.permission.ACCESS_COARSE_LOCATION")
+                    && upgrade.size() == 2 : upgrade;
+            List<String> keepApprox = TripSessionHost.buildTripPermissionRequest(false, true, false, false);
+            assert keepApprox.isEmpty() : keepApprox;
+        }
+
+        // 32o (#139). WARN -> OK -> CRITICAL during 30s cooldown still logs CRITICAL; WARN -> OK -> WARN stays deduplicated
+        {
+            TripRecorder rec139 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            // 103 -> 99 -> 110 C at 5s intervals
+            rec139.record(t0, "t0", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Coolant", "103 °C", "Engine", true)), null);
+            rec139.record(t0 + 5_000L, "t5", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Coolant", "99 °C", "Engine", false)), null);
+            rec139.record(t0 + 10_000L, "t10", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Coolant", "110 °C", "Engine", true)), null);
+            // Also check battery escalation: 11.7V (WARN) -> 13.8V (OK) -> 10.9V (CRITICAL) within 10s
+            rec139.record(t0, "b0", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("ECU voltage", "11.70 V", "Electrical", true)), null);
+            rec139.record(t0 + 5_000L, "b5", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("ECU voltage", "13.80 V", "Electrical", false)), null);
+            rec139.record(t0 + 10_000L, "b10", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("ECU voltage", "10.90 V", "Electrical", true)), null);
+            TripRecorder.TripSummary sum139 = rec139.buildSummary("Done", t0 + 15_000L, "end");
+            int coolWarn = 0, coolCrit = 0, batCrit = 0;
+            for (TripRecorder.AlertEvent ae : sum139.alertEvents) {
+                if (ae.sensor.equals("Coolant") && ae.level == SensorAlerts.Level.WARN) coolWarn++;
+                if (ae.sensor.equals("Coolant") && ae.level == SensorAlerts.Level.CRITICAL) coolCrit++;
+                if (ae.sensor.equals("ECU voltage") && ae.level == SensorAlerts.Level.CRITICAL) batCrit++;
+            }
+            assert coolWarn == 1 && coolCrit == 1 && batCrit == 1
+                    : "Escalation across brief normal sample must log CRITICAL: " + sum139.alertEvents.size();
+
+            // Control: WARN -> OK -> WARN within 30s remains deduplicated (1 WARN)
+            TripRecorder dedup139 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            dedup139.record(t0, "t0", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Coolant", "103 °C", "Engine", true)), null);
+            dedup139.record(t0 + 5_000L, "t5", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Coolant", "99 °C", "Engine", false)), null);
+            dedup139.record(t0 + 10_000L, "t10", Collections.singletonList(
+                    new VehicleCheck.TelemetryItem("Coolant", "103 °C", "Engine", true)), null);
+            assert dedup139.buildSummary("Done", t0 + 15_000L, "end").alertEvents.size() == 1
+                    : "Same-severity WARN->OK->WARN within 30s must stay deduplicated";
+        }
+
+        // 32p (#140). Complete 1-byte MAP (01 0B) / Baro (01 33) boost decode & saturation/range limitation checks
+        {
+            int[] baros = {101, 100, 81, 80, 61, 60};
+            for (int baro : baros) {
+                String mapStr = Parameter.INTAKE_PRESSURE.decode("FF"); // 255 kPa ceiling
+                String baroStr = Parameter.BAROMETER.decode(String.format(Locale.ROOT, "%02X", baro));
+                int mapVal = Integer.parseInt(mapStr.split(" ")[0]);
+                int baroVal = Integer.parseInt(baroStr.split(" ")[0]);
+                assert mapVal == 255 && baroVal == baro;
+                String formatted = VehicleCheck.formatBoost(mapVal, baroVal);
+                assert formatted.contains("MAP 255 kPa ceiling") : formatted;
+                SensorAlerts.Alert al = SensorAlerts.evaluate("Boost (gauge)", formatted);
+                int gauge = mapVal - baroVal;
+                if (baro > 80) {
+                    // +154 / +155 / +174 kPa -> saturation INFO (unreachable +175 WARN)
+                    assert gauge < 175 && al.level == SensorAlerts.Level.INFO : "baro=" + baro + " al=" + al.level;
+                    assert !SensorAlerts.boostRangeLimitationNote(baro).isEmpty();
+                } else if (baro > 60) {
+                    // baro 80 -> +175 WARN; baro 61 -> +194 WARN (unreachable +195 CRITICAL)
+                    assert al.level == SensorAlerts.Level.WARN : "baro=" + baro + " al=" + al.level;
+                    assert !SensorAlerts.boostRangeLimitationNote(baro).isEmpty();
+                } else {
+                    // baro 60 -> +195 CRITICAL representable!
+                    assert gauge == 195 && al.level == SensorAlerts.Level.CRITICAL : "baro=" + baro + " al=" + al.level;
+                    assert SensorAlerts.boostRangeLimitationNote(baro).isEmpty();
+                }
+            }
+            // Verify report communication of boost range limitation
+            TripRecorder rec140 = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            rec140.record(t0, "t0", Arrays.asList(
+                    new VehicleCheck.TelemetryItem("Barometric pressure", "100 kPa", "Air & Turbo", false),
+                    new VehicleCheck.TelemetryItem("Boost (gauge)", VehicleCheck.formatBoost(255, 100), "Air & Turbo", false)), null);
+            TripRecorder.TripSummary sum140 = rec140.buildSummary("Done", t0 + 1000L, "t1");
+            assert !sum140.boostMeasurementNote().isEmpty();
+            assert extractPdfText(TripReport.pdfBytes(sum140)).contains("255 kPa");
+            assert TripReport.formatHtml(sum140).contains("255 kPa");
+            assert TripReport.formatMarkdown(sum140).contains("255 kPa");
+        }
+
+        // 32q (#141). EGR debounce resets on absent error, closed command, or polling gap > 10s
+        {
+            TripRecorder alt = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            // Exact issue fixture: Commanded EGR 25%, 0%, 25%, 0%, 25% with EGR error -45% on 1,3,5 and absent on 2,4
+            double[] cmds = {25.0, 0.0, 25.0, 0.0, 25.0};
+            for (int i = 0; i < cmds.length; i++) {
+                List<VehicleCheck.TelemetryItem> its = new ArrayList<>();
+                its.add(new VehicleCheck.TelemetryItem("Commanded EGR", cmds[i] + "%", "Fuel & Emissions", false));
+                if (i % 2 == 0) its.add(new VehicleCheck.TelemetryItem("EGR error", "-45.0%", "Fuel & Emissions", true));
+                alt.record(t0 + i * 1000L, "e" + i, its, null);
+            }
+            assert alt.buildSummary("Done", t0 + 5000L, "end").alertEvents.isEmpty()
+                    : "Alternating isolated EGR spikes across absent/closed readings must produce 0 events";
+
+            // Gap > 10s between 2nd and 3rd eligible readings resets streak -> 0 events
+            TripRecorder gap = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            long[] times = {t0, t0 + 1000L, t0 + 15_000L};
+            for (int i = 0; i < times.length; i++) {
+                gap.record(times[i], "g" + i, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Commanded EGR", "25.0%", "Fuel & Emissions", false),
+                        new VehicleCheck.TelemetryItem("EGR error", "-45.0%", "Fuel & Emissions", true)), null);
+            }
+            assert gap.buildSummary("Done", t0 + 16_000L, "end").alertEvents.isEmpty()
+                    : "Prolonged polling gap >10s must interrupt EGR streak";
+        }
+
+        // 32r (#142). Missing diesel load cannot establish zero fuel with 100% coverage; direct ECU 01 5E takes precedence
+        {
+            // Compare missing load, 0% load, 4% load, 20% load at 60 km/h, 1800 RPM, 0% pedal, 28 g/s MAF
+            String[] loads = {null, "0.0%", "4.0%", "20.0%"};
+            TripRecorder.TripSummary[] sums = new TripRecorder.TripSummary[loads.length];
+            for (int li = 0; li < loads.length; li++) {
+                TripRecorder r = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+                r.setMetadata("ELM327", "ASX", "", "04 0D 10 49", TripRecorder.FuelType.DIESEL, true);
+                for (int s = 0; s <= 60; s += 5) {
+                    List<VehicleCheck.TelemetryItem> its = new ArrayList<>();
+                    its.add(new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false));
+                    its.add(new VehicleCheck.TelemetryItem("Engine speed", "1800 rpm", "Engine", false));
+                    its.add(new VehicleCheck.TelemetryItem("Pedal position D", "0.0%", "Engine", false));
+                    its.add(new VehicleCheck.TelemetryItem("Air mass flow", "28.00 g/s", "Air & Turbo", false));
+                    if (loads[li] != null) its.add(new VehicleCheck.TelemetryItem("Engine load", loads[li], "Engine", false));
+                    r.record(t0 + s * 1000L, "s" + s, its, null);
+                }
+                sums[li] = r.buildSummary("Done", t0 + 60_000L, "end");
+            }
+            // Missing load: excluded from coverage (0% coverage), never 100%!
+            assert sums[0].fuelCoveragePct == 0 && sums[0].estimatedFuelLiters == 0.0
+                    : "Missing load must not claim covered zero fuel: cov=" + sums[0].fuelCoveragePct + " src=" + sums[0].fuelSource;
+            // 0% and 4% load: confirmed overrun fuel cut -> 0.0 L with 100% coverage
+            assert sums[1].estimatedFuelLiters == 0.0 && sums[1].fuelCoveragePct == 100 : "cov=" + sums[1].fuelCoveragePct;
+            assert sums[2].estimatedFuelLiters == 0.0 && sums[2].fuelCoveragePct == 100 : "cov=" + sums[2].fuelCoveragePct;
+            // 20% load: ~0.0428 L with 100% coverage
+            assert sums[3].estimatedFuelLiters > 0.038 && sums[3].estimatedFuelLiters < 0.050 && sums[3].fuelCoveragePct == 100;
+
+            // Direct ECU 01 5E takes precedence even when pedal=0% and load=0%
+            TripRecorder direct = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+            direct.setMetadata("ELM327", "ASX", "", "04 0D 10 49 5E", TripRecorder.FuelType.DIESEL, true);
+            for (int s = 0; s <= 60; s += 5) {
+                direct.record(t0 + s * 1000L, "d" + s, Arrays.asList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine load", "0.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Pedal position D", "0.0%", "Engine", false),
+                        new VehicleCheck.TelemetryItem("Engine fuel rate", "3.60 L/h", "Fuel & Emissions", false)), null);
+            }
+            TripRecorder.TripSummary directSum = direct.buildSummary("Done", t0 + 60_000L, "end");
+            assert Math.abs(directSum.estimatedFuelLiters - 0.06) < 0.005
+                    && directSum.fuelSource.contains("ECU Fuel Rate (01 5E)") : directSum.fuelSource;
+        }
+
+        // 32s (#143). Native map 20-tile budget fits route zoom independently and scales tileZoom cleanly
+        {
+            MapProjection.Viewport vp143 = MapProjection.Viewport.fit(45.000, 45.016, 10.000, 10.026, 1280.0, 920.0, 88.0, 20);
+            assert vp143.zoom == 15 : "Route zoom must remain 15 independent of 20-tile budget, got " + vp143.zoom;
+            double spanX = Math.abs(vp143.projectX(10.026) - vp143.projectX(10.000));
+            double spanY = Math.abs(vp143.projectY(45.000) - vp143.projectY(45.016));
+            assert spanX > 590.0 && spanX < 620.0 && spanY > 510.0 && spanY < 540.0
+                    : "Route must span ~606x527 px, got " + spanX + "x" + spanY;
+            assert vp143.tileCount() <= 20 : "Tile count must respect 20-tile budget, got " + vp143.tileCount();
+            assert vp143.tileZoom < vp143.zoom && vp143.tileDrawSizePx() == 256.0 * (1 << (vp143.zoom - vp143.tileZoom));
+            // Verify tile pixel grid aligns with geographic world coordinates at both zooms
+            double worldTileLeft = vp143.tileLeftPx(vp143.tileX0);
+            double worldTileRight = vp143.tileLeftPx(vp143.tileX1 + 1);
+            assert worldTileLeft <= 0.5 && worldTileRight >= 1279.5 : "Tiles must cover full viewport width";
+        }
+
+        // 32t (#144). Opting out of OSM road maps cancels queued requests and stops PDF loop from opening connections
+        {
+            File dir144 = new File(System.getProperty("java.io.tmpdir"), "dc_144_" + System.nanoTime());
+            dir144.mkdirs();
+            java.util.concurrent.ExecutorService ex144 = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                final java.util.concurrent.CountDownLatch twoStarted = new java.util.concurrent.CountDownLatch(2);
+                final java.util.concurrent.CountDownLatch releaseWorkers = new java.util.concurrent.CountDownLatch(1);
+                final java.util.concurrent.atomic.AtomicInteger connections = new java.util.concurrent.atomic.AtomicInteger(0);
+                final byte[] validTile = new byte[64];
+                Arrays.fill(validTile, (byte) 0x55);
+
+                TileCacheCore core144 = new TileCacheCore(new TileCacheCore.TileFetcher() {
+                    @Override
+                    public TileCacheCore.FetchResponse fetch(int z, int x, int y, String etag, String lm, int ct, int rt) {
+                        connections.incrementAndGet();
+                        twoStarted.countDown();
+                        try { releaseWorkers.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                        return new TileCacheCore.FetchResponse(200, validTile, "max-age=3600", "", "\"e1\"", "");
+                    }
+                }, TileCacheCore.SYSTEM_CLOCK, ex144, 600, 16L * 1024 * 1024, 7L * 86400_000L, 30_000L);
+
+                core144.setRoadMapEnabled(true);
+                Object owner = new Object();
+                for (int i = 0; i < 5; i++) {
+                    core144.requestAsync(dir144, 14, 100 + i, 200, owner, null);
+                }
+                assert twoStarted.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                // Switch road maps OFF while 2 are in flight and 3 are queued
+                core144.setRoadMapEnabled(false);
+                releaseWorkers.countDown();
+                ex144.shutdown();
+                assert ex144.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert connections.get() == 2 : "Queued 3 requests must NOT open connections after opt-out, got " + connections.get();
+                // Sync PDF fetch after opt-out must open 0 connections
+                assert core144.fetchTileSync(dir144, 14, 500, 200, true, 0L) == null;
+                assert connections.get() == 2 : "Sync PDF fetch must open 0 connections after opt-out";
+            } finally {
+                ex144.shutdownNow();
+                deleteDirRecursive(dir144);
+            }
+        }
+
+        // 32u (#145). Multi-listener fan-out, detach cleanup, single download per tile, and failure callbacks
+        {
+            File dir145 = new File(System.getProperty("java.io.tmpdir"), "dc_145_" + System.nanoTime());
+            dir145.mkdirs();
+            java.util.concurrent.ExecutorService ex145 = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                final java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+                final java.util.concurrent.atomic.AtomicInteger reqCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                final java.util.concurrent.atomic.AtomicBoolean failMode = new java.util.concurrent.atomic.AtomicBoolean(false);
+                final byte[] tileBytes = new byte[64];
+                Arrays.fill(tileBytes, (byte) 0x22);
+
+                TileCacheCore core145 = new TileCacheCore(new TileCacheCore.TileFetcher() {
+                    @Override
+                    public TileCacheCore.FetchResponse fetch(int z, int x, int y, String etag, String lm, int ct, int rt) {
+                        reqCount.incrementAndGet();
+                        try { gate.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                        if (failMode.get()) return new TileCacheCore.FetchResponse(503, null, "", "", "", "");
+                        return new TileCacheCore.FetchResponse(200, tileBytes, "max-age=3600", "", "\"v\"", "");
+                    }
+                }, TileCacheCore.SYSTEM_CLOCK, ex145, 600, 16L * 1024 * 1024, 7L * 86400_000L, 30_000L);
+                core145.setRoadMapEnabled(true);
+
+                Object view1 = new Object(), view2 = new Object();
+                final java.util.concurrent.atomic.AtomicInteger v1Cbs = new java.util.concurrent.atomic.AtomicInteger(0);
+                final java.util.concurrent.atomic.AtomicInteger v2Ok = new java.util.concurrent.atomic.AtomicInteger(0);
+                final java.util.concurrent.CountDownLatch v2Done = new java.util.concurrent.CountDownLatch(5);
+                for (int i = 0; i < 5; i++) {
+                    core145.requestAsync(dir145, 13, 10 + i, 20, view1, (k, ok, d) -> v1Cbs.incrementAndGet());
+                    core145.requestAsync(dir145, 13, 10 + i, 20, view2, (k, ok, d) -> {
+                        if (ok) v2Ok.incrementAndGet();
+                        v2Done.countDown();
+                    });
+                }
+                core145.cancelListenersForOwner(view1);
+                gate.countDown();
+                assert v2Done.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert v2Ok.get() == 5 && v1Cbs.get() == 0 && reqCount.get() == 5
+                        : "v2Ok=" + v2Ok.get() + " v1=" + v1Cbs.get() + " reqs=" + reqCount.get();
+
+                // Failure notification test (503) -> replacement view gets 5 failure callbacks, detached gets 0
+                failMode.set(true);
+                final java.util.concurrent.atomic.AtomicInteger v2Fail = new java.util.concurrent.atomic.AtomicInteger(0);
+                final java.util.concurrent.CountDownLatch failDone = new java.util.concurrent.CountDownLatch(5);
+                for (int i = 0; i < 5; i++) {
+                    core145.requestAsync(dir145, 13, 50 + i, 20, view2, (k, ok, d) -> {
+                        if (!ok) v2Fail.incrementAndGet();
+                        failDone.countDown();
+                    });
+                }
+                assert failDone.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                assert v2Fail.get() == 5 : "Expected 5 failure notifications, got " + v2Fail.get();
+            } finally {
+                ex145.shutdownNow();
+                deleteDirRecursive(dir145);
+            }
+        }
+
+        // 32v (#146). Shared IN_FLIGHT dedup, 503 retry backoff across consecutive PDF exports, and overall deadline
+        {
+            File dir146 = new File(System.getProperty("java.io.tmpdir"), "dc_146_" + System.nanoTime());
+            dir146.mkdirs();
+            java.util.concurrent.ExecutorService ex146 = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                final long[] clockMs = {1_700_000_000_000L, 10_000L};
+                final java.util.concurrent.atomic.AtomicInteger req503 = new java.util.concurrent.atomic.AtomicInteger(0);
+                TileCacheCore core146 = new TileCacheCore(new TileCacheCore.TileFetcher() {
+                    @Override
+                    public TileCacheCore.FetchResponse fetch(int z, int x, int y, String etag, String lm, int ct, int rt) {
+                        req503.incrementAndGet();
+                        return new TileCacheCore.FetchResponse(503, null, "", "", "", "");
+                    }
+                }, new TileCacheCore.Clock() {
+                    @Override public long nowMs() { return clockMs[0]; }
+                    @Override public long monoMs() { return clockMs[1]; }
+                }, ex146, 600, 16L * 1024 * 1024, 7L * 86400_000L, 30_000L);
+                core146.setRoadMapEnabled(true);
+
+                // Export 1: 10 tiles -> 10 requests (all 503)
+                long deadline = clockMs[1] + 10_000L;
+                for (int i = 0; i < 10; i++) {
+                    assert core146.fetchTileSync(dir146, 12, i, 5, true, deadline) == null;
+                }
+                assert req503.get() == 10;
+                // Immediate Export 2 (within 30s backoff): 0 requests!
+                for (int i = 0; i < 10; i++) {
+                    assert core146.fetchTileSync(dir146, 12, i, 5, true, deadline) == null;
+                }
+                assert req503.get() == 10 : "Second export within 30s must make 0 HTTP requests, got " + req503.get();
+
+                // Expired overall deadline: 0 requests even for fresh tile keys!
+                clockMs[1] += 35_000L;
+                assert core146.fetchTileSync(dir146, 12, 99, 5, true, clockMs[1] - 1L) == null;
+                assert req503.get() == 10 : "Expired overall deadline must make 0 HTTP requests";
+            } finally {
+                ex146.shutdownNow();
+                deleteDirRecursive(dir146);
+            }
+        }
+
+        // 32w (#147). PendingPdfExport survives RetainedDiagnostics.clear() / trip switch and resumes exactly once
+        {
+            RetainedDiagnostics rd147 = RetainedDiagnostics.shared();
+            try {
+                long eid = rd147.beginPendingPdfExport("trip-A", "Trip-A.pdf");
+                rd147.clear(); // Simulates backgrounding/recreation/switching trip
+                byte[] pdfBytes = "%PDF-1.4\nstub".getBytes(StandardCharsets.US_ASCII);
+                assert rd147.completePendingPdfExport(eid, pdfBytes);
+                RetainedDiagnostics.PendingPdfExport ready = rd147.consumeReadyPendingPdfExport();
+                assert ready != null && ready.tripId.equals("trip-A") && ready.fileName.equals("Trip-A.pdf")
+                        && Arrays.equals(ready.pdfBytes, pdfBytes);
+                assert rd147.consumeReadyPendingPdfExport() == null : "Must consume pending PDF export exactly once";
+            } finally {
+                rd147.cancelPendingPdfExport(0L);
+            }
+        }
+
+        // 32x (#148). HTTP expiry preservation across reads, conditional 304 revalidation, 7-day fallback, and no premature 25% eviction
+        {
+            File dir148 = new File(System.getProperty("java.io.tmpdir"), "dc_148_" + System.nanoTime());
+            dir148.mkdirs();
+            java.util.concurrent.ExecutorService ex148 = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                final long[] now = {1_700_000_000_000L, 1_000L};
+                final List<String> seenIfNoneMatch = new ArrayList<>();
+                final List<String> seenIfModSince = new ArrayList<>();
+                final java.util.concurrent.atomic.AtomicInteger fetches = new java.util.concurrent.atomic.AtomicInteger(0);
+                final byte[] tilePng = new byte[64];
+                Arrays.fill(tilePng, (byte) 0x7A);
+
+                TileCacheCore core148 = new TileCacheCore(new TileCacheCore.TileFetcher() {
+                    @Override
+                    public TileCacheCore.FetchResponse fetch(int z, int x, int y, String etag, String lm, int ct, int rt) {
+                        fetches.incrementAndGet();
+                        if (etag != null && !etag.isEmpty()) seenIfNoneMatch.add(etag);
+                        if (lm != null && !lm.isEmpty()) seenIfModSince.add(lm);
+                        if (etag != null && etag.equals("\"abc\"")) {
+                            return new TileCacheCore.FetchResponse(304, null, "max-age=7200", "", "\"abc\"", lm);
+                        }
+                        if (x == 1) {
+                            return new TileCacheCore.FetchResponse(200, tilePng, "max-age=3600", "", "\"abc\"", "Wed, 21 Oct 2025 07:28:00 GMT");
+                        }
+                        // Missing expiry metadata -> 7-day fallback
+                        return new TileCacheCore.FetchResponse(200, tilePng, "", "", "", "");
+                    }
+                }, new TileCacheCore.Clock() {
+                    @Override public long nowMs() { return now[0]; }
+                    @Override public long monoMs() { return now[1]; }
+                }, ex148, 350, 16L * 1024 * 1024, TileCacheCore.DEFAULT_FALLBACK_TTL_MS, 30_000L);
+                core148.setRoadMapEnabled(true);
+
+                // Initial fetch with Cache-Control: max-age=3600 & ETag/Last-Modified
+                TileCacheCore.TileData d1 = core148.fetchTileSync(dir148, 12, 1, 1, true, 0L);
+                assert d1 != null && d1.expiresAtMs == now[0] + 3_600_000L;
+                long origExp = d1.expiresAtMs;
+                // Repeated read 1000s later MUST preserve expiry without network
+                now[0] += 1_000_000L;
+                now[1] += 1_000_000L;
+                TileCacheCore.TileData d2 = core148.fetchTileSync(dir148, 12, 1, 1, true, 0L);
+                assert d2 != null && d2.expiresAtMs == origExp && fetches.get() == 1
+                        : "Repeated read must preserve expiry without re-fetching";
+                // Advance past expiry -> triggers conditional request with If-None-Match & If-Modified-Since and honors 304
+                now[0] += 3_000_000L;
+                now[1] += 3_000_000L;
+                TileCacheCore.TileData d3 = core148.fetchTileSync(dir148, 12, 1, 1, true, 0L);
+                assert d3 != null && fetches.get() == 2 && d3.expiresAtMs == now[0] + 7_200_000L;
+                assert seenIfNoneMatch.contains("\"abc\"") && seenIfModSince.contains("Wed, 21 Oct 2025 07:28:00 GMT");
+
+                // Missing expiry uses 7-day fallback; inserting 301 fresh tiles keeps ALL 301 (not 225!)
+                File dir301 = new File(dir148, "sub301");
+                dir301.mkdirs();
+                for (int i = 0; i < 301; i++) {
+                    TileCacheCore.TileData td = core148.fetchTileSync(dir301, 14, 10 + i, 50, true, 0L);
+                    assert td != null && td.expiresAtMs == now[0] + TileCacheCore.DEFAULT_FALLBACK_TTL_MS;
+                }
+                File tileDir301 = new File(dir301, TileCacheCore.TILE_DIR_NAME);
+                int pngCount = 0;
+                for (File f : tileDir301.listFiles()) if (f.getName().endsWith(".png")) pngCount++;
+                assert pngCount == 301 : "301 fresh tiles must NOT be prematurely evicted to 225, got " + pngCount;
+                // Exceeding maxDiskTiles (350) bounds disk storage strictly to <= 350
+                for (int i = 301; i < 365; i++) {
+                    core148.fetchTileSync(dir301, 14, 10 + i, 50, true, 0L);
+                }
+                int boundedCount = 0;
+                for (File f : tileDir301.listFiles()) if (f.getName().endsWith(".png")) boundedCount++;
+                assert boundedCount <= 350 && boundedCount >= 349 : "Cache must stay bounded at 350, got " + boundedCount;
+            } finally {
+                ex148.shutdownNow();
+                deleteDirRecursive(dir148);
+            }
+        }
+
+        // 32y (#149) & 32z (#150). OSM license URL in PDF/HTML + antimeridian date-line crossing in both directions
+        {
+            for (int dir = 0; dir < 2; dir++) {
+                double lonA = (dir == 0) ? -179.999 : 179.999;
+                double lonB = (dir == 0) ? 179.999 : -179.999;
+                List<double[]> dlPts = Arrays.asList(new double[]{0.0, lonA, 60.0}, new double[]{0.0, lonB, 65.0});
+                MapProjection.Viewport vpDl = MapProjection.Viewport.fitRoute(dlPts, 1022.0, 372.0, 32.0, 24);
+                double xA = vpDl.projectX(lonA);
+                double xB = vpDl.projectX(lonB);
+                assert xA >= 30.0 && xA <= 992.0 && xB >= 30.0 && xB <= 992.0
+                        : "Date-line dir=" + dir + " endpoints must stay inside viewport: xA=" + xA + " xB=" + xB;
+                assert vpDl.zoom >= 15 && vpDl.tileCount() <= 24 : "Date-line zoom=" + vpDl.zoom + " tiles=" + vpDl.tileCount();
+
+                // Verify direct 2-point Viewport.fit also unwraps antimeridian
+                MapProjection.Viewport vpFit = MapProjection.Viewport.fit(0.0, 0.0, -179.999, 179.999, 1022.0, 372.0, 32.0, 24);
+                assert vpFit.projectX(-179.999) >= 30.0 && vpFit.projectX(179.999) <= 992.0;
+
+                // Verify PDF (offline vector AND road-map bgMap with #149 license URL) + HTML (#149 + #150)
+                TripRecorder dlRec = new TripRecorder(t0, "2026-12-28 18:00:00 +0100", InspectionReport.APP_VERSION);
+                dlRec.record(t0, "t0", Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "Engine", false)),
+                        gpsFix(t0, 0.0, lonA, 5.0, 60.0, 4.0f));
+                dlRec.record(t0 + 10_000L, "t10", Collections.singletonList(
+                        new VehicleCheck.TelemetryItem("Vehicle speed", "65 km/h", "Engine", false)),
+                        gpsFix(t0 + 10_000L, 0.0, lonB, 5.0, 65.0, 4.0f));
+                TripRecorder.TripSummary dlSum = dlRec.buildSummary("Done", t0 + 10_000L, "end");
+                byte[] offlinePdf = TripReport.pdfBytes(dlSum);
+                assertValidPdf(offlinePdf, 1);
+                assertPdfBodyWithinBounds(offlinePdf);
+                assert !extractPdfText(offlinePdf).contains("openstreetmap.org/copyright")
+                        : "Offline vector PDF should not claim OSM tile attribution";
+
+                byte[] fakeJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10,
+                        'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, (byte) 0xFF, (byte) 0xD9};
+                PdfReportWriter.MapBackgroundImage dlBg = new PdfReportWriter.MapBackgroundImage(fakeJpeg, 1022, 372, vpDl);
+                byte[] roadPdf = TripReport.pdfBytes(dlSum, dlBg);
+                assertValidPdf(roadPdf, 1);
+                assertPdfBodyWithinBounds(roadPdf);
+                String roadText = extractPdfText(roadPdf);
+                assert roadText.contains("OpenStreetMap contributors")
+                        && roadText.contains("https://www.openstreetmap.org/copyright")
+                        : "Road-map PDF must print contributor credit and full license URL: " + roadText;
+
+                String dlHtml = TripReport.formatHtml(dlSum);
+                assert dlHtml.contains("https://www.openstreetmap.org/copyright")
+                        && dlHtml.contains("id=\"osmAttr\" style=\"display:none\"")
+                        && dlHtml.contains("function nearestLon(")
+                        : "HTML must include hidden-when-offline OSM copyright link and date-line nearestLon";
+            }
+        }
+    }
+
+    private static TripRecorder.GpsFix gpsFix(long tsMs, double lat, double lon, double altM, double speedKmh, float accM) {
+        return new TripRecorder.GpsFix(tsMs, lat, lon, altM, true, speedKmh, true, 0f, false, accM, true, "gps");
+    }
+
+    private static void deleteDirRecursive(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File c : children) {
+                if (c.isDirectory()) deleteDirRecursive(c);
+                else c.delete();
+            }
+        }
+        dir.delete();
     }
 
     /**

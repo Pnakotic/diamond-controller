@@ -37,10 +37,19 @@ final class WriteSessionHost {
         final boolean transportConnected;
         final boolean forceCancelled;
         final boolean preflightRefused;
+        final String adapterAddress;
 
         Completion(Mode mode, String started, String message, String summaryText,
                    Etacs.Capture capture, Etacs.WriteOutcome outcome,
                    boolean transportConnected, boolean forceCancelled, boolean preflightRefused) {
+            this(mode, started, message, summaryText, capture, outcome,
+                    transportConnected, forceCancelled, preflightRefused, "");
+        }
+
+        Completion(Mode mode, String started, String message, String summaryText,
+                   Etacs.Capture capture, Etacs.WriteOutcome outcome,
+                   boolean transportConnected, boolean forceCancelled, boolean preflightRefused,
+                   String adapterAddress) {
             this.mode = mode;
             this.started = started == null ? "" : started;
             this.message = message == null ? "" : message;
@@ -50,6 +59,7 @@ final class WriteSessionHost {
             this.transportConnected = transportConnected;
             this.forceCancelled = forceCancelled;
             this.preflightRefused = preflightRefused;
+            this.adapterAddress = adapterAddress == null ? "" : adapterAddress.trim();
         }
     }
 
@@ -88,7 +98,7 @@ final class WriteSessionHost {
                                VehicleCheck.WriteRequest writeReq,
                                Etacs.Sleeper sleeper, Etacs.BackupSink backupSink,
                                long timeoutMs, Listener initialListener) {
-        return start(mode, started, transport, writeReq, null, sleeper, backupSink, timeoutMs, initialListener);
+        return start(mode, started, transport, writeReq, null, sleeper, backupSink, timeoutMs, initialListener, "");
     }
 
     synchronized boolean start(Mode mode, String started, Transport transport,
@@ -96,13 +106,21 @@ final class WriteSessionHost {
                                VehicleCheck.ClearRequest clearReq,
                                Etacs.Sleeper sleeper, Etacs.BackupSink backupSink,
                                long timeoutMs, Listener initialListener) {
+        return start(mode, started, transport, writeReq, clearReq, sleeper, backupSink, timeoutMs, initialListener, "");
+    }
+
+    synchronized boolean start(Mode mode, String started, Transport transport,
+                               VehicleCheck.WriteRequest writeReq,
+                               VehicleCheck.ClearRequest clearReq,
+                               Etacs.Sleeper sleeper, Etacs.BackupSink backupSink,
+                               long timeoutMs, Listener initialListener, String adapterAddress) {
         if (!VehicleCheck.isWriteMode(mode)) {
             throw new IllegalArgumentException("WriteSessionHost only hosts write modes: " + mode);
         }
         if (active != null) return false;
         pendingCompletion = null;
         listener = initialListener;
-        ActiveWrite job = new ActiveWrite(mode, started, transport, writeReq, clearReq, sleeper, backupSink, timeoutMs);
+        ActiveWrite job = new ActiveWrite(mode, started, transport, writeReq, clearReq, sleeper, backupSink, timeoutMs, adapterAddress);
         active = job;
         Thread worker = new Thread(job, "etacs-write-session");
         worker.start();
@@ -214,6 +232,7 @@ final class WriteSessionHost {
         final Etacs.Sleeper sleeper;
         final Etacs.BackupSink backupSink;
         final long timeoutMs;
+        final String adapterAddress;
         final CountDownLatch doneLatch = new CountDownLatch(1);
         volatile boolean cancelled;
         volatile boolean forceCancelled;
@@ -223,7 +242,7 @@ final class WriteSessionHost {
 
         ActiveWrite(Mode mode, String started, Transport transport,
                     VehicleCheck.WriteRequest writeReq, VehicleCheck.ClearRequest clearReq,
-                    Etacs.Sleeper sleeper, Etacs.BackupSink backupSink, long timeoutMs) {
+                    Etacs.Sleeper sleeper, Etacs.BackupSink backupSink, long timeoutMs, String adapterAddress) {
             this.mode = mode;
             this.started = started == null ? "" : started;
             this.transport = transport;
@@ -232,6 +251,7 @@ final class WriteSessionHost {
             this.sleeper = sleeper;
             this.backupSink = backupSink;
             this.timeoutMs = timeoutMs;
+            this.adapterAddress = adapterAddress == null ? "" : adapterAddress.trim();
         }
 
         void watchTimeout() {
@@ -307,7 +327,7 @@ final class WriteSessionHost {
                 finalSummary = summaryText;
             }
             finishJob(this, new Completion(mode, started, result, finalSummary, cap, outcome,
-                    linked, forceCancelled, preflightRefused));
+                    linked, forceCancelled, preflightRefused, adapterAddress));
         }
     }
 }

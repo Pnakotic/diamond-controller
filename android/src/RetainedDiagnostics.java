@@ -58,12 +58,96 @@ final class RetainedDiagnostics {
         }
     }
 
+    static final class PendingPdfExport {
+        final long exportId;
+        final String tripId;
+        final String fileName;
+        final byte[] pdfBytes;
+        final boolean inProgress;
+        final boolean ready;
+        final boolean cancelled;
+
+        PendingPdfExport(long exportId, String tripId, String fileName, byte[] pdfBytes,
+                         boolean inProgress, boolean ready, boolean cancelled) {
+            this.exportId = exportId;
+            this.tripId = tripId == null ? "" : tripId;
+            this.fileName = fileName == null ? "" : fileName;
+            this.pdfBytes = pdfBytes;
+            this.inProgress = inProgress;
+            this.ready = ready;
+            this.cancelled = cancelled;
+        }
+    }
+
     private static final RetainedDiagnostics SHARED = new RetainedDiagnostics();
 
     static RetainedDiagnostics shared() { return SHARED; }
 
     private long nextToken = 1L;
+    private long nextPdfExportId = 1L;
     private Snapshot current;
+    private TripRecorder.TripSummary unsavedTripRecovery;
+    private PendingPdfExport pendingPdfExport;
+
+    synchronized void setUnsavedTripRecovery(TripRecorder.TripSummary summary) {
+        this.unsavedTripRecovery = (summary != null && summary.totalSamples > 0) ? summary : null;
+    }
+
+    synchronized TripRecorder.TripSummary unsavedTripRecovery() {
+        return unsavedTripRecovery;
+    }
+
+    synchronized boolean hasUnsavedTripRecovery() {
+        return unsavedTripRecovery != null;
+    }
+
+    synchronized void clearUnsavedTripRecovery() {
+        unsavedTripRecovery = null;
+    }
+
+    /** Begins tracking an async trip PDF export independently of UI scan tokens (#147). */
+    synchronized long beginPendingPdfExport(String tripId, String fileName) {
+        long id = nextPdfExportId++;
+        pendingPdfExport = new PendingPdfExport(id, tripId, fileName, null, true, false, false);
+        return id;
+    }
+
+    /** Publishes generated PDF bytes for an active export if it has not been superseded or cancelled (#147). */
+    synchronized boolean completePendingPdfExport(long exportId, byte[] pdfBytes) {
+        if (pendingPdfExport == null || pendingPdfExport.exportId != exportId || pendingPdfExport.cancelled) {
+            return false;
+        }
+        if (pdfBytes == null || pdfBytes.length == 0) {
+            pendingPdfExport = null;
+            return false;
+        }
+        pendingPdfExport = new PendingPdfExport(
+                exportId, pendingPdfExport.tripId, pendingPdfExport.fileName,
+                pdfBytes, false, true, false);
+        return true;
+    }
+
+    /** Consumes a completed pending PDF export exactly once so the save picker resumes cleanly (#147). */
+    synchronized PendingPdfExport consumeReadyPendingPdfExport() {
+        if (pendingPdfExport == null || !pendingPdfExport.ready || pendingPdfExport.cancelled
+                || pendingPdfExport.pdfBytes == null || pendingPdfExport.pdfBytes.length == 0) {
+            return null;
+        }
+        PendingPdfExport ready = pendingPdfExport;
+        pendingPdfExport = null;
+        return ready;
+    }
+
+    synchronized PendingPdfExport peekPendingPdfExport() {
+        return pendingPdfExport;
+    }
+
+    synchronized void cancelPendingPdfExport(long exportId) {
+        if (pendingPdfExport == null) return;
+        if (exportId <= 0L || pendingPdfExport.exportId == exportId) {
+            pendingPdfExport = null;
+        }
+    }
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
                            VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog) {

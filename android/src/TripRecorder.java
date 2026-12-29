@@ -23,6 +23,40 @@ final class TripRecorder {
     static final String FILE_EXT = ".dctrip";
     static final String FORMAT_V1 = "#DCTRIP-1";
     static final String FORMAT_V2 = "#DCTRIP-2";
+    static final String FORMAT_V3 = "#DCTRIP-3";
+    static final long EGR_STREAK_MAX_GAP_MS = 10_000L;
+
+    /**
+     * Resolves the stable vehicle profile key for a new trip recording (#135).
+     * Never inherits another adapter's remembered profile, an unverified moved adapter's old profile,
+     * an unrelated offline capture, or private nicknames. Returns "OBD Vehicle" unless explicitly
+     * selected by the user or verified live on the current connection.
+     */
+    static String resolveTripProfile(String explicitProfileKey, String verifiedLiveProfileKey) {
+        String explicit = sanitizeStableProfileKey(explicitProfileKey);
+        if (!explicit.isEmpty()) return explicit;
+        String verified = sanitizeStableProfileKey(verifiedLiveProfileKey);
+        if (!verified.isEmpty()) return verified;
+        return "OBD Vehicle";
+    }
+
+    static String sanitizeStableProfileKey(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim().replace('\n', ' ').replace('\r', ' ').replace('\t', ' ').replace('|', '/');
+        if (t.isEmpty() || "OBD Vehicle".equalsIgnoreCase(t)) return "";
+        return t;
+    }
+
+    /** Formats a UI display label combining an optional local nickname with the stable profile key without mutating the key (#135). */
+    static String formatVehicleDisplayLabel(String profileKey, String maskedVin, String localNickname) {
+        String stable = (profileKey == null || profileKey.trim().isEmpty()) ? "OBD Vehicle" : profileKey.trim();
+        String mv = BackupLibrary.maskVin(maskedVin);
+        if (!mv.isEmpty() && !stable.contains(mv)) {
+            stable = stable + " · " + mv;
+        }
+        String nick = localNickname == null ? "" : localNickname.trim();
+        return nick.isEmpty() ? stable : (nick + " (" + stable + ")");
+    }
 
     enum FuelType {
         UNKNOWN("unknown"),
@@ -56,7 +90,9 @@ final class TripRecorder {
         MAF("Air mass flow"),
         FUEL_RATE("Engine fuel rate"),
         LOAD("Engine load"),
+        COMMANDED_EGR("Commanded EGR"),
         EGR_ERROR("EGR error"),
+        PEDAL_D("Pedal position D"),
         VOLTAGE("Adapter voltage", "ECU voltage"),
         ALTITUDE("Altitude");
 
@@ -247,7 +283,7 @@ final class TripRecorder {
 
         String formatVal(double v) {
             String num;
-            if (Math.abs(v - Math.rint(v)) < 0.05 && (unit.equals("rpm") || unit.equals("km/h") || unit.equals("kPa") || unit.equals("s") || unit.equals("km") || unit.equals("min"))) {
+            if (Math.abs(v - Math.rint(v)) < 0.05 && (unit.isEmpty() || unit.equals("rpm") || unit.equals("km/h") || unit.equals("kPa") || unit.equals("s") || unit.equals("km") || unit.equals("min"))) {
                 num = Long.toString(Math.round(v));
             } else if (unit.equals("V") || unit.equals("L/h") || unit.equals("g/s")) {
                 num = String.format(Locale.ROOT, "%.2f", v);
@@ -265,7 +301,9 @@ final class TripRecorder {
         final int gpsFixCount;
         final double distanceKm;
         final double currentSpeedKmh;
+        final boolean hasSpeed;
         final double currentRpm;
+        final boolean hasRpm;
         final String gpsStatus;
         final String latestAlert;
         final int alertCount;
@@ -275,24 +313,45 @@ final class TripRecorder {
                   double distanceKm, double currentSpeedKmh, double currentRpm,
                   String gpsStatus, String latestAlert, int alertCount,
                   List<VehicleCheck.TelemetryItem> latestItems) {
+            this(running, elapsedMs, totalSamples, gpsFixCount, distanceKm,
+                    currentSpeedKmh, !Double.isNaN(currentSpeedKmh),
+                    currentRpm, !Double.isNaN(currentRpm),
+                    gpsStatus, latestAlert, alertCount, latestItems);
+        }
+
+        LiveState(boolean running, long elapsedMs, int totalSamples, int gpsFixCount,
+                  double distanceKm, double currentSpeedKmh, boolean hasSpeed,
+                  double currentRpm, boolean hasRpm,
+                  String gpsStatus, String latestAlert, int alertCount,
+                  List<VehicleCheck.TelemetryItem> latestItems) {
             this.running = running;
             this.elapsedMs = elapsedMs;
             this.totalSamples = totalSamples;
             this.gpsFixCount = gpsFixCount;
             this.distanceKm = distanceKm;
-            this.currentSpeedKmh = currentSpeedKmh;
-            this.currentRpm = currentRpm;
+            this.hasSpeed = hasSpeed && !Double.isNaN(currentSpeedKmh);
+            this.currentSpeedKmh = this.hasSpeed ? currentSpeedKmh : Double.NaN;
+            this.hasRpm = hasRpm && !Double.isNaN(currentRpm);
+            this.currentRpm = this.hasRpm ? currentRpm : Double.NaN;
             this.gpsStatus = gpsStatus == null ? "" : gpsStatus;
             this.latestAlert = latestAlert == null ? "" : latestAlert;
             this.alertCount = alertCount;
             this.latestItems = Collections.unmodifiableList(new ArrayList<>(latestItems));
         }
 
+        String formattedSpeed() {
+            return hasSpeed ? (Math.round(currentSpeedKmh) + " km/h") : "—";
+        }
+
+        String formattedRpm() {
+            return hasRpm ? Long.toString(Math.round(currentRpm)) : "—";
+        }
+
         String notificationLine() {
             StringBuilder sb = new StringBuilder();
             sb.append(formatDuration(elapsedMs))
               .append(" · ").append(String.format(Locale.ROOT, "%.1f km", distanceKm))
-              .append(" · ").append(Math.round(currentSpeedKmh)).append(" km/h");
+              .append(" · ").append(hasSpeed ? (Math.round(currentSpeedKmh) + " km/h") : "Speed —");
             if (!gpsStatus.isEmpty()) sb.append(" · ").append(gpsStatus);
             return sb.toString();
         }
@@ -337,11 +396,13 @@ final class TripRecorder {
         final double avgFuelL100Km;
         final String fuelSource;
         final int fuelCoveragePct;
+        final int pairedFuelDistCoveragePct;
         final int gpsCoveragePct;
         final long[] speedZoneMs; // [idle, city 1-50, rural 50-90, highway 90+]
         final long[] rpmBandMs;   // [<1000, 1000-2000, 2000-3000, >=3000]
         final Map<String, ChannelStats> channels;
         final List<AlertEvent> alertEvents;
+        final int totalObservedAlerts;
         final List<Sample> samples;
         final String savedFileName;
         final boolean compacted;
@@ -361,6 +422,38 @@ final class TripRecorder {
                     int fuelCoveragePct, int gpsCoveragePct,
                     long[] speedZoneMs, long[] rpmBandMs,
                     Map<String, ChannelStats> channels, List<AlertEvent> alertEvents,
+                    List<Sample> samples, String savedFileName, boolean compacted, boolean truncated) {
+            this(tripId, appVersion, startedIso, endedIso, stopReason,
+                    adapterInfo, profileKey, maskedVin, supportedPids,
+                    startMilSummary, endMilSummary, fuelType,
+                    durationMs, movingTimeMs, idleTimeMs,
+                    totalSamples, gpsFixCount, sampleRateHz,
+                    gpsDistanceKm, obdDistanceKm, distanceKm, distanceSource,
+                    avgSpeedKmh, avgMovingSpeedKmh, maxSpeedKmh, maxGpsSpeedKmh,
+                    hasSpeedoOffset, speedoOffsetPct,
+                    hasAltitude, elevationGainM, elevationLossM,
+                    minAltitudeM, maxAltitudeM,
+                    estimatedFuelLiters, avgFuelL100Km, fuelSource,
+                    fuelCoveragePct, fuelCoveragePct, gpsCoveragePct,
+                    speedZoneMs, rpmBandMs,
+                    channels, alertEvents, alertEvents == null ? 0 : alertEvents.size(),
+                    samples, savedFileName, compacted, truncated);
+        }
+
+        TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
+                    String adapterInfo, String profileKey, String maskedVin, String supportedPids,
+                    String startMilSummary, String endMilSummary, FuelType fuelType,
+                    long durationMs, long movingTimeMs, long idleTimeMs,
+                    int totalSamples, int gpsFixCount, double sampleRateHz,
+                    double gpsDistanceKm, double obdDistanceKm, double distanceKm, String distanceSource,
+                    double avgSpeedKmh, double avgMovingSpeedKmh, double maxSpeedKmh, double maxGpsSpeedKmh,
+                    boolean hasSpeedoOffset, double speedoOffsetPct,
+                    boolean hasAltitude, double elevationGainM, double elevationLossM,
+                    double minAltitudeM, double maxAltitudeM,
+                    double estimatedFuelLiters, double avgFuelL100Km, String fuelSource,
+                    int fuelCoveragePct, int pairedFuelDistCoveragePct, int gpsCoveragePct,
+                    long[] speedZoneMs, long[] rpmBandMs,
+                    Map<String, ChannelStats> channels, List<AlertEvent> alertEvents, int totalObservedAlerts,
                     List<Sample> samples, String savedFileName, boolean compacted, boolean truncated) {
             this.tripId = tripId == null ? "" : tripId;
             this.appVersion = appVersion == null ? InspectionReport.APP_VERSION : appVersion;
@@ -400,6 +493,7 @@ final class TripRecorder {
             this.avgFuelL100Km = avgFuelL100Km;
             this.fuelSource = fuelSource == null ? "" : fuelSource;
             this.fuelCoveragePct = Math.max(0, Math.min(100, fuelCoveragePct));
+            this.pairedFuelDistCoveragePct = Math.max(0, Math.min(100, pairedFuelDistCoveragePct));
             this.gpsCoveragePct = Math.max(0, Math.min(100, gpsCoveragePct));
             this.speedZoneMs = speedZoneMs != null && speedZoneMs.length == 4 ? speedZoneMs.clone() : new long[4];
             this.rpmBandMs = rpmBandMs != null && rpmBandMs.length == 4 ? rpmBandMs.clone() : new long[4];
@@ -412,6 +506,7 @@ final class TripRecorder {
             this.channels = Collections.unmodifiableMap(chCopy);
             this.alertEvents = alertEvents == null ? Collections.<AlertEvent>emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(alertEvents));
+            this.totalObservedAlerts = Math.max(this.alertEvents.size(), totalObservedAlerts);
             this.samples = samples == null ? Collections.<Sample>emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(samples));
             this.savedFileName = savedFileName == null ? "" : savedFileName;
@@ -426,14 +521,94 @@ final class TripRecorder {
                     gpsDistanceKm, obdDistanceKm, distanceKm, distanceSource, avgSpeedKmh, avgMovingSpeedKmh,
                     maxSpeedKmh, maxGpsSpeedKmh, hasSpeedoOffset, speedoOffsetPct,
                     hasAltitude, elevationGainM, elevationLossM, minAltitudeM, maxAltitudeM,
-                    estimatedFuelLiters, avgFuelL100Km, fuelSource, fuelCoveragePct, gpsCoveragePct,
-                    speedZoneMs, rpmBandMs, channels, alertEvents, samples, fileName, compacted, truncated);
+                    estimatedFuelLiters, avgFuelL100Km, fuelSource, fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
+                    speedZoneMs, rpmBandMs, channels, alertEvents, totalObservedAlerts, samples, fileName, compacted, truncated);
         }
 
         /** Formats vehicle title without duplicating maskedVin when profileKey already embeds it (#119). */
         String vehicleHeaderLabel() {
             if (maskedVin.isEmpty() || profileKey.contains(maskedVin)) return profileKey;
             return profileKey + " · " + maskedVin;
+        }
+
+        int criticalAlertCount() {
+            int n = 0;
+            for (AlertEvent ae : alertEvents) {
+                if (ae.level == SensorAlerts.Level.CRITICAL) n++;
+            }
+            return n;
+        }
+
+        /**
+         * Returns up to maxDisplay alerts while guaranteeing CRITICAL events are never crowded out
+         * by earlier warnings (#133). Selected events are returned in chronological order.
+         */
+        List<AlertEvent> prioritizedAlerts(int maxDisplay) {
+            if (maxDisplay <= 0 || alertEvents.isEmpty()) return Collections.emptyList();
+            if (alertEvents.size() <= maxDisplay) return alertEvents;
+            boolean[] pick = new boolean[alertEvents.size()];
+            int picked = 0;
+            // 1. All CRITICAL events first (chronological)
+            for (int i = 0; i < alertEvents.size() && picked < maxDisplay; i++) {
+                if (alertEvents.get(i).level == SensorAlerts.Level.CRITICAL) {
+                    pick[i] = true;
+                    picked++;
+                }
+            }
+            // 2. Then WARN events
+            for (int i = 0; i < alertEvents.size() && picked < maxDisplay; i++) {
+                if (!pick[i] && alertEvents.get(i).level == SensorAlerts.Level.WARN) {
+                    pick[i] = true;
+                    picked++;
+                }
+            }
+            // 3. Fill remaining slots with INFO events
+            for (int i = 0; i < alertEvents.size() && picked < maxDisplay; i++) {
+                if (!pick[i]) {
+                    pick[i] = true;
+                    picked++;
+                }
+            }
+            List<AlertEvent> out = new ArrayList<>(picked);
+            for (int i = 0; i < alertEvents.size(); i++) {
+                if (pick[i]) out.add(alertEvents.get(i));
+            }
+            return out;
+        }
+
+        /**
+         * Reports 1-byte OBD MAP (01 0B) boost measurement range limitations at the observed ambient
+         * barometric pressure, plus whether MAP hit its 255 kPa ceiling during the trip (#140).
+         */
+        String boostMeasurementNote() {
+            ChannelStats boostCs = channelFor(ChannelKey.BOOST);
+            if (boostCs == null || boostCs.count == 0) return "";
+            ChannelStats baroCs = channels.get("Barometric pressure");
+            String rangeNote = "";
+            if (baroCs != null && baroCs.count > 0) {
+                rangeNote = SensorAlerts.boostRangeLimitationNote((int) Math.round(baroCs.avg()));
+            }
+            boolean hitCeiling = false;
+            ChannelStats mapCs = channels.get("Manifold absolute pressure");
+            if (mapCs != null && mapCs.count > 0 && mapCs.max >= SensorAlerts.MAP_1BYTE_MAX_KPA) {
+                hitCeiling = true;
+            }
+            if (!hitCeiling) {
+                for (Sample s : samples) {
+                    String bv = s.values.get("Boost (gauge)");
+                    if (bv != null && bv.contains("MAP 255 kPa ceiling")) {
+                        hitCeiling = true;
+                        break;
+                    }
+                }
+            }
+            if (hitCeiling && !rangeNote.isEmpty()) {
+                return "MAP reached 255 kPa ceiling (" + rangeNote + ")";
+            }
+            if (hitCeiling) {
+                return "1-byte OBD MAP (01 0B) reached 255 kPa ceiling during trip; actual peak boost may exceed displayed value";
+            }
+            return rangeNote;
         }
 
         ChannelStats channelFor(ChannelKey key) {
@@ -550,6 +725,7 @@ final class TripRecorder {
     private final String tripId;
     private final String appVersion;
     private final long startWallMs;
+    private final long startMonoMs;
     private final String startedIso;
     private String adapterInfo = "";
     private String profileKey = "OBD Vehicle";
@@ -560,8 +736,9 @@ final class TripRecorder {
     private FuelType fuelType = FuelType.UNKNOWN;
     private boolean fuelTypeExplicit;
 
-    private long firstSampleMs = -1L;
-    private long lastSampleMs = -1L;
+    private long firstSampleMonoMs = -1L;
+    private long lastSampleMonoMs = -1L;
+    private long lastElapsedMs = 0L;
     private int totalSamples;
     private int gpsFixCount;
     private long movingTimeMs;
@@ -585,23 +762,44 @@ final class TripRecorder {
     private double estimatedFuelLiters;
     private boolean usedEcuFuelRate;
     private boolean usedMafFuel;
+    private boolean usedLoadAdjustedDieselMaf;
     private long fuelCoveredTimeMs;
+    private double pairedFuelLiters;
+    private double pairedDistanceKm;
+    private long pairedFuelDistTimeMs;
+    private int egrAlertStreak;
+    private long lastEgrEligibleElapsedMs = -1L;
     private final long[] speedZoneMs = new long[4];
     private final long[] rpmBandMs = new long[4];
 
     private GpsFix lastValidGps;
     private long lastSeenGpsTimestampMs = Long.MIN_VALUE;
-    private boolean gpsDroppedSinceLastFix;
+    private boolean gpsRealOutage;
+    private long elapsedSinceLastGpsMs;
+    private double pendingHeldObdKm;
+    private long pendingHeldObdMs;
+    private double pendingHeldFuelLiters;
+    private long pendingHeldFuelMs;
+    private double pendingHeldObdPairedFuelLiters;
+    private double pendingHeldObdPairedDistKm;
+    private long pendingHeldObdPairedMs;
     private boolean compacted;
     private final Map<String, ChannelStats> channels = new LinkedHashMap<>();
     private final List<AlertEvent> alertEvents = new ArrayList<>();
+    private int totalObservedAlerts;
     private final Map<String, Long> alertCooldownMs = new HashMap<>();
     private final Map<String, SensorAlerts.Level> lastAlertLevel = new HashMap<>();
+    private final Map<String, SensorAlerts.Level> lastLoggedAlertLevel = new HashMap<>();
     private final List<Sample> samples = new ArrayList<>();
     private String latestAlert = "";
 
     TripRecorder(long startWallMs, String startedIso, String appVersion) {
+        this(startWallMs, startWallMs, startedIso, appVersion);
+    }
+
+    TripRecorder(long startWallMs, long startMonoMs, String startedIso, String appVersion) {
         this.startWallMs = startWallMs;
+        this.startMonoMs = startMonoMs;
         this.startedIso = startedIso == null ? formatIso(startWallMs) : startedIso;
         this.appVersion = appVersion == null ? InspectionReport.APP_VERSION : appVersion;
         this.tripId = String.format(Locale.ROOT, "T%d", startWallMs);
@@ -650,11 +848,44 @@ final class TripRecorder {
         }
     }
 
+    private void clearPendingHeld() {
+        pendingHeldObdKm = 0.0;
+        pendingHeldObdMs = 0L;
+        pendingHeldFuelLiters = 0.0;
+        pendingHeldFuelMs = 0L;
+        pendingHeldObdPairedFuelLiters = 0.0;
+        pendingHeldObdPairedDistKm = 0.0;
+        pendingHeldObdPairedMs = 0L;
+    }
+
+    private void flushPendingHeldObdFallback() {
+        if (pendingHeldObdMs > 0L) {
+            fusedDistanceKm += pendingHeldObdKm;
+            obdFallbackTimeMs += pendingHeldObdMs;
+            distanceCoveredTimeMs += pendingHeldObdMs;
+        }
+        if (pendingHeldObdPairedMs > 0L) {
+            pairedFuelLiters += pendingHeldObdPairedFuelLiters;
+            pairedDistanceKm += pendingHeldObdPairedDistKm;
+            pairedFuelDistTimeMs += pendingHeldObdPairedMs;
+        }
+        clearPendingHeld();
+    }
+
     synchronized LiveState record(long nowMs, String isoTime, List<VehicleCheck.TelemetryItem> items, GpsFix gps) {
-        if (firstSampleMs < 0L) firstSampleMs = nowMs;
-        long elapsedMs = Math.max(0L, nowMs - firstSampleMs);
-        long dtMs = (lastSampleMs >= 0L) ? Math.max(0L, Math.min(15000L, nowMs - lastSampleMs)) : 0L;
-        lastSampleMs = nowMs;
+        return record(nowMs, nowMs, isoTime, items, gps);
+    }
+
+    synchronized LiveState record(long wallMs, long monoMs, String isoTime,
+                                  List<VehicleCheck.TelemetryItem> items, GpsFix gps) {
+        if (firstSampleMonoMs < 0L) firstSampleMonoMs = monoMs;
+        long rawElapsed = Math.max(0L, monoMs - firstSampleMonoMs);
+        long elapsedMs = Math.max(lastElapsedMs, rawElapsed);
+        long dtMs = (lastSampleMonoMs >= 0L) ? Math.max(0L, Math.min(15000L, monoMs - lastSampleMonoMs)) : 0L;
+        if (lastSampleMonoMs < 0L || monoMs > lastSampleMonoMs) {
+            lastSampleMonoMs = monoMs;
+        }
+        lastElapsedMs = elapsedMs;
         totalSamples++;
 
         Map<String, String> valMap = new LinkedHashMap<>();
@@ -666,14 +897,19 @@ final class TripRecorder {
         double rpm = Double.NaN;
         double fuelRateLh = Double.NaN;
         double mafGs = Double.NaN;
+        double engineLoadPct = Double.NaN;
+        double pedalDPct = Double.NaN;
+        double commandedEgrPct = Double.NaN;
+        boolean sawMeasuredEgrErrorThisCycle = false;
 
-        // Validate GPS freshness and uniqueness (#104):
+        // Validate GPS freshness and uniqueness (#104, #130):
         //  - Reject fixes older than GPS_STALE_MS relative to sample time.
-        //  - Separate display reuse (same timestampMs) from a genuinely new GPS fix.
+        //  - Distinguish a recent held fix (same timestampMs while OBD polls faster than GPS)
+        //    from a genuinely new GPS fix or a true GPS outage.
         GpsFix freshCandidate = null;
         boolean reusedRecentGps = false;
         if (gps != null && gps.validCoords()) {
-            long ageMs = gps.timestampMs > 0L ? (nowMs - gps.timestampMs) : 0L;
+            long ageMs = gps.timestampMs > 0L ? (wallMs - gps.timestampMs) : 0L;
             if (ageMs >= -5_000L && ageMs <= GPS_STALE_MS) {
                 if (gps.timestampMs > lastSeenGpsTimestampMs) {
                     freshCandidate = gps;
@@ -694,12 +930,16 @@ final class TripRecorder {
             }
         }
 
-        // First scan Engine monitor so explicit compression/spark ignition is applied before MAF fuel math (#105).
+        // Pre-scan Engine monitor (ignition type) and Commanded EGR (to suppress closed-EGR transition math spikes).
         if (items != null) {
             for (VehicleCheck.TelemetryItem it : items) {
-                if (it != null && "Engine monitor".equals(it.label) && it.value != null
-                        && InspectionReport.isMeasuredValue(it.value)) {
+                if (it == null || it.label == null || it.value == null
+                        || !InspectionReport.isMeasuredValue(it.value)) continue;
+                if ("Engine monitor".equals(it.label)) {
                     applyMonitorIgnitionType(it.value);
+                } else if (ChannelKey.COMMANDED_EGR.matches(it.label)) {
+                    double v = SensorAlerts.parseLeadingNumber(it.value);
+                    if (!Double.isNaN(v)) commandedEgrPct = v;
                 }
             }
         }
@@ -729,9 +969,35 @@ final class TripRecorder {
                             fuelRateLh = parsed;
                         } else if (ChannelKey.MAF.matches(it.label)) {
                             mafGs = parsed;
+                        } else if (ChannelKey.LOAD.matches(it.label)) {
+                            engineLoadPct = parsed;
+                        } else if (ChannelKey.PEDAL_D.matches(it.label)) {
+                            pedalDPct = parsed;
                         }
                     }
                     SensorAlerts.Alert al = SensorAlerts.evaluate(it.label, it.value);
+                    if (ChannelKey.EGR_ERROR.matches(it.label) && !Double.isNaN(parsed)) {
+                        sawMeasuredEgrErrorThisCycle = true;
+                        // On diesel ECUs, (Actual - Commanded) / Commanded blows up to ±100% during 1-sample transitions
+                        // when Commanded EGR is near 0%. Gate on Commanded EGR >= 10%, >= 3 consecutive samples,
+                        // and reset across prolonged polling gaps (#141).
+                        boolean closedEgr = !Double.isNaN(commandedEgrPct) && commandedEgrPct < 10.0;
+                        if (lastEgrEligibleElapsedMs >= 0L
+                                && (elapsedMs - lastEgrEligibleElapsedMs) > EGR_STREAK_MAX_GAP_MS) {
+                            egrAlertStreak = 0;
+                        }
+                        if (al.isActive() && !closedEgr) {
+                            egrAlertStreak++;
+                            lastEgrEligibleElapsedMs = elapsedMs;
+                            if (egrAlertStreak < 3) {
+                                al = SensorAlerts.Alert.NONE;
+                            }
+                        } else {
+                            egrAlertStreak = 0;
+                            lastEgrEligibleElapsedMs = -1L;
+                            al = SensorAlerts.Alert.NONE;
+                        }
+                    }
                     if (al.isActive()) {
                         activeAlerts.add(it.label + ": " + al.message);
                         if (recordAlertEvent(elapsedMs, isoTime, it.label, it.value, al.level, al.message, newValidGps)) {
@@ -745,8 +1011,74 @@ final class TripRecorder {
                 }
             }
         }
+        // Evaluate EGR debounce eligibility once per cycle: missing or invalid EGR error resets the streak (#141).
+        if (!sawMeasuredEgrErrorThisCycle) {
+            egrAlertStreak = 0;
+            lastEgrEligibleElapsedMs = -1L;
+        }
 
-        // GPS analytics: count ONLY unique fresh fixes (#104) and integrate disjoint intervals (#101).
+        // Per-interval fuel integration (#105, #106, #142): computed before distance pairing (#131).
+        double dtHours = dtMs / 3600000.0;
+        boolean fuelCoveredThisInterval = false;
+        double intervalFuelLiters = 0.0;
+        if (dtMs > 0L) {
+            if (!Double.isNaN(fuelRateLh) && fuelRateLh >= 0.0) {
+                intervalFuelLiters = fuelRateLh * dtHours;
+                estimatedFuelLiters += intervalFuelLiters;
+                usedEcuFuelRate = true;
+                fuelCoveredTimeMs += dtMs;
+                fuelCoveredThisInterval = true;
+            } else if (!Double.isNaN(mafGs) && mafGs >= 0.0) {
+                boolean useDieselFormula = (fuelType == FuelType.DIESEL);
+                if (useDieselFormula) {
+                    boolean zeroPedalMoving = !Double.isNaN(pedalDPct) && pedalDPct <= 1.0
+                            && !Double.isNaN(obdSpeed) && obdSpeed > 10.0;
+                    // Require positive measured load evidence before inferring diesel overrun fuel cut (#142).
+                    boolean decelOverrun = zeroPedalMoving && !Double.isNaN(engineLoadPct) && engineLoadPct <= 5.0;
+                    if (decelOverrun) {
+                        intervalFuelLiters = 0.0;
+                        usedLoadAdjustedDieselMaf = true;
+                        usedMafFuel = true;
+                        fuelCoveredTimeMs += dtMs;
+                        fuelCoveredThisInterval = true;
+                    } else if (!Double.isNaN(engineLoadPct)) {
+                        double loadClamped = Math.max(0.0, Math.min(100.0, engineLoadPct));
+                        double afr = Math.max(18.0, 58.0 - 0.55 * loadClamped);
+                        double estLh = (mafGs * 3600.0) / (afr * 835.0);
+                        intervalFuelLiters = estLh * dtHours;
+                        estimatedFuelLiters += intervalFuelLiters;
+                        usedLoadAdjustedDieselMaf = true;
+                        usedMafFuel = true;
+                        fuelCoveredTimeMs += dtMs;
+                        fuelCoveredThisInterval = true;
+                    } else if (!zeroPedalMoving) {
+                        double estLh = (mafGs * 3600.0) / (22.0 * 835.0);
+                        intervalFuelLiters = estLh * dtHours;
+                        estimatedFuelLiters += intervalFuelLiters;
+                        usedMafFuel = true;
+                        fuelCoveredTimeMs += dtMs;
+                        fuelCoveredThisInterval = true;
+                    }
+                    // else: zero pedal + moving + missing load is indeterminate (cruise control vs fuel cut);
+                    // exclude from fuel coverage instead of falsely crediting 0.0 L at 100% coverage (#142).
+                } else {
+                    double estLh = (mafGs * 3600.0) / (14.7 * 745.0);
+                    intervalFuelLiters = estLh * dtHours;
+                    estimatedFuelLiters += intervalFuelLiters;
+                    usedMafFuel = true;
+                    fuelCoveredTimeMs += dtMs;
+                    fuelCoveredThisInterval = true;
+                }
+            }
+        }
+
+        double obdSegKm = (!Double.isNaN(obdSpeed) && dtMs > 0L) ? (obdSpeed * dtHours) : 0.0;
+        if (!Double.isNaN(obdSpeed) && dtMs > 0L) {
+            obdDistanceKm += obdSegKm;
+        }
+
+        // GPS analytics: count ONLY unique fresh fixes (#104), integrate across held fixes (#130),
+        // prevent tunnel double-counting (#101), and track paired fuel+distance intervals (#131).
         boolean gpsSegUsedThisInterval = false;
         if (newValidGps != null) {
             lastSeenGpsTimestampMs = newValidGps.timestampMs;
@@ -781,7 +1113,7 @@ final class TripRecorder {
                     }
                 }
             }
-            if (lastValidGps != null && !gpsDroppedSinceLastFix) {
+            if (lastValidGps != null && !gpsRealOutage) {
                 boolean goodAcc = (!newValidGps.hasAccuracy || newValidGps.accuracyM <= 50f)
                         && (!lastValidGps.hasAccuracy || lastValidGps.accuracyM <= 50f);
                 long segDtMs = newValidGps.timestampMs - lastValidGps.timestampMs;
@@ -792,16 +1124,40 @@ final class TripRecorder {
                             && (!newValidGps.hasSpeed || newValidGps.speedKmh < 2.0) && segM < 5.0;
                     if (impliedKmh <= 260.0) {
                         double segKm = (segM >= 1.5 && !parkedJitter) ? (segM / 1000.0) : 0.0;
+                        long segCoverageMs = elapsedSinceLastGpsMs + dtMs;
                         gpsDistanceKm += segKm;
                         fusedDistanceKm += segKm;
-                        gpsCoveredTimeMs += dtMs;
-                        distanceCoveredTimeMs += dtMs;
+                        gpsCoveredTimeMs += segCoverageMs;
+                        distanceCoveredTimeMs += segCoverageMs;
+                        long segFuelMs = pendingHeldFuelMs + (fuelCoveredThisInterval ? dtMs : 0L);
+                        double segFuelLiters = pendingHeldFuelLiters + (fuelCoveredThisInterval ? intervalFuelLiters : 0.0);
+                        if (segFuelMs > 0L && segCoverageMs > 0L) {
+                            double frac = Math.min(1.0, (double) segFuelMs / (double) segCoverageMs);
+                            pairedDistanceKm += segKm * frac;
+                            pairedFuelLiters += segFuelLiters;
+                            pairedFuelDistTimeMs += Math.min(segCoverageMs, segFuelMs);
+                        }
+                        clearPendingHeld();
                         gpsSegUsedThisInterval = true;
                     }
                 }
             }
+            if (!gpsSegUsedThisInterval) {
+                flushPendingHeldObdFallback();
+                if (!Double.isNaN(obdSpeed) && dtMs > 0L) {
+                    fusedDistanceKm += obdSegKm;
+                    obdFallbackTimeMs += dtMs;
+                    distanceCoveredTimeMs += dtMs;
+                    if (fuelCoveredThisInterval) {
+                        pairedFuelLiters += intervalFuelLiters;
+                        pairedDistanceKm += obdSegKm;
+                        pairedFuelDistTimeMs += dtMs;
+                    }
+                }
+            }
             lastValidGps = newValidGps;
-            gpsDroppedSinceLastFix = false;
+            gpsRealOutage = false;
+            elapsedSinceLastGpsMs = 0L;
 
             if (!Double.isNaN(obdSpeed) && newValidGps.hasSpeed
                     && obdSpeed >= 25.0 && newValidGps.speedKmh >= 25.0
@@ -809,28 +1165,50 @@ final class TripRecorder {
                 speedoOffsetSum += ((obdSpeed - newValidGps.speedKmh) / newValidGps.speedKmh) * 100.0;
                 speedoOffsetCount++;
             }
-        } else if (lastValidGps != null && dtMs > 0L) {
-            // Mark gap so tunnel recovery does not double-count the straight-line chord on top of OBD fallback (#101).
-            gpsDroppedSinceLastFix = true;
+        } else if (reusedRecentGps && lastValidGps != null && !gpsRealOutage
+                && (elapsedSinceLastGpsMs + dtMs) <= GPS_STALE_MS) {
+            // Held recent GPS fix while OBD polls faster than GPS (#130): defer OBD fallback until next fix or real outage.
+            if (dtMs > 0L) {
+                elapsedSinceLastGpsMs += dtMs;
+                if (fuelCoveredThisInterval) {
+                    pendingHeldFuelLiters += intervalFuelLiters;
+                    pendingHeldFuelMs += dtMs;
+                }
+                if (!Double.isNaN(obdSpeed)) {
+                    pendingHeldObdKm += obdSegKm;
+                    pendingHeldObdMs += dtMs;
+                    if (fuelCoveredThisInterval) {
+                        pendingHeldObdPairedFuelLiters += intervalFuelLiters;
+                        pendingHeldObdPairedDistKm += obdSegKm;
+                        pendingHeldObdPairedMs += dtMs;
+                    }
+                }
+            }
+        } else {
+            // Real GPS outage or OBD-only mode: flush any held OBD fallback and mark outage (#101, #130).
+            flushPendingHeldObdFallback();
+            if (lastValidGps != null && dtMs > 0L) {
+                gpsRealOutage = true;
+            }
+            elapsedSinceLastGpsMs = 0L;
+            if (!Double.isNaN(obdSpeed) && dtMs > 0L) {
+                fusedDistanceKm += obdSegKm;
+                obdFallbackTimeMs += dtMs;
+                distanceCoveredTimeMs += dtMs;
+                if (fuelCoveredThisInterval) {
+                    pairedFuelLiters += intervalFuelLiters;
+                    pairedDistanceKm += obdSegKm;
+                    pairedFuelDistTimeMs += dtMs;
+                }
+            }
         }
 
-        // Time-based integrations: use ONLY fresh current-sample values (no expired stale fallback, #100).
+        // Time-based zone/band integrations: use ONLY fresh current-sample values (no expired stale fallback, #100).
         double effectiveSpeed = !Double.isNaN(obdSpeed) ? obdSpeed
                 : (newValidGps != null && newValidGps.hasSpeed ? newValidGps.speedKmh : Double.NaN);
         double effectiveRpm = rpm;
 
         if (dtMs > 0L) {
-            double dtHours = dtMs / 3600000.0;
-            if (!Double.isNaN(obdSpeed)) {
-                double obdSegKm = obdSpeed * dtHours;
-                obdDistanceKm += obdSegKm;
-                if (!gpsSegUsedThisInterval) {
-                    // Disjoint OBD distance fallback whenever GPS was absent/dropped/in-tunnel (#101).
-                    fusedDistanceKm += obdSegKm;
-                    obdFallbackTimeMs += dtMs;
-                    distanceCoveredTimeMs += dtMs;
-                }
-            }
             if (!Double.isNaN(effectiveSpeed)) {
                 if (effectiveSpeed >= 1.0) {
                     movingTimeMs += dtMs;
@@ -848,30 +1226,16 @@ final class TripRecorder {
                 else if (effectiveRpm < 3000.0) rpmBandMs[2] += dtMs;
                 else rpmBandMs[3] += dtMs;
             }
-            // Per-interval fuel integration (#105, #106): prefer ECU 01 5E when present, fall back to MAF per interval.
-            if (!Double.isNaN(fuelRateLh) && fuelRateLh >= 0.0) {
-                estimatedFuelLiters += fuelRateLh * dtHours;
-                usedEcuFuelRate = true;
-                fuelCoveredTimeMs += dtMs;
-            } else if (!Double.isNaN(mafGs) && mafGs >= 0.0) {
-                boolean useDieselFormula = (fuelType == FuelType.DIESEL);
-                double afr = useDieselFormula ? 22.0 : 14.7;
-                double densityGPerL = useDieselFormula ? 835.0 : 745.0;
-                double estLh = (mafGs * 3600.0) / (afr * densityGPerL);
-                estimatedFuelLiters += estLh * dtHours;
-                usedMafFuel = true;
-                fuelCoveredTimeMs += dtMs;
-            }
         }
 
-        Sample s = new Sample(totalSamples, elapsedMs, nowMs, isoTime, newValidGps, valMap, numMap,
+        Sample s = new Sample(totalSamples, elapsedMs, wallMs, isoTime, newValidGps, valMap, numMap,
                 activeAlerts, sampleAlertTransition);
         samples.add(s);
         if (samples.size() > MAX_RETAINED_SAMPLES) {
             compactOldSamples();
         }
 
-        double distKm = fusedDistanceKm;
+        double distKm = fusedDistanceKm + pendingHeldObdKm;
         String gpsStat;
         if (newValidGps != null) {
             gpsStat = String.format(Locale.ROOT, "GPS ±%.0fm", newValidGps.hasAccuracy ? newValidGps.accuracyM : 0f);
@@ -880,28 +1244,57 @@ final class TripRecorder {
         } else {
             gpsStat = gpsFixCount > 0 ? "GPS searching…" : "OBD only (no GPS)";
         }
+        boolean hasSpd = !Double.isNaN(effectiveSpeed);
+        boolean hasRpmVal = !Double.isNaN(effectiveRpm);
         return new LiveState(true, elapsedMs, totalSamples, gpsFixCount, distKm,
-                Double.isNaN(effectiveSpeed) ? 0.0 : effectiveSpeed,
-                Double.isNaN(effectiveRpm) ? 0.0 : effectiveRpm,
-                gpsStat, latestAlert, alertEvents.size(),
+                hasSpd ? effectiveSpeed : Double.NaN, hasSpd,
+                hasRpmVal ? effectiveRpm : Double.NaN, hasRpmVal,
+                gpsStat, latestAlert, totalObservedAlerts,
                 items == null ? Collections.<VehicleCheck.TelemetryItem>emptyList() : items);
     }
 
-    /** Returns true when a new deduplicated AlertEvent was recorded (state transition / cooldown expiry). */
+    /**
+     * Returns true when a new deduplicated AlertEvent was recorded (escalation or 30s cooldown expiry).
+     * Tracks lastLoggedAlertLevel separately from active state so a brief OK reading during cooldown
+     * cannot suppress a subsequent CRITICAL escalation (#139), and evicts lower-severity events when
+     * at MAX_ALERT_EVENTS so critical alerts are never crowded out (#133).
+     */
     private boolean recordAlertEvent(long elapsedMs, String isoTime, String sensor, String value,
                                      SensorAlerts.Level level, String message, GpsFix gps) {
-        SensorAlerts.Level prevLevel = lastAlertLevel.get(sensor);
+        SensorAlerts.Level prevActive = lastAlertLevel.get(sensor);
+        SensorAlerts.Level prevLogged = lastLoggedAlertLevel.get(sensor);
         Long prevTime = alertCooldownMs.get(sensor);
-        boolean escalated = prevLevel == null || level.ordinal() > prevLevel.ordinal();
-        boolean changed = prevLevel == null || prevLevel != level;
         boolean cooledDown = prevTime == null || (elapsedMs - prevTime.longValue()) >= 30000L;
+        boolean escalated = !cooledDown && prevLogged != null && level.ordinal() > prevLogged.ordinal();
+        boolean changed = prevActive == null || prevActive != level;
         lastAlertLevel.put(sensor, level);
         latestAlert = sensor + ": " + message;
-        if ((escalated || cooledDown) && alertEvents.size() < MAX_ALERT_EVENTS) {
+        if (escalated || cooledDown) {
+            totalObservedAlerts++;
             alertCooldownMs.put(sensor, Long.valueOf(elapsedMs));
-            alertEvents.add(new AlertEvent(elapsedMs, isoTime, sensor, value, level, message,
+            lastLoggedAlertLevel.put(sensor, level);
+            AlertEvent ev = new AlertEvent(elapsedMs, isoTime, sensor, value, level, message,
                     gps != null && gps.validCoords(),
-                    gps != null ? gps.lat : 0.0, gps != null ? gps.lon : 0.0));
+                    gps != null ? gps.lat : 0.0, gps != null ? gps.lon : 0.0);
+            if (alertEvents.size() < MAX_ALERT_EVENTS) {
+                alertEvents.add(ev);
+            } else {
+                // Evict oldest strictly lower-severity event (preferring INFO then WARN) so CRITICAL is never dropped (#133).
+                int evictIdx = -1;
+                SensorAlerts.Level lowestLevel = level;
+                for (int i = 0; i < alertEvents.size(); i++) {
+                    SensorAlerts.Level lv = alertEvents.get(i).level;
+                    if (lv.ordinal() < lowestLevel.ordinal()) {
+                        lowestLevel = lv;
+                        evictIdx = i;
+                        if (lv == SensorAlerts.Level.INFO) break;
+                    }
+                }
+                if (evictIdx >= 0) {
+                    alertEvents.remove(evictIdx);
+                    alertEvents.add(ev);
+                }
+            }
             return true;
         }
         return changed;
@@ -969,37 +1362,51 @@ final class TripRecorder {
     }
 
     synchronized TripSummary buildSummary(String stopReason, long endWallMs, String endedIso) {
-        long durationMs = (firstSampleMs >= 0L && lastSampleMs >= firstSampleMs)
-                ? (lastSampleMs - firstSampleMs) : Math.max(0L, endWallMs - startWallMs);
+        return buildSummary(stopReason, endWallMs, endWallMs, endedIso);
+    }
+
+    synchronized TripSummary buildSummary(String stopReason, long endWallMs, long endMonoMs, String endedIso) {
+        long durationMs = (firstSampleMonoMs >= 0L && lastSampleMonoMs >= firstSampleMonoMs)
+                ? Math.max(lastElapsedMs, lastSampleMonoMs - firstSampleMonoMs)
+                : Math.max(0L, endMonoMs - startMonoMs);
         double sampleRateHz = (totalSamples >= 2 && durationMs > 0L)
                 ? ((totalSamples - 1) * 1000.0 / durationMs) : 0.0;
 
+        // Include any trailing held-GPS OBD fallback without mutating live recorder state (#130).
+        double effFusedDistKm = fusedDistanceKm + pendingHeldObdKm;
+        long effObdFallbackMs = obdFallbackTimeMs + pendingHeldObdMs;
+        long effDistCoveredMs = distanceCoveredTimeMs + pendingHeldObdMs;
+        double effPairedFuelL = pairedFuelLiters + pendingHeldObdPairedFuelLiters;
+        double effPairedDistKm = pairedDistanceKm + pendingHeldObdPairedDistKm;
+        long effPairedMs = pairedFuelDistTimeMs + pendingHeldObdPairedMs;
+
         int gpsCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, gpsCoveredTimeMs * 100.0 / durationMs)) : 0;
-        int distCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, distanceCoveredTimeMs * 100.0 / durationMs)) : 0;
+        int distCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, effDistCoveredMs * 100.0 / durationMs)) : 0;
         int fuelCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, fuelCoveredTimeMs * 100.0 / durationMs)) : 0;
+        int pairedCovPct = durationMs > 0L ? (int) Math.round(Math.min(100.0, effPairedMs * 100.0 / durationMs)) : 0;
 
         String distSource;
-        if (gpsCoveredTimeMs > 0L && obdFallbackTimeMs > 0L) {
+        if (gpsCoveredTimeMs > 0L && effObdFallbackMs > 0L) {
             distSource = String.format(Locale.ROOT, "Hybrid (GPS %d%% + OBD fallback)", gpsCovPct);
         } else if (gpsCoveredTimeMs > 0L) {
             distSource = distCovPct < 90 ? String.format(Locale.ROOT, "GPS (%d%% coverage)", distCovPct) : "GPS";
-        } else if (obdFallbackTimeMs > 0L) {
+        } else if (effObdFallbackMs > 0L) {
             distSource = distCovPct < 90 ? String.format(Locale.ROOT, "OBD integrated (%d%% coverage)", distCovPct) : "OBD integrated";
         } else {
             distSource = "Unavailable";
         }
 
-        double distKm = fusedDistanceKm;
+        double distKm = effFusedDistKm;
         double avgSpeed = (durationMs > 0L && distCovPct >= 50) ? (distKm / (durationMs / 3600000.0)) : 0.0;
         double avgMoving = (movingTimeMs > 0L && distCovPct >= 50) ? (distKm / (movingTimeMs / 3600000.0)) : 0.0;
         double maxSpeed = Math.max(maxObdSpeedKmh, maxGpsSpeedKmh);
         boolean hasSpdOff = speedoOffsetCount >= 5;
         double spdOff = hasSpdOff ? (speedoOffsetSum / speedoOffsetCount) : 0.0;
 
-        String fSource = buildFuelSourceLabel(fuelCovPct);
-        // Withhold derived L/100 km when distance or fuel coverage is below 50% (#101, #106).
-        double avgFuel = (distKm >= 0.2 && estimatedFuelLiters > 0.0 && distCovPct >= 50 && fuelCovPct >= 50)
-                ? (estimatedFuelLiters / distKm) * 100.0 : 0.0;
+        String fSource = buildFuelSourceLabel(fuelCovPct, pairedCovPct);
+        // Compute L/100 km strictly over paired intervals with BOTH fuel and distance coverage (#131).
+        double avgFuel = (effPairedDistKm >= 0.2 && effPairedFuelL > 0.0 && pairedCovPct >= 50)
+                ? (effPairedFuelL / effPairedDistKm) * 100.0 : 0.0;
 
         return new TripSummary(
                 tripId, appVersion, startedIso,
@@ -1014,14 +1421,14 @@ final class TripRecorder {
                 hasSpdOff, spdOff,
                 hasAltitude, elevationGainM, elevationLossM,
                 hasAltitude ? minAltitudeM : 0.0, hasAltitude ? maxAltitudeM : 0.0,
-                estimatedFuelLiters, avgFuel, fSource, fuelCovPct, gpsCovPct,
+                estimatedFuelLiters, avgFuel, fSource, fuelCovPct, pairedCovPct, gpsCovPct,
                 speedZoneMs, rpmBandMs,
-                channels, alertEvents, samples, "", compacted, false);
+                channels, alertEvents, totalObservedAlerts, samples, "", compacted, false);
     }
 
-    private String buildFuelSourceLabel(int fuelCovPct) {
+    private String buildFuelSourceLabel(int fuelCovPct, int pairedCovPct) {
         String mafDesc = fuelType == FuelType.DIESEL
-                ? "MAF (diesel, AFR 22:1)"
+                ? (usedLoadAdjustedDieselMaf ? "MAF (diesel, load-adjusted AFR)" : "MAF (diesel, AFR 22:1)")
                 : (fuelType == FuelType.PETROL
                 ? "MAF (petrol, AFR 14.7:1)"
                 : "MAF (fuel type unknown, petrol 14.7:1 assumed)");
@@ -1034,6 +1441,9 @@ final class TripRecorder {
             base = "Estimated from " + mafDesc;
         } else {
             return "";
+        }
+        if (pairedCovPct < 90 && pairedCovPct != fuelCovPct) {
+            return base + " (" + fuelCovPct + "% fuel, " + pairedCovPct + "% paired coverage)";
         }
         if (fuelCovPct > 0 && fuelCovPct < 90) {
             return base + " (" + fuelCovPct + "% coverage)";
@@ -1062,7 +1472,7 @@ final class TripRecorder {
 
             tmp = new File(tripsDir, "." + out.getName() + "." + System.nanoTime() + ".tmp");
             try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8))) {
-                w.write(FORMAT_V2 + "\n");
+                w.write(FORMAT_V3 + "\n");
                 writeMeta(w, "tripId", trip.tripId);
                 writeMeta(w, "appVersion", trip.appVersion);
                 writeMeta(w, "startedIso", trip.startedIso);
@@ -1103,7 +1513,9 @@ final class TripRecorder {
                 writeMeta(w, "avgFuelL100Km", fmtD(trip.avgFuelL100Km));
                 writeMeta(w, "fuelSource", trip.fuelSource);
                 writeMeta(w, "fuelCoveragePct", Integer.toString(trip.fuelCoveragePct));
+                writeMeta(w, "pairedFuelDistCoveragePct", Integer.toString(trip.pairedFuelDistCoveragePct));
                 writeMeta(w, "gpsCoveragePct", Integer.toString(trip.gpsCoveragePct));
+                writeMeta(w, "totalObservedAlerts", Integer.toString(trip.totalObservedAlerts));
                 writeMeta(w, "speedZoneMs", trip.speedZoneMs[0] + "," + trip.speedZoneMs[1] + "," + trip.speedZoneMs[2] + "," + trip.speedZoneMs[3]);
                 writeMeta(w, "rpmBandMs", trip.rpmBandMs[0] + "," + trip.rpmBandMs[1] + "," + trip.rpmBandMs[2] + "," + trip.rpmBandMs[3]);
 
@@ -1129,15 +1541,16 @@ final class TripRecorder {
                 }
                 w.write("\n");
                 for (Sample s : trip.samples) {
-                    // Format v2 prepends original s.index so compacted trips never renumber on reload (#113).
+                    // Format v3 keeps original s.index (#113) AND persists GPS acquisition timestamp separately (#136).
                     w.write(s.index + "\t" + s.elapsedMs + "\t" + s.timestampMs + "\t" + cleanTab(s.isoTime) + "\t");
                     if (s.gps != null && s.gps.validCoords()) {
                         w.write(fmtCoord(s.gps.lat) + "\t" + fmtCoord(s.gps.lon) + "\t"
                                 + (s.gps.hasAltitude ? fmtD(s.gps.altitudeM) : "") + "\t"
                                 + (s.gps.hasSpeed ? fmtD(s.gps.speedKmh) : "") + "\t"
-                                + (s.gps.hasAccuracy ? fmtD(s.gps.accuracyM) : "") + "\t");
+                                + (s.gps.hasAccuracy ? fmtD(s.gps.accuracyM) : "") + "\t"
+                                + (s.gps.timestampMs > 0L ? Long.toString(s.gps.timestampMs) : "") + "\t");
                     } else {
-                        w.write("\t\t\t\t\t");
+                        w.write("\t\t\t\t\t\t");
                     }
                     w.write(cleanTab(joinAlerts(s.alerts)));
                     for (String col : valCols) {
@@ -1194,9 +1607,10 @@ final class TripRecorder {
     private static SavedTripEntry readHeaderEntry(File f) {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
             String first = r.readLine();
+            boolean isV3 = FORMAT_V3.equals(first);
             boolean isV2 = FORMAT_V2.equals(first);
             boolean isV1 = FORMAT_V1.equals(first);
-            if (!isV2 && !isV1) return null;
+            if (!isV3 && !isV2 && !isV1) return null;
 
             Map<String, String> meta = new HashMap<>();
             int section = 0; // 0=meta, 1=channels, 2=alerts, 3=samples, 4=end
@@ -1236,7 +1650,7 @@ final class TripRecorder {
             int expectedRetained = meta.containsKey("retainedSamples")
                     ? (int) parseLong(meta.get("retainedSamples"), -1L) : -1;
             boolean complete;
-            if (isV2) {
+            if (isV3 || isV2) {
                 complete = sawChannels && sawAlerts && sawSamples && sawEnd
                         && expectedRetained >= 0
                         && sampleRows == expectedRetained
@@ -1254,13 +1668,14 @@ final class TripRecorder {
             double avgSpd = parseDouble(meta.get("avgSpeedKmh"), 0.0);
             double maxSpd = parseDouble(meta.get("maxSpeedKmh"), 0.0);
             int gpsN = (int) parseLong(meta.get("gpsFixCount"), 0L);
+            int observedAlerts = Math.max(alertCount, (int) parseLong(meta.get("totalObservedAlerts"), alertCount));
             String head = String.format(Locale.ROOT, "%.1f km · %s · Avg %.0f / Max %.0f km/h",
                     dist, formatDuration(dur), avgSpd, maxSpd);
             if (!complete) {
                 head = "[Partial / Truncated: " + sampleRows + " rows] " + head;
             }
             return new SavedTripEntry(f, meta.get("startedIso"), meta.get("profileKey"),
-                    head, dur, dist, total, sampleRows, gpsN, alertCount, complete, !complete);
+                    head, dur, dist, total, sampleRows, gpsN, observedAlerts, complete, !complete);
         } catch (IOException | RuntimeException e) {
             return null;
         }
@@ -1270,9 +1685,10 @@ final class TripRecorder {
         if (f == null || !f.isFile()) return null;
         try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
             String first = r.readLine();
+            boolean isV3 = FORMAT_V3.equals(first);
             boolean isV2 = FORMAT_V2.equals(first);
             boolean isV1 = FORMAT_V1.equals(first);
-            if (!isV2 && !isV1) return null;
+            if (!isV3 && !isV2 && !isV1) return null;
 
             Map<String, String> meta = new HashMap<>();
             Map<String, ChannelStats> chMap = new LinkedHashMap<>();
@@ -1334,10 +1750,12 @@ final class TripRecorder {
                     }
                 } else if (section == 3) {
                     String[] p = line.split("\t", -1);
-                    int base = isV2 ? 1 : 0;
-                    if (p.length >= 9 + base) {
+                    boolean hasIdx = isV2 || isV3;
+                    int base = hasIdx ? 1 : 0;
+                    int minCols = (isV3 ? 10 : 9) + base;
+                    if (p.length >= minCols) {
                         seqIdx++;
-                        int rowIdx = isV2 ? (int) parseLong(p[0], seqIdx) : seqIdx;
+                        int rowIdx = hasIdx ? (int) parseLong(p[0], seqIdx) : seqIdx;
                         long el = parseLong(p[base], 0L);
                         long ts = parseLong(p[base + 1], 0L);
                         String iso = p[base + 2];
@@ -1351,18 +1769,21 @@ final class TripRecorder {
                             double spd = hSpd ? parseDouble(p[base + 6], 0.0) : 0.0;
                             boolean hAcc = !p[base + 7].isEmpty();
                             float acc = hAcc ? (float) parseDouble(p[base + 7], 0.0) : 0f;
-                            GpsFix cand = new GpsFix(ts, lat, lon, alt, hAlt, spd, hSpd, 0f, false, acc, hAcc, "gps");
+                            long gpsTs = isV3 ? parseLong(p[base + 8], ts) : ts;
+                            if (gpsTs <= 0L) gpsTs = ts;
+                            GpsFix cand = new GpsFix(gpsTs, lat, lon, alt, hAlt, spd, hSpd, 0f, false, acc, hAcc, "gps");
                             if (cand.validCoords()) gps = cand;
                         }
+                        int alertsCol = base + (isV3 ? 9 : 8);
                         List<String> sAlerts = new ArrayList<>();
-                        if (!p[base + 8].isEmpty()) {
-                            for (String a : p[base + 8].split(" ; ")) {
+                        if (!p[alertsCol].isEmpty()) {
+                            for (String a : p[alertsCol].split(" ; ")) {
                                 if (!a.trim().isEmpty()) sAlerts.add(a.trim());
                             }
                         }
                         Map<String, String> vMap = new LinkedHashMap<>();
                         Map<String, Double> nMap = new LinkedHashMap<>();
-                        int valStart = base + 9;
+                        int valStart = alertsCol + 1;
                         for (int ci = 0; ci < valCols.size() && (valStart + ci) < p.length; ci++) {
                             String v = p[valStart + ci];
                             if (!v.isEmpty()) {
@@ -1386,7 +1807,7 @@ final class TripRecorder {
             int expectedRetained = meta.containsKey("retainedSamples")
                     ? (int) parseLong(meta.get("retainedSamples"), -1L) : -1;
             boolean truncated;
-            if (isV2) {
+            if (isV3 || isV2) {
                 truncated = !sawEnd || expectedRetained < 0
                         || loadedSamples.size() != expectedRetained
                         || endReportedRows != expectedRetained;
@@ -1405,6 +1826,9 @@ final class TripRecorder {
                         + (expectedRetained >= 0 ? " of " + expectedRetained : "") + " stored rows)";
                 stopReason = (stopReason == null || stopReason.isEmpty()) ? prefix : (prefix + " · " + stopReason);
             }
+            int fuelCov = (int) parseLong(meta.get("fuelCoveragePct"), 100L);
+            int pairedCov = (int) parseLong(meta.get("pairedFuelDistCoveragePct"), fuelCov);
+            int observedAlerts = Math.max(alerts.size(), (int) parseLong(meta.get("totalObservedAlerts"), alerts.size()));
 
             return new TripSummary(
                     meta.get("tripId"), meta.get("appVersion"), meta.get("startedIso"), meta.get("endedIso"),
@@ -1426,10 +1850,10 @@ final class TripRecorder {
                     parseDouble(meta.get("minAltitudeM"), 0.0), parseDouble(meta.get("maxAltitudeM"), 0.0),
                     parseDouble(meta.get("estimatedFuelLiters"), 0.0), parseDouble(meta.get("avgFuelL100Km"), 0.0),
                     meta.get("fuelSource"),
-                    (int) parseLong(meta.get("fuelCoveragePct"), 100L),
+                    fuelCov, pairedCov,
                     (int) parseLong(meta.get("gpsCoveragePct"), 0L),
                     parseLongArray4(meta.get("speedZoneMs")), parseLongArray4(meta.get("rpmBandMs")),
-                    chMap, alerts, loadedSamples, f.getName(), wasCompacted, truncated);
+                    chMap, alerts, observedAlerts, loadedSamples, f.getName(), wasCompacted, truncated);
         } catch (IOException | RuntimeException e) {
             return null;
         }

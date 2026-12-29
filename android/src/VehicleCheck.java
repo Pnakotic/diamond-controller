@@ -37,6 +37,10 @@ final class VehicleCheck {
         long nowMs();
     }
 
+    interface MonotonicClock {
+        long elapsedMs();
+    }
+
     interface ExchangeObserver {
         void onExchangeStart(String command);
         void onExchangeEnd(String command);
@@ -100,16 +104,25 @@ final class VehicleCheck {
         final byte[] targetData;
         final byte[] expectedBaseline;
         final boolean fullRestore;
+        final String expectedVin;
+        final String expectedSoftware;
 
         WriteRequest(String expectedPart, byte[] targetData) {
-            this(expectedPart, targetData, null, true);
+            this(expectedPart, targetData, null, true, null, null);
         }
 
         WriteRequest(String expectedPart, byte[] targetData, byte[] expectedBaseline, boolean fullRestore) {
+            this(expectedPart, targetData, expectedBaseline, fullRestore, null, null);
+        }
+
+        WriteRequest(String expectedPart, byte[] targetData, byte[] expectedBaseline, boolean fullRestore,
+                     String expectedVin, String expectedSoftware) {
             this.expectedPart = expectedPart == null ? "" : expectedPart.trim().toUpperCase(Locale.ROOT);
             this.targetData = targetData == null ? new byte[0] : Arrays.copyOf(targetData, targetData.length);
             this.expectedBaseline = expectedBaseline == null ? null : Arrays.copyOf(expectedBaseline, expectedBaseline.length);
             this.fullRestore = fullRestore;
+            this.expectedVin = expectedVin == null ? null : expectedVin.trim().toUpperCase(Locale.ROOT);
+            this.expectedSoftware = expectedSoftware == null ? null : expectedSoftware.trim().toUpperCase(Locale.ROOT);
         }
     }
 
@@ -149,6 +162,7 @@ final class VehicleCheck {
     private TripListener tripListener;
     private GpsProvider gpsProvider;
     private Clock clock;
+    private MonotonicClock monotonicClock;
     private ExchangeObserver exchangeObserver;
     private Probe.Cancellation timedOutCheck;
     private String tripProfileKey = "";
@@ -207,6 +221,7 @@ final class VehicleCheck {
     void setTripListener(TripListener listener) { this.tripListener = listener; }
     void setGpsProvider(GpsProvider provider) { this.gpsProvider = provider; }
     void setClock(Clock clock) { this.clock = clock; }
+    void setMonotonicClock(MonotonicClock monotonicClock) { this.monotonicClock = monotonicClock; }
     void setExchangeObserver(ExchangeObserver observer) { this.exchangeObserver = observer; }
     void setTimedOutCheck(Probe.Cancellation check) { this.timedOutCheck = check; }
     void setTripProfile(String profileKey, String vin) {
@@ -240,6 +255,18 @@ final class VehicleCheck {
     static String formatBoost(int kpa) {
         String sign = kpa > 0 ? "+" : "";
         return String.format(Locale.ROOT, "%s%d kPa (%s%.2f bar)", sign, kpa, sign, kpa / 100.0);
+    }
+
+    /**
+     * Formats gauge boost from 1-byte OBD-II MAP (01 0B) and Barometric pressure (01 33),
+     * flagging 255 kPa MAP ceiling saturation so saturated readings are not mistaken for normal OK boost (#140).
+     */
+    static String formatBoost(int mapKpa, int baroKpa) {
+        String base = formatBoost(mapKpa - baroKpa);
+        if (mapKpa >= SensorAlerts.MAP_1BYTE_MAX_KPA) {
+            return base + " [MAP 255 kPa ceiling]";
+        }
+        return base;
     }
 
     private void publish(String body) { display.update(heading + "\n" + body); }
@@ -331,7 +358,7 @@ final class VehicleCheck {
         if (changed && atPrompt && !cancel.cancelled() && !isTimedOut()) {
             try {
                 if (!query("ATD").equals("OK")) result += " Power-cycle the adapter after use.";
-            } catch (IOException e) {
+            } catch (IOException | SecurityException e) {
                 result += " Adapter cleanup interrupted.";
             }
         }
@@ -432,7 +459,7 @@ final class VehicleCheck {
                 freezeItems.add(new TelemetryItem(cardLabel(p), p.decode(raw), cardGroup(p), itemWarn));
                 if (!boostAdded && mapKpa != null && baroKpa != null) {
                     boostAdded = true;
-                    freezeItems.add(new TelemetryItem("Boost (gauge)", formatBoost(mapKpa - baroKpa), "Air & Turbo", false));
+                    freezeItems.add(new TelemetryItem("Boost (gauge)", formatBoost(mapKpa, baroKpa), "Air & Turbo", false));
                 }
             }
         }
@@ -676,12 +703,14 @@ final class VehicleCheck {
         } else if (mode == Mode.WRITE_CUSTOM) {
             if (writeRequest == null) { preflightRefused = true; throw new Failure("No Custom coding staged."); }
             writeOutcome = etacs.writeCustom(writeRequest.expectedPart, writeRequest.targetData,
-                    writeRequest.expectedBaseline, writeRequest.fullRestore);
+                    writeRequest.expectedBaseline, writeRequest.fullRestore,
+                    writeRequest.expectedVin, writeRequest.expectedSoftware);
             summary = writeOutcome.summary;
         } else if (mode == Mode.WRITE_VARIANT) {
             if (writeRequest == null) { preflightRefused = true; throw new Failure("No Variant coding staged."); }
             writeOutcome = etacs.writeVariant(writeRequest.expectedPart, writeRequest.targetData,
-                    writeRequest.expectedBaseline, writeRequest.fullRestore);
+                    writeRequest.expectedBaseline, writeRequest.fullRestore,
+                    writeRequest.expectedVin, writeRequest.expectedSoftware);
             summary = writeOutcome.summary;
         } else if (mode == Mode.CLEAR_ETACS_DTCS) {
             summary = etacs.clearDtcs();
@@ -884,7 +913,7 @@ final class VehicleCheck {
 
                 if (!boostAdded && mapKpa != null && baroKpa != null) {
                     boostAdded = true;
-                    String boostText = formatBoost(mapKpa - baroKpa);
+                    String boostText = formatBoost(mapKpa, baroKpa);
                     SensorAlerts.Alert boostAl = SensorAlerts.evaluate("Boost (gauge)", boostText);
                     boolean boostWarn = boostAl.level == SensorAlerts.Level.WARN || boostAl.level == SensorAlerts.Level.CRITICAL;
                     report.append("Boost (gauge)  ").append(boostText).append('\n');
@@ -1541,23 +1570,25 @@ final class VehicleCheck {
             throw new Failure("No supported Mode 01 sensor PIDs discovered. Trip recording skipped.");
         }
 
-        long startMs = nowMs();
-        String startIso = TripRecorder.formatIso(startMs);
-        TripRecorder recorder = new TripRecorder(startMs, startIso, InspectionReport.APP_VERSION);
+        long startWallMs = nowMs();
+        long startMonoMs = monoMs();
+        String startIso = TripRecorder.formatIso(startWallMs);
+        TripRecorder recorder = new TripRecorder(startWallMs, startMonoMs, startIso, InspectionReport.APP_VERSION);
         String prof = (tripProfileKey == null || tripProfileKey.isEmpty()) ? ("OBD " + source) : tripProfileKey;
         // Start with UNKNOWN fuel type; explicit Mode 01 01 monitor sets DIESEL or PETROL (#105).
         recorder.setMetadata(adapterInfo, prof, tripMaskedVin, supportedPidHexList(), TripRecorder.FuelType.UNKNOWN, false);
 
         Map<Parameter, String> cachedSlowDecoded = new LinkedHashMap<>();
         Map<Parameter, Boolean> cachedSlowWarn = new HashMap<>();
-        Map<Parameter, Long> cachedSlowAcquiredMs = new HashMap<>();
+        Map<Parameter, Long> cachedSlowAcquiredMonoMs = new HashMap<>();
         String cachedVolts = null;
         boolean cachedVoltsWarn = false;
-        long cachedVoltsAcquiredMs = -1L;
+        long cachedVoltsAcquiredMonoMs = -1L;
         Integer cachedBaroKpa = null;
-        long cachedBaroAcquiredMs = -1L;
-        long lastSlowPollMs = -SLOW_TIER_INTERVAL_MS - 1L;
-        long firstSilentMs = -1L;
+        long cachedBaroAcquiredMonoMs = -1L;
+        Parameter lastResponsiveSlowPid = null;
+        long lastSlowPollMonoMs = startMonoMs - SLOW_TIER_INTERVAL_MS - 1L;
+        long firstSilentMonoMs = -1L;
         int silentCycles = 0;
         int errorCycles = 0;
         String stopReason = "Stopped by user";
@@ -1565,9 +1596,10 @@ final class VehicleCheck {
 
         try {
             while (!cancel.cancelled() && !isTimedOut()) {
-                long cycleMs = nowMs();
-                String ts = TripRecorder.formatIso(cycleMs);
-                boolean pollSlow = (sampleIndex == 0) || ((cycleMs - lastSlowPollMs) >= SLOW_TIER_INTERVAL_MS);
+                long cycleWallMs = nowMs();
+                long cycleMonoMs = monoMs();
+                String ts = TripRecorder.formatIso(cycleWallMs);
+                boolean pollSlow = (sampleIndex == 0) || ((cycleMonoMs - lastSlowPollMonoMs) >= SLOW_TIER_INTERVAL_MS);
 
                 int obdReplies = 0;
                 int ecuRefusals = 0;
@@ -1582,12 +1614,12 @@ final class VehicleCheck {
                         cachedVolts = volts;
                         double v = Double.parseDouble(volts.substring(0, volts.length() - 1).trim());
                         cachedVoltsWarn = v < 12.0 || v > 15.0;
-                        cachedVoltsAcquiredMs = cycleMs;
+                        cachedVoltsAcquiredMonoMs = cycleMonoMs;
                         freshVoltsThisCycle = true;
                     } else {
                         cachedVolts = null;
                         cachedVoltsWarn = false;
-                        cachedVoltsAcquiredMs = -1L;
+                        cachedVoltsAcquiredMonoMs = -1L;
                     }
                 }
 
@@ -1615,14 +1647,37 @@ final class VehicleCheck {
                 }
                 if (cancel.cancelled() || isTimedOut()) break;
 
-                // 2. Slow-tier OBD Mode 01 PIDs (first cycle + every ~5 s)
+                // 2. Slow-tier OBD Mode 01 PIDs (first cycle + every ~5 s).
+                //    When fast PIDs are silent, probe a previously responsive slow PID independently (and
+                //    again before declaring ignition OFF); if it answers, poll remaining slow PIDs too (#129).
                 Set<Parameter> freshSlowThisCycle = new HashSet<>();
-                if (pollSlow && (obdReplies > 0 || fastTier.isEmpty() || sampleIndex == 0)) {
-                    for (Parameter p : slowTier) {
+                boolean preIgnitionOffSlowCheck = (obdReplies == 0 && ecuRefusals == 0 && invalidFrames == 0
+                        && !slowTier.isEmpty()
+                        && (silentCycles + 1) >= IGNITION_OFF_MIN_SILENT_CYCLES
+                        && firstSilentMonoMs >= 0L
+                        && (cycleMonoMs - firstSilentMonoMs) >= IGNITION_OFF_TIMEOUT_MS);
+                if (!slowTier.isEmpty() && (pollSlow || preIgnitionOffSlowCheck)) {
+                    boolean silentProbeOnly = (obdReplies == 0 && sampleIndex > 0);
+                    List<Parameter> slowToQuery;
+                    if (silentProbeOnly) {
+                        Parameter probePid = lastResponsiveSlowPid != null ? lastResponsiveSlowPid : slowTier.get(0);
+                        slowToQuery = new ArrayList<>(slowTier.size());
+                        slowToQuery.add(probePid);
+                        for (Parameter sp : slowTier) {
+                            if (sp != probePid) slowToQuery.add(sp);
+                        }
+                    } else {
+                        slowToQuery = slowTier;
+                    }
+                    boolean probeReplied = false;
+                    for (int si = 0; si < slowToQuery.size(); si++) {
+                        Parameter p = slowToQuery.get(si);
                         if (cancel.cancelled() || isTimedOut()) break;
                         PollReply pr = readTripPid(p.query, p.size);
                         if (pr.status == PollStatus.OK && pr.hex != null) {
                             obdReplies++;
+                            probeReplied = true;
+                            lastResponsiveSlowPid = p;
                             int rawVal = (int) Long.parseLong(pr.hex, 16);
                             String dec = p.decode(pr.hex);
                             boolean iw = false;
@@ -1636,40 +1691,42 @@ final class VehicleCheck {
                                 recorder.setEndMilSummary(dec);
                             } else if (p == Parameter.BAROMETER) {
                                 cachedBaroKpa = Integer.valueOf(rawVal);
-                                cachedBaroAcquiredMs = cycleMs;
+                                cachedBaroAcquiredMonoMs = cycleMonoMs;
                             }
                             SensorAlerts.Alert al = SensorAlerts.evaluate(cardLabel(p), dec);
                             if (al.level == SensorAlerts.Level.WARN || al.level == SensorAlerts.Level.CRITICAL) iw = true;
                             cachedSlowDecoded.put(p, dec);
                             cachedSlowWarn.put(p, Boolean.valueOf(iw));
-                            cachedSlowAcquiredMs.put(p, Long.valueOf(cycleMs));
+                            cachedSlowAcquiredMonoMs.put(p, Long.valueOf(cycleMonoMs));
                             freshSlowThisCycle.add(p);
                         } else {
                             // Failed scheduled refresh: invalidate cached reading & dependent Boost immediately (#100).
                             cachedSlowDecoded.remove(p);
                             cachedSlowWarn.remove(p);
-                            cachedSlowAcquiredMs.remove(p);
+                            cachedSlowAcquiredMonoMs.remove(p);
                             if (p == Parameter.BAROMETER) {
                                 cachedBaroKpa = null;
-                                cachedBaroAcquiredMs = -1L;
+                                cachedBaroAcquiredMonoMs = -1L;
                             }
                             if (pr.status == PollStatus.ECU_REFUSED) ecuRefusals++;
                             else if (pr.status == PollStatus.INVALID_FRAME) invalidFrames++;
+                            if (silentProbeOnly && !probeReplied) {
+                                // Targeted silence probe also got no reply; stop probing remaining slow PIDs this cycle.
+                                break;
+                            }
                         }
                     }
-                    if (obdReplies > 0) {
-                        lastSlowPollMs = cycleMs;
-                    }
+                    lastSlowPollMonoMs = cycleMonoMs;
                 }
                 if (cancel.cancelled() || isTimedOut()) break;
 
-                // 3. Smart Ignition-OFF vs ECU-refusal handling (#103):
-                //    - Genuine silence (NO_DATA / BUS_OFF only) advances the 10 s ignition-OFF timer.
+                // 3. Smart Ignition-OFF vs ECU-refusal handling (#103, #129, #134):
+                //    - Genuine silence (NO_DATA / BUS_OFF only) advances the monotonic 10 s ignition-OFF timer.
                 //    - Explicit ECU refusals (7F 01 xx) or invalid frames NEVER claim Ignition OFF.
-                //    - Valid 0 RPM / 0 km/h (AS&G) counts as obdReplies > 0 and keeps recording cleanly.
+                //    - Valid 0 RPM / 0 km/h (AS&G) or any responsive slow PID counts as obdReplies > 0 and keeps recording cleanly.
                 if (obdReplies == 0) {
                     if (ecuRefusals > 0 || invalidFrames > 0) {
-                        firstSilentMs = -1L;
+                        firstSilentMonoMs = -1L;
                         silentCycles = 0;
                         errorCycles++;
                         String errNote = ecuRefusals > 0
@@ -1683,8 +1740,8 @@ final class VehicleCheck {
                     } else {
                         errorCycles = 0;
                         silentCycles++;
-                        if (firstSilentMs < 0L) firstSilentMs = cycleMs;
-                        long silentMs = Math.max(0L, cycleMs - firstSilentMs);
+                        if (firstSilentMonoMs < 0L) firstSilentMonoMs = cycleMonoMs;
+                        long silentMs = Math.max(0L, cycleMonoMs - firstSilentMonoMs);
                         publish("Trip paused · ECU silent (" + (silentMs / 1000L) + "s / "
                                 + (IGNITION_OFF_TIMEOUT_MS / 1000L) + "s) — auto-stopping if ignition is OFF…");
                         if (silentCycles >= IGNITION_OFF_MIN_SILENT_CYCLES && silentMs >= IGNITION_OFF_TIMEOUT_MS) {
@@ -1696,18 +1753,18 @@ final class VehicleCheck {
                     catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
                     continue;
                 }
-                firstSilentMs = -1L;
+                firstSilentMonoMs = -1L;
                 silentCycles = 0;
                 errorCycles = 0;
                 sampleIndex++;
 
                 // Barometric pressure is valid only when recently acquired and not invalidated by a failed refresh (#100).
                 boolean baroValid = cachedBaroKpa != null
-                        && cachedBaroAcquiredMs >= 0L
-                        && (cycleMs - cachedBaroAcquiredMs) <= (SLOW_TIER_INTERVAL_MS * 2L);
+                        && cachedBaroAcquiredMonoMs >= 0L
+                        && (cycleMonoMs - cachedBaroAcquiredMonoMs) <= (SLOW_TIER_INTERVAL_MS * 2L);
                 boolean voltsHeldValid = cachedVolts != null
-                        && cachedVoltsAcquiredMs >= 0L
-                        && (cycleMs - cachedVoltsAcquiredMs) <= (SLOW_TIER_INTERVAL_MS * 2L);
+                        && cachedVoltsAcquiredMonoMs >= 0L
+                        && (cycleMonoMs - cachedVoltsAcquiredMonoMs) <= (SLOW_TIER_INTERVAL_MS * 2L);
 
                 // Assemble:
                 //  - recordItems: ONLY freshly acquired measurements + valid derived Boost (prevents stale channel counts & repeat alerts, #100)
@@ -1736,7 +1793,7 @@ final class VehicleCheck {
                     }
                     if (!boostAdded && mapKpa != null && baroValid && p == Parameter.INTAKE_PRESSURE) {
                         boostAdded = true;
-                        String boostText = formatBoost(mapKpa.intValue() - cachedBaroKpa.intValue());
+                        String boostText = formatBoost(mapKpa.intValue(), cachedBaroKpa.intValue());
                         SensorAlerts.Alert bal = SensorAlerts.evaluate("Boost (gauge)", boostText);
                         boolean bw = bal.level == SensorAlerts.Level.WARN || bal.level == SensorAlerts.Level.CRITICAL;
                         TelemetryItem bi = new TelemetryItem("Boost (gauge)", boostText, "Air & Turbo", bw);
@@ -1746,9 +1803,9 @@ final class VehicleCheck {
                 }
                 for (Parameter p : slowTier) {
                     String dec = cachedSlowDecoded.get(p);
-                    Long acq = cachedSlowAcquiredMs.get(p);
+                    Long acq = cachedSlowAcquiredMonoMs.get(p);
                     boolean validSlow = dec != null && acq != null
-                            && (cycleMs - acq.longValue()) <= (SLOW_TIER_INTERVAL_MS * 2L);
+                            && (cycleMonoMs - acq.longValue()) <= (SLOW_TIER_INTERVAL_MS * 2L);
                     if (validSlow) {
                         Boolean w = cachedSlowWarn.get(p);
                         boolean isWarn = w != null && w.booleanValue();
@@ -1761,7 +1818,7 @@ final class VehicleCheck {
                     }
                 }
                 if (!boostAdded && mapKpa != null && baroValid) {
-                    String boostText = formatBoost(mapKpa.intValue() - cachedBaroKpa.intValue());
+                    String boostText = formatBoost(mapKpa.intValue(), cachedBaroKpa.intValue());
                     SensorAlerts.Alert bal = SensorAlerts.evaluate("Boost (gauge)", boostText);
                     boolean bw = bal.level == SensorAlerts.Level.WARN || bal.level == SensorAlerts.Level.CRITICAL;
                     TelemetryItem bi = new TelemetryItem("Boost (gauge)", boostText, "Air & Turbo", bw);
@@ -1770,10 +1827,11 @@ final class VehicleCheck {
                 }
 
                 TripRecorder.GpsFix gps = gpsProvider != null ? gpsProvider.latestFix() : null;
-                TripRecorder.LiveState liveRaw = recorder.record(cycleMs, ts, recordItems, gps);
+                TripRecorder.LiveState liveRaw = recorder.record(cycleWallMs, cycleMonoMs, ts, recordItems, gps);
                 TripRecorder.LiveState liveDisplay = new TripRecorder.LiveState(
                         liveRaw.running, liveRaw.elapsedMs, liveRaw.totalSamples, liveRaw.gpsFixCount,
-                        liveRaw.distanceKm, liveRaw.currentSpeedKmh, liveRaw.currentRpm,
+                        liveRaw.distanceKm, liveRaw.currentSpeedKmh, liveRaw.hasSpeed,
+                        liveRaw.currentRpm, liveRaw.hasRpm,
                         liveRaw.gpsStatus, liveRaw.latestAlert, liveRaw.alertCount, displayItems);
                 emitTripUpdate(liveDisplay);
                 emitTelemetry(new TelemetryFrame(sampleIndex, ts, true, true, voltageWarn, displayItems));
@@ -1792,14 +1850,17 @@ final class VehicleCheck {
             } else {
                 stopReason = "Bluetooth connection lost (ignition off or adapter disconnected)";
             }
+        } catch (SecurityException e) {
+            stopReason = "Bluetooth permission revoked during recording";
         }
 
         if (isTimedOut() && "Stopped by user".equals(stopReason)) {
             stopReason = "Communication timeout (adapter prompt missing)";
         }
 
-        long endMs = nowMs();
-        tripSummary = recorder.buildSummary(stopReason, endMs, TripRecorder.formatIso(endMs));
+        long endWallMs = nowMs();
+        long endMonoMs = monoMs();
+        tripSummary = recorder.buildSummary(stopReason, endWallMs, endMonoMs, TripRecorder.formatIso(endWallMs));
         publish("Trip finished · " + tripSummary.headline() + "\nStop reason: " + stopReason
                 + "\nSamples: " + tripSummary.totalSamples + " · GPS fixes: " + tripSummary.gpsFixCount);
         // Never claim "Trip saved" here before TripSessionHost actually persists the file (#97).
@@ -1808,6 +1869,12 @@ final class VehicleCheck {
 
     private long nowMs() {
         return clock != null ? clock.nowMs() : System.currentTimeMillis();
+    }
+
+    private long monoMs() {
+        if (monotonicClock != null) return monotonicClock.elapsedMs();
+        if (clock != null) return clock.nowMs();
+        return System.nanoTime() / 1_000_000L;
     }
 
     private void sleepMs(long ms) throws InterruptedException {

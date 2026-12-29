@@ -453,16 +453,58 @@ final class Etacs {
         }
     }
 
+    private static String checkStagedVehicleIdentity(boolean fullRestore,
+                                                     String expectedVin, String expectedSoftware,
+                                                     String liveVin, String liveSoftware) {
+        if (fullRestore) return null;
+        String liveV = liveVin == null ? "" : liveVin.trim().toUpperCase(Locale.ROOT);
+        String liveSw = liveSoftware == null ? "" : liveSoftware.trim().toUpperCase(Locale.ROOT);
+        if (expectedVin != null) {
+            String reqV = expectedVin.trim().toUpperCase(Locale.ROOT);
+            if (!reqV.equalsIgnoreCase(liveV)) {
+                if (!reqV.isEmpty() && liveV.isEmpty()) {
+                    return "Vehicle VIN unavailable on connected ECU (expected " + BackupLibrary.maskVin(reqV)
+                            + "). Re-read ETACS before writing. Nothing written.";
+                }
+                if (reqV.isEmpty() && !liveV.isEmpty()) {
+                    return "Vehicle VIN changed on connected ECU (original capture had no VIN, live ECU reports "
+                            + BackupLibrary.maskVin(liveV) + "). Re-read ETACS before writing. Nothing written.";
+                }
+                return "Vehicle VIN mismatch (expected " + BackupLibrary.maskVin(reqV)
+                        + ", connected ECU is " + BackupLibrary.maskVin(liveV)
+                        + "). Re-read ETACS for this vehicle before writing. Nothing written.";
+            }
+        }
+        if (expectedSoftware != null) {
+            String reqSw = expectedSoftware.trim().toUpperCase(Locale.ROOT);
+            if (!reqSw.isEmpty() && !reqSw.equalsIgnoreCase(liveSw)) {
+                if (liveSw.isEmpty()) {
+                    return "ETACS software part unavailable on connected ECU (expected " + reqSw
+                            + "). Re-read ETACS before writing. Nothing written.";
+                }
+                return "ETACS software mismatch (expected " + reqSw + ", got " + liveSw
+                        + "). Re-read ETACS before writing. Nothing written.";
+            }
+        }
+        return null;
+    }
+
     WriteOutcome writeCustom(String expectedPart, byte[] targetCustom) throws IOException {
-        return writeCustom(expectedPart, targetCustom, null, true);
+        return writeCustom(expectedPart, targetCustom, null, true, null, null);
     }
 
     /**
-     * Phase 2 Custom coding write (3B B2) with strict identity match (#21), staged baseline drift check (#19),
+     * Phase 2 Custom coding write (3B B2) with strict identity match (#21, #125), staged baseline drift check (#19),
      * mandatory pre-write backup (#16), verified formatting recovery (#23), and honest read-back verification (#17).
      */
     WriteOutcome writeCustom(String expectedPart, byte[] targetCustom,
                              byte[] expectedBaseline, boolean fullRestore) throws IOException {
+        return writeCustom(expectedPart, targetCustom, expectedBaseline, fullRestore, null, null);
+    }
+
+    WriteOutcome writeCustom(String expectedPart, byte[] targetCustom,
+                             byte[] expectedBaseline, boolean fullRestore,
+                             String expectedVin, String expectedSoftware) throws IOException {
         if (targetCustom == null || targetCustom.length < EtacsCatalog.MIN_CUSTOM_BYTES) {
             return finishWrite(false, false, false, false, false, "Custom coding payload is missing or too short.", null);
         }
@@ -507,6 +549,12 @@ final class Etacs {
             if (sw != null) log.append("504 · ").append(sw).append('\n');
             String vinHex = read("1A90");
             String vin = vinHex != null ? ascii(vinHex, 0, vinHex.length()).toUpperCase(Locale.ROOT) : "";
+
+            String identityError = checkStagedVehicleIdentity(fullRestore, expectedVin, expectedSoftware, vin, swPart);
+            if (identityError != null) {
+                result = "ETACS vehicle identity mismatch · " + partNo;
+                return finishWrite(false, false, false, false, false, identityError, null);
+            }
 
             result = "ETACS profile matched · " + partNo + "\nDiagnostic version · " + diagVersion
                     + "\nSoftware part · " + (swPart.isEmpty() ? "unavailable" : swPart);
@@ -602,12 +650,12 @@ final class Etacs {
     }
 
     WriteOutcome writeVariant(String expectedPart, byte[] targetVariant) throws IOException {
-        return writeVariant(expectedPart, targetVariant, null, true);
+        return writeVariant(expectedPart, targetVariant, null, true, null, null);
     }
 
     /**
      * Phase 2 Variant coding write (3B B0) with strict Mitsubishi safety sequence:
-     * exact identity check (#21) -> live Variant & Custom read (#15) -> baseline drift check (#19) ->
+     * exact identity check (#21, #125) -> live Variant & Custom read (#15) -> baseline drift check (#19) ->
      * mandatory pre-write backups of BOTH live banks (#15/#16) -> disable DTC storage (85 02) ->
      * re-open 10 92 -> SecurityAccess (27 01 / 27 02) -> segmented 3B B0 + verified formatting recovery (#23) ->
      * verified DTC storage re-enable with cleanup retry (#18) -> checked ETACS reboot 11 01 (#22) ->
@@ -615,6 +663,12 @@ final class Etacs {
      */
     WriteOutcome writeVariant(String expectedPart, byte[] targetVariant,
                               byte[] expectedBaseline, boolean fullRestore) throws IOException {
+        return writeVariant(expectedPart, targetVariant, expectedBaseline, fullRestore, null, null);
+    }
+
+    WriteOutcome writeVariant(String expectedPart, byte[] targetVariant,
+                              byte[] expectedBaseline, boolean fullRestore,
+                              String expectedVin, String expectedSoftware) throws IOException {
         if (targetVariant == null || targetVariant.length < EtacsCatalog.MIN_VARIANT_BYTES) {
             return finishWrite(false, false, false, false, false, "Variant coding payload is missing or too short.", null);
         }
@@ -666,6 +720,12 @@ final class Etacs {
             if (sw != null) log.append("504 · ").append(sw).append('\n');
             String vinHex = read("1A90");
             String vin = vinHex != null ? ascii(vinHex, 0, vinHex.length()).toUpperCase(Locale.ROOT) : "";
+
+            String identityError = checkStagedVehicleIdentity(fullRestore, expectedVin, expectedSoftware, vin, swPart);
+            if (identityError != null) {
+                result = "ETACS vehicle identity mismatch · " + partNo;
+                return finishWrite(false, false, false, false, false, identityError, null);
+            }
 
             result = "ETACS profile matched · " + partNo + "\nDiagnostic version · " + diagVersion
                     + "\nSoftware part · " + (swPart.isEmpty() ? "unavailable" : swPart);

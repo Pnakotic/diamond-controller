@@ -37,7 +37,11 @@ final class TripReport {
     }
 
     static byte[] pdfBytes(TripRecorder.TripSummary trip) {
-        return formatPdf(trip);
+        return formatPdf(trip, null);
+    }
+
+    static byte[] pdfBytes(TripRecorder.TripSummary trip, PdfReportWriter.MapBackgroundImage bgMap) {
+        return formatPdf(trip, bgMap);
     }
 
     static byte[] markdownBytes(TripRecorder.TripSummary trip) {
@@ -57,6 +61,10 @@ final class TripReport {
     // =========================================================================
 
     static byte[] formatPdf(TripRecorder.TripSummary t) {
+        return formatPdf(t, null);
+    }
+
+    static byte[] formatPdf(TripRecorder.TripSummary t, PdfReportWriter.MapBackgroundImage bgMap) {
         PdfReportWriter pdf = new PdfReportWriter();
         String kicker = "Diamond Controller " + t.appVersion + " · Continuous Trip Telemetry Report";
         String subtitle = t.startedIso + " · " + t.headline()
@@ -94,8 +102,12 @@ final class TripReport {
             if (!t.fuelSource.isEmpty()) fuelTxt += " · " + t.fuelSource;
             pdf.drawKeyValue("Fuel consumption", fuelTxt);
         }
+        int observedAlerts = Math.max(t.totalObservedAlerts, t.alertEvents.size());
         String capLine = String.format(Locale.ROOT, "%d samples (%.2f Hz) · %d unique GPS fixes · %d alerts",
-                t.totalSamples, t.sampleRateHz, t.gpsFixCount, t.alertEvents.size());
+                t.totalSamples, t.sampleRateHz, t.gpsFixCount, observedAlerts);
+        if (observedAlerts > t.alertEvents.size()) {
+            capLine += " (" + t.alertEvents.size() + " retained, critical prioritized)";
+        }
         if (t.compacted) {
             capLine += " · thinned (" + t.samples.size() + " of " + t.totalSamples + " stored)";
         } else if (t.truncated) {
@@ -109,8 +121,12 @@ final class TripReport {
             }
             pdf.drawKeyValue("Engine monitor / MIL", milTxt);
         }
+        String boostNote = t.boostMeasurementNote();
+        if (!boostNote.isEmpty()) {
+            pdf.drawKeyValue("Boost measurement note", boostNote);
+        }
 
-        // Route Heatmaps (Vector GPS Track)
+        // Route Heatmaps (Vector GPS Track + optional embedded OSM street background)
         if (t.hasGpsTrack()) {
             pdf.drawSectionHeader((sec++) + ". GPS Route Heatmaps");
             List<double[]> alertPins = new ArrayList<>();
@@ -120,7 +136,7 @@ final class TripReport {
 
             TripRecorder.ChannelKey primaryKey = t.channelFor(TripRecorder.ChannelKey.SPEED) != null
                     ? TripRecorder.ChannelKey.SPEED : TripRecorder.ChannelKey.GPS_SPEED;
-            drawPdfHeatmapForKey(pdf, t, primaryKey, "Route Heatmap — Speed", alertPins);
+            drawPdfHeatmapForKey(pdf, t, primaryKey, "Route Heatmap — Speed", alertPins, bgMap);
 
             // Second heatmap for Boost, Catalyst/DPF B1S1, or RPM if recorded
             TripRecorder.ChannelKey secondKey = null;
@@ -133,7 +149,7 @@ final class TripReport {
             }
             if (secondKey != null && secondKey != primaryKey) {
                 String chName = t.channelNameFor(secondKey);
-                drawPdfHeatmapForKey(pdf, t, secondKey, "Route Heatmap — " + chName, alertPins);
+                drawPdfHeatmapForKey(pdf, t, secondKey, "Route Heatmap — " + chName, alertPins, bgMap);
             }
         }
 
@@ -155,14 +171,23 @@ final class TripReport {
             drawPdfChartForKey(pdf, t, TripRecorder.ChannelKey.ALTITUDE, "GPS Elevation Profile", durSec, 0.32f, 0.42f, 0.48f);
         }
 
-        // Threshold Alerts
+        // Threshold Alerts (severity-prioritized so critical alerts are never omitted, #133)
         if (!t.alertEvents.isEmpty()) {
-            pdf.drawSectionHeader((sec++) + ". Threshold Alert Events (" + t.alertEvents.size() + ")");
+            List<TripRecorder.AlertEvent> shownAlerts = t.prioritizedAlerts(60);
+            String alertTitle = (observedAlerts > shownAlerts.size())
+                    ? String.format(Locale.ROOT, "Threshold Alert Events (showing %d of %d observed; %d critical)",
+                            shownAlerts.size(), observedAlerts, t.criticalAlertCount())
+                    : ("Threshold Alert Events (" + shownAlerts.size() + ")");
+            pdf.drawSectionHeader((sec++) + ". " + alertTitle);
+            if (observedAlerts > shownAlerts.size()) {
+                pdf.drawMutedParagraph(String.format(Locale.ROOT,
+                        "All %d critical alert(s) prioritized; %d lower-severity event(s) omitted for PDF compactness.",
+                        t.criticalAlertCount(), observedAlerts - shownAlerts.size()));
+            }
             float[] wa = {62f, 115f, 88f, 250f};
             pdf.drawTableRow(new String[]{"Elapsed", "Sensor", "Reading", "Alert"}, wa, true, false, -1, PdfReportWriter.TONE_NONE);
-            int limit = Math.min(t.alertEvents.size(), 60);
-            for (int i = 0; i < limit; i++) {
-                TripRecorder.AlertEvent ae = t.alertEvents.get(i);
+            for (int i = 0; i < shownAlerts.size(); i++) {
+                TripRecorder.AlertEvent ae = shownAlerts.get(i);
                 int tone = ae.level == SensorAlerts.Level.CRITICAL ? PdfReportWriter.TONE_CRITICAL
                         : (ae.level == SensorAlerts.Level.WARN ? PdfReportWriter.TONE_WARN : PdfReportWriter.TONE_INFO);
                 pdf.drawTableRow(new String[]{
@@ -207,7 +232,8 @@ final class TripReport {
     }
 
     private static void drawPdfHeatmapForKey(PdfReportWriter pdf, TripRecorder.TripSummary t,
-                                             TripRecorder.ChannelKey key, String title, List<double[]> alertPins) {
+                                             TripRecorder.ChannelKey key, String title,
+                                             List<double[]> alertPins, PdfReportWriter.MapBackgroundImage bgMap) {
         TripRecorder.ChannelStats cs = t.channelFor(key);
         List<double[]> pts = new ArrayList<>();
         double minV = Double.POSITIVE_INFINITY, maxV = Double.NEGATIVE_INFINITY;
@@ -222,7 +248,7 @@ final class TripReport {
         }
         if (pts.size() < 2) return;
         String unit = cs != null ? cs.unit : "";
-        pdf.drawRouteHeatmap(title, pts, minV, maxV, unit, alertPins);
+        pdf.drawRouteHeatmap(title, pts, minV, maxV, unit, alertPins, bgMap);
     }
 
     private static void drawPdfChartForKey(PdfReportWriter pdf, TripRecorder.TripSummary t,
@@ -320,12 +346,19 @@ final class TripReport {
         if (t.hasSpeedoOffset) {
             appendKpi(h, "Speedo vs GPS", String.format(Locale.ROOT, "%+.1f%%", t.speedoOffsetPct), "OBD vs GPS >=25 km/h");
         }
+        int observedAlerts = Math.max(t.totalObservedAlerts, t.alertEvents.size());
         String capSub = String.format(Locale.ROOT, "%.2f Hz · %d unique GPS · %d alerts",
-                t.sampleRateHz, t.gpsFixCount, t.alertEvents.size());
+                t.sampleRateHz, t.gpsFixCount, observedAlerts);
+        if (observedAlerts > t.alertEvents.size()) capSub += " (" + t.alertEvents.size() + " retained)";
         if (t.compacted) capSub += " · thinned (" + t.samples.size() + " stored)";
         if (t.truncated) capSub += " · TRUNCATED";
         appendKpi(h, "Data Captured", t.totalSamples + " samples", capSub);
         h.append("</div>\n");
+        String boostNote = t.boostMeasurementNote();
+        if (!boostNote.isEmpty()) {
+            h.append("<div style=\"background:#fffbeb;border:1px solid #f59e0b;color:#78350f;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:12.5px\"><strong>Boost measurement range note:</strong> ")
+             .append(InspectionReport.escapeHtml(boostNote)).append("</div>\n");
+        }
 
         // Interactive Route Heatmap + Scrubber HUD
         h.append("<section>\n<h2>Route Map &amp; Metric Heatmaps</h2>\n");
@@ -335,7 +368,8 @@ final class TripReport {
              .append("<div class=\"legend\"><span id=\"legMin\">0</span><div class=\"grad\"></div><span id=\"legMax\">100</span>")
              .append("<span style=\"margin-left:auto\">A = Start · B = Finish · ◆ = Peak · ▲ = Alert</span>")
              .append("<button class=\"pill\" id=\"tileToggle\" type=\"button\">OSM Road Map: Off (Offline Vector)</button></div>")
-             .append("<div style=\"font-size:11px;color:#546a76;margin-top:6px\">Offline vector map by default (zero external requests). Enabling OSM Road Map sends route-area tile requests to tile.openstreetmap.org.</div></div>\n");
+             .append("<div style=\"font-size:11px;color:#546a76;padding:6px 12px\">Offline vector map by default (zero external requests). Enabling OSM Road Map sends route-area tile requests to tile.openstreetmap.org.")
+             .append(" <span id=\"osmAttr\" style=\"display:none\">Map data © <a href=\"https://www.openstreetmap.org/copyright\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:#0b3b3c\">OpenStreetMap contributors (ODbL · openstreetmap.org/copyright)</a>.</span></div></div>\n");
         } else {
             h.append("<p>No GPS track recorded for this trip (OBD-only or fewer than 2 unique GPS fixes). Interactive charts and full sensor telemetry are shown below.</p>\n");
         }
@@ -355,10 +389,22 @@ final class TripReport {
                 new String[]{"#738a96", "#0f8c70", "#2473c7", "#c92a2a"});
         h.append("</div>\n</section>\n");
 
-        // Threshold Alerts
+        // Threshold Alerts (#133: show observed vs retained counts; all critical alerts preserved)
         if (!t.alertEvents.isEmpty()) {
-            h.append("<section>\n<h2>Threshold Alert Events (").append(t.alertEvents.size()).append(")</h2>\n")
-             .append("<table><thead><tr><th>Elapsed</th><th>Time</th><th>Sensor</th><th>Reading</th><th>Alert</th></tr></thead><tbody>\n");
+            h.append("<section>\n<h2>Threshold Alert Events (");
+            if (observedAlerts > t.alertEvents.size()) {
+                h.append(t.alertEvents.size()).append(" retained of ").append(observedAlerts)
+                 .append(" observed; ").append(t.criticalAlertCount()).append(" critical");
+            } else {
+                h.append(t.alertEvents.size());
+            }
+            h.append(")</h2>\n");
+            if (observedAlerts > t.alertEvents.size()) {
+                h.append("<p style=\"font-size:12px;color:#546a76;margin-top:0\">All critical alerts are retained; ")
+                 .append(observedAlerts - t.alertEvents.size())
+                 .append(" lower-severity event(s) were omitted by the per-trip retention cap.</p>\n");
+            }
+            h.append("<table><thead><tr><th>Elapsed</th><th>Time</th><th>Sensor</th><th>Reading</th><th>Alert</th></tr></thead><tbody>\n");
             for (TripRecorder.AlertEvent ae : t.alertEvents) {
                 String cls = ae.level == SensorAlerts.Level.CRITICAL ? "err"
                         : (ae.level == SensorAlerts.Level.WARN ? "warn" : "info");
@@ -426,7 +472,38 @@ final class TripReport {
 
     private static void appendTripJson(StringBuilder sb, TripRecorder.TripSummary t) {
         List<String> metrics = t.availableHeatmapMetrics();
-        int step = Math.max(1, t.samples.size() / 1600);
+        int n = t.samples.size();
+        boolean[] keep = new boolean[n];
+        int step = Math.max(1, n / 1600);
+        // Independent GPS index tracking so periodic GPS alignment (e.g. odd indices with stride 2)
+        // never drops the GPS track from exported HTML (#132).
+        int gpsCount = 0;
+        int firstGpsIdx = -1;
+        int lastGpsIdx = -1;
+        for (int i = 0; i < n; i++) {
+            TripRecorder.Sample s = t.samples.get(i);
+            if (i == 0 || i == n - 1 || !s.alerts.isEmpty() || (i % step) == 0) {
+                keep[i] = true;
+            }
+            if (s.gps != null && s.gps.validCoords()) {
+                if (firstGpsIdx < 0) firstGpsIdx = i;
+                lastGpsIdx = i;
+                gpsCount++;
+            }
+        }
+        if (gpsCount > 0) {
+            keep[firstGpsIdx] = true;
+            keep[lastGpsIdx] = true;
+            int gpsStep = Math.max(1, gpsCount / 1600);
+            int gpsSeen = 0;
+            for (int i = 0; i < n; i++) {
+                TripRecorder.Sample s = t.samples.get(i);
+                if (s.gps != null && s.gps.validCoords()) {
+                    if ((gpsSeen % gpsStep) == 0) keep[i] = true;
+                    gpsSeen++;
+                }
+            }
+        }
         sb.append("{\"hasGps\":").append(t.hasGpsTrack())
           .append(",\"metrics\":[");
         for (int i = 0; i < metrics.size(); i++) {
@@ -452,10 +529,9 @@ final class TripReport {
         }
         sb.append("],\"pts\":[");
         int emitted = 0;
-        for (int i = 0; i < t.samples.size(); i++) {
+        for (int i = 0; i < n; i++) {
+            if (!keep[i]) continue;
             TripRecorder.Sample s = t.samples.get(i);
-            boolean keep = (i == 0 || i == t.samples.size() - 1 || !s.alerts.isEmpty() || (i % step) == 0);
-            if (!keep) continue;
             if (emitted++ > 0) sb.append(',');
             sb.append("{\"t\":").append(numJson(s.elapsedMs / 1000.0));
             if (s.gps != null && s.gps.validCoords()) {
@@ -516,15 +592,24 @@ final class TripReport {
             if (!t.fuelSource.isEmpty()) md.append(" · ").append(InspectionReport.escapeMd(t.fuelSource));
             md.append(" |\n");
         }
+        int observedAlerts = Math.max(t.totalObservedAlerts, t.alertEvents.size());
         md.append("| Capture | ").append(t.totalSamples).append(" samples (")
           .append(String.format(Locale.ROOT, "%.2f Hz", t.sampleRateHz)).append(") · ")
-          .append(t.gpsFixCount).append(" unique GPS fixes · ").append(t.alertEvents.size()).append(" alerts");
+          .append(t.gpsFixCount).append(" unique GPS fixes · ").append(observedAlerts).append(" alerts");
+        if (observedAlerts > t.alertEvents.size()) {
+            md.append(" (").append(t.alertEvents.size()).append(" retained, critical prioritized)");
+        }
         if (t.compacted) {
             md.append(" · thinned (").append(t.samples.size()).append(" of ").append(t.totalSamples).append(" stored)");
         } else if (t.truncated) {
             md.append(" · **TRUNCATED** (").append(t.samples.size()).append(" rows recovered)");
         }
-        md.append(" |\n\n");
+        md.append(" |\n");
+        String boostNote = t.boostMeasurementNote();
+        if (!boostNote.isEmpty()) {
+            md.append("| Boost measurement note | ").append(InspectionReport.escapeMd(boostNote)).append(" |\n");
+        }
+        md.append('\n');
 
         // Driving breakdown
         md.append("## Driving Breakdown\n\n");
@@ -532,7 +617,13 @@ final class TripReport {
         appendMdZoneTable(md, "RPM Band", RPM_BAND_LABELS, t.rpmBandMs);
 
         if (!t.alertEvents.isEmpty()) {
-            md.append("## Threshold Alert Events\n\n");
+            if (observedAlerts > t.alertEvents.size()) {
+                md.append("## Threshold Alert Events (").append(t.alertEvents.size())
+                  .append(" retained of ").append(observedAlerts).append(" observed; ")
+                  .append(t.criticalAlertCount()).append(" critical)\n\n");
+            } else {
+                md.append("## Threshold Alert Events\n\n");
+            }
             md.append("| Elapsed | Sensor | Reading | Alert |\n| --- | --- | --- | --- |\n");
             for (TripRecorder.AlertEvent ae : t.alertEvents) {
                 md.append("| ").append(InspectionReport.escapeMd(TripRecorder.formatDuration(ae.elapsedMs)))
@@ -651,8 +742,9 @@ final class TripReport {
             if (s.gps.hasAltitude) {
                 g.append("        <ele>").append(numJson(s.gps.altitudeM)).append("</ele>\n");
             }
-            if (s.timestampMs > 0L) {
-                g.append("        <time>").append(utcFmt.format(new Date(s.timestampMs))).append("</time>\n");
+            long fixTs = (s.gps.timestampMs > 0L) ? s.gps.timestampMs : s.timestampMs;
+            if (fixTs > 0L) {
+                g.append("        <time>").append(utcFmt.format(new Date(fixTs))).append("</time>\n");
             }
             Double spd = s.numericFor(TripRecorder.ChannelKey.SPEED);
             Double rpm = s.numericFor(TripRecorder.ChannelKey.RPM);
@@ -735,6 +827,7 @@ final class TripReport {
             + "function heatRgb(t){t=Math.max(0,Math.min(1,t));let r,g,b;if(t<0.33){const u=t/0.33;r=31*(1-u)+15*u;g=112*(1-u)+158*u;b=217*(1-u)+107*u;}else if(t<0.67){const u=(t-0.33)/0.34;r=15*(1-u)+235*u;g=158*(1-u)+153*u;b=107*(1-u)+20*u;}else{const u=(t-0.67)/0.33;r=235*(1-u)+209*u;g=153*(1-u)+36*u;b=20*(1-u)+36*u;}return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;}\n"
             + "function lon2x(lon,z){return (lon+180)/360*Math.pow(2,z);}\n"
             + "function lat2y(lat,z){const rad=lat*Math.PI/180;return (1-Math.log(Math.tan(rad)+1/Math.cos(rad))/Math.PI)/2*Math.pow(2,z);}\n"
+            + "function nearestLon(lon,ref){let d=lon-ref,w=((d+180)%360+360)%360-180;if(w===-180&&d>0)w=180;return ref+w;}\n"
             + "function nearestIdxByTime(targetT){\n"
             + "  if(!pts.length) return 0;\n"
             + "  let best=0, bestDiff=Math.abs((pts[0].t||0)-targetT);\n"
@@ -745,8 +838,8 @@ final class TripReport {
             + "if(scrub && pts.length){scrub.max=String(pts.length-1);scrub.value=String(selectedIdx);scrub.addEventListener('input',()=>{selectedIdx=Number(scrub.value);renderAll();});}\n"
             + "const pills=document.getElementById('metricPills');\n"
             + "if(pills){metrics.forEach((m,idx)=>{const b=document.createElement('button');b.type='button';b.className='pill'+(idx===0?' active':'');b.textContent=m.name;b.onclick=()=>{activeMetric=idx;[...pills.children].forEach((c,j)=>c.classList.toggle('active',j===idx));renderAll();};pills.appendChild(b);});}\n"
-            + "const tileBtn=document.getElementById('tileToggle');\n"
-            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;tileBtn.textContent=osmMode?'OSM Road Map: On (External Tiles)':'OSM Road Map: Off (Offline Vector)';renderMap();};}\n"
+            + "const tileBtn=document.getElementById('tileToggle'), osmAttr=document.getElementById('osmAttr');\n"
+            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;tileBtn.textContent=osmMode?'OSM Road Map: On (External Tiles)':'OSM Road Map: Off (Offline Vector)';if(osmAttr)osmAttr.style.display=osmMode?'inline':'none';renderMap();};}\n"
             + "const mapCanvas=document.getElementById('routeMap');\n"
             + "let mapProject=null;\n"
             + "function renderMap(){\n"
@@ -757,12 +850,13 @@ final class TripReport {
             + "  mapCanvas.width=Math.round(W*dpr); mapCanvas.height=Math.round(H*dpr);\n"
             + "  const ctx=mapCanvas.getContext('2d'); ctx.scale(dpr,dpr);\n"
             + "  ctx.fillStyle='#eef4f6'; ctx.fillRect(0,0,W,H);\n"
-            + "  let minLat=90,maxLat=-90,minLon=180,maxLon=-180;\n"
-            + "  gpsPts.forEach(({p})=>{if(p.lat<minLat)minLat=p.lat;if(p.lat>maxLat)maxLat=p.lat;if(p.lon<minLon)minLon=p.lon;if(p.lon>maxLon)maxLon=p.lon;});\n"
+            + "  let minLat=90,maxLat=-90,prevLon=gpsPts[0].p.lon,minLon=prevLon,maxLon=prevLon;\n"
+            + "  gpsPts.forEach(({p},idx)=>{if(p.lat<minLat)minLat=p.lat;if(p.lat>maxLat)maxLat=p.lat;const ul=idx===0?prevLon:nearestLon(p.lon,prevLon);prevLon=ul;if(ul<minLon)minLon=ul;if(ul>maxLon)maxLon=ul;});\n"
+            + "  const centerLon=(minLon+maxLon)/2;\n"
             + "  const pad=34; let zoom=15;\n"
             + "  for(let z=17;z>=4;z--){const dx=Math.abs(lon2x(maxLon,z)-lon2x(minLon,z))*256, dy=Math.abs(lat2y(minLat,z)-lat2y(maxLat,z))*256; if(dx<=W-pad*2 && dy<=H-pad*2){zoom=z;break;}}\n"
             + "  const cx=(lon2x(minLon,zoom)+lon2x(maxLon,zoom))/2, cy=(lat2y(minLat,zoom)+lat2y(maxLat,zoom))/2;\n"
-            + "  const proj=(lat,lon)=>({x:W/2+(lon2x(lon,zoom)-cx)*256, y:H/2+(lat2y(lat,zoom)-cy)*256});\n"
+            + "  const proj=(lat,lon)=>({x:W/2+(lon2x(nearestLon(lon,centerLon),zoom)-cx)*256, y:H/2+(lat2y(lat,zoom)-cy)*256});\n"
             + "  mapProject=proj;\n"
             + "  ctx.strokeStyle='#dce6ea'; ctx.lineWidth=1;\n"
             + "  for(let gx=W/4;gx<W;gx+=W/4){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke();}\n"
