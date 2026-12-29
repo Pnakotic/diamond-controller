@@ -898,6 +898,7 @@ final class TripRecorder {
     private long lastSeenGpsTimestampMs = Long.MIN_VALUE;
     private boolean gpsRealOutage;
     private long elapsedSinceLastGpsMs;
+    private long pendingUnclassifiedSpeedMs;
     private double pendingHeldObdKm;
     private long pendingHeldObdMs;
     private double pendingHeldFuelLiters;
@@ -971,6 +972,7 @@ final class TripRecorder {
     }
 
     private void clearPendingHeld() {
+        pendingUnclassifiedSpeedMs = 0L;
         pendingHeldObdKm = 0.0;
         pendingHeldObdMs = 0L;
         pendingHeldFuelLiters = 0.0;
@@ -1072,31 +1074,37 @@ final class TripRecorder {
                         pendingReanchorGps = null;
                         pendingReanchorStreak = 0;
                     } else {
-                        boolean consistentWithPending = false;
-                        if (pendingReanchorGps != null) {
-                            long pDt = newValidGps.timestampMs - pendingReanchorGps.timestampMs;
-                            if (pDt > 0L && pDt <= 15_000L) {
-                                double pDist = haversineMeters(pendingReanchorGps.lat, pendingReanchorGps.lon,
-                                        newValidGps.lat, newValidGps.lon);
-                                double pKmh = (pDist / (Math.max(250L, pDt) / 1000.0)) * 3.6;
-                                consistentWithPending = (pKmh <= 260.0);
+                        if (pendingReanchorGps != null && newValidGps.timestampMs <= pendingReanchorGps.timestampMs) {
+                            // Repeated held pending fix while OBD polls faster than GPS (#239):
+                            // ignore without resetting pendingReanchorStreak or pendingReanchorGps.
+                            newValidGps = null;
+                        } else {
+                            boolean consistentWithPending = false;
+                            if (pendingReanchorGps != null) {
+                                long pDt = newValidGps.timestampMs - pendingReanchorGps.timestampMs;
+                                if (pDt > 0L && pDt <= 15_000L) {
+                                    double pDist = haversineMeters(pendingReanchorGps.lat, pendingReanchorGps.lon,
+                                            newValidGps.lat, newValidGps.lon);
+                                    double pKmh = (pDist / (Math.max(250L, pDt) / 1000.0)) * 3.6;
+                                    consistentWithPending = (pKmh <= 260.0);
+                                }
                             }
-                        }
-                        if (consistentWithPending) {
-                            pendingReanchorGps = newValidGps;
-                            pendingReanchorStreak++;
-                            if (pendingReanchorStreak >= 3) {
-                                // 3 consecutive mutually consistent fixes confirm real position shift (#196).
-                                gpsRealOutage = true;
-                                pendingReanchorGps = null;
-                                pendingReanchorStreak = 0;
+                            if (consistentWithPending) {
+                                pendingReanchorGps = newValidGps;
+                                pendingReanchorStreak++;
+                                if (pendingReanchorStreak >= 3) {
+                                    // 3 consecutive mutually consistent fixes confirm real position shift (#196).
+                                    gpsRealOutage = true;
+                                    pendingReanchorGps = null;
+                                    pendingReanchorStreak = 0;
+                                } else {
+                                    newValidGps = null;
+                                }
                             } else {
+                                pendingReanchorGps = newValidGps;
+                                pendingReanchorStreak = 1;
                                 newValidGps = null;
                             }
-                        } else {
-                            pendingReanchorGps = newValidGps;
-                            pendingReanchorStreak = 1;
-                            newValidGps = null;
                         }
                     }
                 } else {
@@ -1270,7 +1278,7 @@ final class TripRecorder {
         // GPS analytics: count ONLY unique fresh fixes (#104), integrate across held fixes (#130),
         // prevent tunnel double-counting (#101), and track paired fuel+distance intervals (#131).
         boolean gpsSegUsedThisInterval = false;
-        long acceptedGpsSegCoverageMs = 0L;
+        long acceptedGpsUnclassifiedSpeedMs = 0L;
         double acceptedGpsSegImpliedKmh = Double.NaN;
         if (newValidGps != null) {
             lastSeenGpsTimestampMs = newValidGps.timestampMs;
@@ -1317,6 +1325,7 @@ final class TripRecorder {
                     if (impliedKmh <= 260.0) {
                         double segKm = (segM >= 1.5 && !parkedJitter) ? (segM / 1000.0) : 0.0;
                         long segCoverageMs = elapsedSinceLastGpsMs + dtMs;
+                        long segUnclassifiedMs = pendingUnclassifiedSpeedMs + dtMs;
                         gpsDistanceKm += segKm;
                         fusedDistanceKm += segKm;
                         gpsCoveredTimeMs += segCoverageMs;
@@ -1331,7 +1340,7 @@ final class TripRecorder {
                         }
                         clearPendingHeld();
                         gpsSegUsedThisInterval = true;
-                        acceptedGpsSegCoverageMs = segCoverageMs;
+                        acceptedGpsUnclassifiedSpeedMs = segUnclassifiedMs;
                         acceptedGpsSegImpliedKmh = (segKm > 0.0) ? impliedKmh : 0.0;
                     }
                 }
@@ -1352,6 +1361,7 @@ final class TripRecorder {
             lastValidGps = newValidGps;
             gpsRealOutage = false;
             elapsedSinceLastGpsMs = 0L;
+            pendingUnclassifiedSpeedMs = 0L;
 
             if (!Double.isNaN(obdSpeed) && newValidGps.hasSpeed
                     && obdSpeed >= 25.0 && newValidGps.speedKmh >= 25.0
@@ -1376,6 +1386,8 @@ final class TripRecorder {
                         pendingHeldObdPairedDistKm += obdSegKm;
                         pendingHeldObdPairedMs += dtMs;
                     }
+                } else {
+                    pendingUnclassifiedSpeedMs += dtMs;
                 }
             }
         } else {
@@ -1385,6 +1397,7 @@ final class TripRecorder {
                 gpsRealOutage = true;
             }
             elapsedSinceLastGpsMs = 0L;
+            pendingUnclassifiedSpeedMs = 0L;
             if (!Double.isNaN(obdSpeed) && dtMs > 0L) {
                 fusedDistanceKm += obdSegKm;
                 obdFallbackTimeMs += dtMs;
@@ -1398,8 +1411,8 @@ final class TripRecorder {
         }
 
         // Time-based zone/band integrations: use ONLY fresh current-sample values (no expired stale fallback, #100),
-        // and when OBD speed is absent credit the full accepted GPS segment coverage (segCoverageMs) so slower GPS
-        // cadence never halves movingTimeMs / doubles avgMovingSpeedKmh (#206).
+        // and when OBD speed is absent credit ONLY previously unclassified held-GPS time + current dtMs (#206, #240)
+        // so intermittent OBD dropouts never double-count already-classified movingTimeMs/speedZoneMs.
         double effectiveSpeed = !Double.isNaN(obdSpeed) ? obdSpeed
                 : (newValidGps != null && newValidGps.hasSpeed ? newValidGps.speedKmh : Double.NaN);
         double effectiveRpm = rpm;
@@ -1408,11 +1421,11 @@ final class TripRecorder {
             if (dtMs > 0L) {
                 classifySpeedInterval(obdSpeed, dtMs);
             }
-        } else if (gpsSegUsedThisInterval && acceptedGpsSegCoverageMs > 0L) {
+        } else if (gpsSegUsedThisInterval && acceptedGpsUnclassifiedSpeedMs > 0L) {
             double segSpd = (newValidGps != null && newValidGps.hasSpeed)
                     ? newValidGps.speedKmh : acceptedGpsSegImpliedKmh;
             if (!Double.isNaN(segSpd)) {
-                classifySpeedInterval(segSpd, acceptedGpsSegCoverageMs);
+                classifySpeedInterval(segSpd, acceptedGpsUnclassifiedSpeedMs);
             }
         } else if (dtMs > 0L && newValidGps != null && newValidGps.hasSpeed) {
             classifySpeedInterval(newValidGps.speedKmh, dtMs);

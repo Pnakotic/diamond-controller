@@ -611,6 +611,8 @@ final class MultiEcuScan {
         boolean openedKwp = false;
         boolean openedUds = false;
         boolean respondedOnCan = false;
+        boolean sessionAmbiguous = false;
+        String ambiguousReply = null;
         String sessReply;
         if (preferUds) {
             sessReply = queryIsoTp(link, rxId, "1003");
@@ -618,18 +620,31 @@ final class MultiEcuScan {
                 respondedOnCan = true;
                 if (sessReply.startsWith("5003")) {
                     openedUds = true;
-                } else if (sessReply.startsWith("7F10") && !IsoTp.isPending(sessReply)) {
+                } else if (IsoTp.isPending(sessReply) || sessReply.startsWith("50")) {
+                    sessionAmbiguous = true;
+                    ambiguousReply = sessReply;
+                } else if (sessReply.startsWith("7F10")) {
                     String kwp = queryIsoTp(link, rxId, "1092");
                     if (kwp != null) {
                         respondedOnCan = true;
-                        if (kwp.startsWith("5092")) openedKwp = true;
+                        if (kwp.startsWith("5092")) {
+                            openedKwp = true;
+                        } else if (IsoTp.isPending(kwp) || kwp.startsWith("50")) {
+                            sessionAmbiguous = true;
+                            ambiguousReply = kwp;
+                        }
                     }
                 }
             } else {
                 String kwp = queryIsoTp(link, rxId, "1092");
                 if (kwp != null) {
                     respondedOnCan = true;
-                    if (kwp.startsWith("5092")) openedKwp = true;
+                    if (kwp.startsWith("5092")) {
+                        openedKwp = true;
+                    } else if (IsoTp.isPending(kwp) || kwp.startsWith("50")) {
+                        sessionAmbiguous = true;
+                        ambiguousReply = kwp;
+                    }
                 }
             }
         } else {
@@ -638,14 +653,32 @@ final class MultiEcuScan {
                 respondedOnCan = true;
                 if (sessReply.startsWith("5092")) {
                     openedKwp = true;
-                } else if (sessReply.startsWith("7F10") && !IsoTp.isPending(sessReply)) {
+                } else if (IsoTp.isPending(sessReply) || sessReply.startsWith("50")) {
+                    sessionAmbiguous = true;
+                    ambiguousReply = sessReply;
+                } else if (sessReply.startsWith("7F10")) {
                     String uds = queryIsoTp(link, rxId, "1003");
                     if (uds != null) {
                         respondedOnCan = true;
-                        if (uds.startsWith("5003")) openedUds = true;
+                        if (uds.startsWith("5003")) {
+                            openedUds = true;
+                        } else if (IsoTp.isPending(uds) || uds.startsWith("50")) {
+                            sessionAmbiguous = true;
+                            ambiguousReply = uds;
+                        }
                     }
                 }
             }
+        }
+
+        if (sessionAmbiguous) {
+            String detail = IsoTp.isPending(ambiguousReply)
+                    ? "unresolved ResponsePending (" + ambiguousReply + ")"
+                    : "unexpected session reply (" + ambiguousReply + ")";
+            String msg = label + " returned an unconfirmed session state: " + detail
+                    + ". Aborted before sending ClearDTC — trouble codes were NOT cleared.";
+            display.update(msg);
+            return new ClearResult(false, false, msg, msg, Collections.emptyList());
         }
 
         if (!openedKwp && !openedUds && !respondedOnCan) {

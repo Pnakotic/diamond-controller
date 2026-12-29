@@ -7,6 +7,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Pure-JVM process-scoped holder for stopped diagnostic view models (live CSV log + peaks,
@@ -29,6 +32,10 @@ final class RetainedDiagnostics {
     static final String PENDING_ZIP_FILE = "pending_vault_backup.zip";
     static final String PENDING_TRIP_BUNDLE_ZIP_FILE = "pending_trip_bundle.zip";
     private static final String CACHE_MAGIC = "DC_CACHE_V1:";
+    // #244: Process-scoped monotonic sequence so staged ZIP filenames never collide across Activity recreation.
+    private static final AtomicLong ZIP_OP_SEQ = new AtomicLong();
+    // #245: Track actively streaming staged ZIP filenames so stale-cache cleanup never deletes an in-flight stream.
+    private static final Set<String> ACTIVE_STREAMING_ZIPS = new HashSet<>();
 
     static final class Snapshot {
         final long token;
@@ -88,15 +95,51 @@ final class RetainedDiagnostics {
         }
     }
 
+    enum AsyncExportKind {
+        HTML,
+        BUNDLE_ZIP
+    }
+
+    /** Retained async HTML / Bundle ZIP export surviving rotation/backgrounding (#249, #259). */
+    static final class PendingTripExport {
+        final long exportId;
+        final AsyncExportKind kind;
+        final String tripId;
+        final String fileName;
+        final byte[] payloadBytes;
+        final File stagedFile;
+        final String readyStatus;
+        final boolean inProgress;
+        final boolean ready;
+        final boolean cancelled;
+
+        PendingTripExport(long exportId, AsyncExportKind kind, String tripId, String fileName,
+                          byte[] payloadBytes, File stagedFile, String readyStatus,
+                          boolean inProgress, boolean ready, boolean cancelled) {
+            this.exportId = exportId;
+            this.kind = kind;
+            this.tripId = tripId == null ? "" : tripId;
+            this.fileName = fileName == null ? "" : fileName;
+            this.payloadBytes = payloadBytes;
+            this.stagedFile = stagedFile;
+            this.readyStatus = readyStatus == null ? "" : readyStatus;
+            this.inProgress = inProgress;
+            this.ready = ready;
+            this.cancelled = cancelled;
+        }
+    }
+
     private static final RetainedDiagnostics SHARED = new RetainedDiagnostics();
 
     static RetainedDiagnostics shared() { return SHARED; }
 
     private long nextToken = 1L;
     private long nextPdfExportId = 1L;
+    private long nextTripExportId = 1L;
     private Snapshot current;
     private TripRecorder.TripSummary unsavedTripRecovery;
     private PendingPdfExport pendingPdfExport;
+    private PendingTripExport pendingTripExport;
 
     synchronized void setUnsavedTripRecovery(TripRecorder.TripSummary summary) {
         this.unsavedTripRecovery = (summary != null && summary.totalSamples > 0) ? summary : null;
@@ -114,8 +157,9 @@ final class RetainedDiagnostics {
         unsavedTripRecovery = null;
     }
 
-    /** Begins tracking an async trip PDF export independently of UI scan tokens (#147). */
+    /** Begins tracking an async trip PDF export independently of UI scan tokens (#147, #259). */
     synchronized long beginPendingPdfExport(String tripId, String fileName) {
+        cancelPendingTripExportLocked(0L);
         long id = nextPdfExportId++;
         pendingPdfExport = new PendingPdfExport(id, tripId, fileName, null, true, false, false);
         return id;
@@ -156,6 +200,103 @@ final class RetainedDiagnostics {
         if (exportId <= 0L || pendingPdfExport.exportId == exportId) {
             pendingPdfExport = null;
         }
+    }
+
+    /** Begins tracking an async HTML or Bundle ZIP trip export across rotation/backgrounding (#249, #259). */
+    synchronized long beginPendingTripExport(AsyncExportKind kind, String tripId, String fileName, File stagedFile) {
+        pendingPdfExport = null;
+        cancelPendingTripExportLocked(0L);
+        long id = nextTripExportId++;
+        pendingTripExport = new PendingTripExport(id, kind, tripId, fileName, null, stagedFile, "", true, false, false);
+        return id;
+    }
+
+    synchronized boolean completePendingTripHtml(long exportId, byte[] htmlBytes, String readyStatus) {
+        if (pendingTripExport == null || pendingTripExport.exportId != exportId
+                || pendingTripExport.kind != AsyncExportKind.HTML || pendingTripExport.cancelled) {
+            return false;
+        }
+        if (htmlBytes == null || htmlBytes.length == 0) {
+            pendingTripExport = null;
+            return false;
+        }
+        pendingTripExport = new PendingTripExport(
+                exportId, AsyncExportKind.HTML, pendingTripExport.tripId, pendingTripExport.fileName,
+                htmlBytes, null, readyStatus, false, true, false);
+        return true;
+    }
+
+    synchronized boolean completePendingTripBundle(long exportId, File stagedFile, String readyStatus) {
+        if (pendingTripExport == null || pendingTripExport.exportId != exportId
+                || pendingTripExport.kind != AsyncExportKind.BUNDLE_ZIP || pendingTripExport.cancelled) {
+            return false;
+        }
+        if (stagedFile == null || !stagedFile.isFile() || stagedFile.length() == 0L) {
+            pendingTripExport = null;
+            return false;
+        }
+        pendingTripExport = new PendingTripExport(
+                exportId, AsyncExportKind.BUNDLE_ZIP, pendingTripExport.tripId, pendingTripExport.fileName,
+                null, stagedFile, readyStatus, false, true, false);
+        return true;
+    }
+
+    synchronized PendingTripExport consumeReadyPendingTripExport() {
+        if (pendingTripExport == null || !pendingTripExport.ready || pendingTripExport.cancelled) {
+            return null;
+        }
+        if (pendingTripExport.kind == AsyncExportKind.HTML
+                && (pendingTripExport.payloadBytes == null || pendingTripExport.payloadBytes.length == 0)) {
+            pendingTripExport = null;
+            return null;
+        }
+        if (pendingTripExport.kind == AsyncExportKind.BUNDLE_ZIP
+                && (pendingTripExport.stagedFile == null || !pendingTripExport.stagedFile.isFile())) {
+            pendingTripExport = null;
+            return null;
+        }
+        PendingTripExport ready = pendingTripExport;
+        pendingTripExport = null;
+        return ready;
+    }
+
+    synchronized PendingTripExport peekPendingTripExport() {
+        return pendingTripExport;
+    }
+
+    synchronized boolean hasActiveAsyncTripExport() {
+        return (pendingPdfExport != null && !pendingPdfExport.cancelled)
+                || (pendingTripExport != null && !pendingTripExport.cancelled);
+    }
+
+    synchronized String activePendingTripExportFileName() {
+        if (pendingTripExport != null && !pendingTripExport.cancelled && pendingTripExport.stagedFile != null) {
+            return pendingTripExport.stagedFile.getName();
+        }
+        return null;
+    }
+
+    synchronized void cancelPendingTripExport(long exportId) {
+        cancelPendingTripExportLocked(exportId);
+    }
+
+    private void cancelPendingTripExportLocked(long exportId) {
+        if (pendingTripExport == null) return;
+        if (exportId <= 0L || pendingTripExport.exportId == exportId) {
+            File toDelete = (pendingTripExport.ready && pendingTripExport.stagedFile != null
+                    && !isActiveStreamingZip(pendingTripExport.stagedFile))
+                    ? pendingTripExport.stagedFile : null;
+            pendingTripExport = null;
+            if (toDelete != null) {
+                deleteFileQuietly(toDelete);
+            }
+        }
+    }
+
+    /** Cancels all pending async trip exports (PDF, HTML, Bundle ZIP) (#249, #259). */
+    synchronized void cancelAllPendingTripExports() {
+        pendingPdfExport = null;
+        cancelPendingTripExportLocked(0L);
     }
 
     synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
@@ -343,6 +484,13 @@ final class RetainedDiagnostics {
         clearCacheFile(cacheDir, PENDING_ZIP_FILE);
     }
 
+    /** Allocates a globally unique per-operation staged vault backup ZIP file across Activity recreations (#181, #244). */
+    static File createPendingZipFile(File cacheDir) {
+        if (cacheDir == null) return null;
+        return new File(cacheDir, "pending_vault_backup_" + System.currentTimeMillis()
+                + "_" + ZIP_OP_SEQ.incrementAndGet() + ".zip");
+    }
+
     /** Allocates a unique per-operation staged vault backup ZIP file so overlapping exports never clobber (#181). */
     static File createPendingZipFile(File cacheDir, long opToken) {
         if (cacheDir == null) return null;
@@ -361,10 +509,40 @@ final class RetainedDiagnostics {
         clearCacheFile(cacheDir, PENDING_TRIP_BUNDLE_ZIP_FILE);
     }
 
+    /** Allocates a globally unique per-operation staged trip bundle ZIP file across Activity recreations (#181, #244). */
+    static File createPendingTripBundleZipFile(File cacheDir) {
+        if (cacheDir == null) return null;
+        return new File(cacheDir, "pending_trip_bundle_" + System.currentTimeMillis()
+                + "_" + ZIP_OP_SEQ.incrementAndGet() + ".zip");
+    }
+
     /** Allocates a unique per-operation staged trip bundle ZIP file so overlapping exports never clobber (#181). */
     static File createPendingTripBundleZipFile(File cacheDir, long opToken) {
         if (cacheDir == null) return null;
         return new File(cacheDir, "pending_trip_bundle_" + opToken + ".zip");
+    }
+
+    /** Registers a staged ZIP currently streaming to SAF so stale-cache cleanup never deletes it (#245). */
+    static void retainActiveStreamingZip(File f) {
+        if (f == null) return;
+        synchronized (ACTIVE_STREAMING_ZIPS) {
+            ACTIVE_STREAMING_ZIPS.add(f.getName());
+        }
+    }
+
+    /** Unregisters a staged ZIP after streaming finishes (before deleting the file) (#245). */
+    static void releaseActiveStreamingZip(File f) {
+        if (f == null) return;
+        synchronized (ACTIVE_STREAMING_ZIPS) {
+            ACTIVE_STREAMING_ZIPS.remove(f.getName());
+        }
+    }
+
+    static boolean isActiveStreamingZip(File f) {
+        if (f == null) return false;
+        synchronized (ACTIVE_STREAMING_ZIPS) {
+            return ACTIVE_STREAMING_ZIPS.contains(f.getName());
+        }
     }
 
     static void deleteFileQuietly(File f) {
@@ -373,13 +551,21 @@ final class RetainedDiagnostics {
         }
     }
 
-    /** Deletes orphaned staged ZIP files in cacheDir while preserving any actively owned files (#181). */
+    /** Deletes orphaned staged ZIP files in cacheDir while preserving actively owned or streaming files (#181, #245). */
     static void cleanupStalePendingZips(File cacheDir, File keepVault, File keepBundle) {
         if (cacheDir == null || !cacheDir.isDirectory()) return;
         File[] files = cacheDir.listFiles();
         if (files == null) return;
         String keepV = keepVault != null ? keepVault.getName() : null;
         String keepB = keepBundle != null ? keepBundle.getName() : null;
+        Set<String> protectedNames;
+        synchronized (ACTIVE_STREAMING_ZIPS) {
+            protectedNames = new HashSet<>(ACTIVE_STREAMING_ZIPS);
+        }
+        String retainedBundle = SHARED.activePendingTripExportFileName();
+        if (retainedBundle != null) {
+            protectedNames.add(retainedBundle);
+        }
         for (File f : files) {
             if (f == null || !f.isFile()) continue;
             String n = f.getName();
@@ -387,7 +573,7 @@ final class RetainedDiagnostics {
             boolean isStaged = n.equals(PENDING_ZIP_FILE) || n.equals(PENDING_TRIP_BUNDLE_ZIP_FILE)
                     || n.startsWith("pending_vault_backup_") || n.startsWith("pending_trip_bundle_");
             if (!isStaged) continue;
-            if (n.equals(keepV) || n.equals(keepB)) continue;
+            if (n.equals(keepV) || n.equals(keepB) || protectedNames.contains(n)) continue;
             deleteFileQuietly(f);
         }
     }

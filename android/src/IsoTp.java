@@ -33,7 +33,11 @@ final class IsoTp {
             if (!frame.matches(header + "[0-9A-F]+")) throw new IllegalArgumentException();
             if (!frame.startsWith(source)) continue;
             String hex = frame.substring(3);
-            if (hex.length() == 17 && hex.startsWith("8")) hex = hex.substring(1);
+            if (hex.length() >= 3 && hex.length() % 2 == 1
+                    && hex.charAt(0) >= '1' && hex.charAt(0) <= '8'
+                    && hex.length() == 1 + (hex.charAt(0) - '0') * 2) {
+                hex = hex.substring(1);
+            }
             if (hex.length() < 4 || hex.length() > 16 || hex.length() % 2 != 0)
                 throw new IllegalArgumentException();
             int pci = Integer.parseInt(hex.substring(0, 2), 16);
@@ -116,14 +120,68 @@ final class IsoTp {
         return false;
     }
 
+    private static String[] cleanLineTokens(String line, String reqClean) {
+        String cleaned = line.replace(">", "")
+                .replace("SEARCHING...", "")
+                .replace("SEARCHING", "")
+                .trim();
+        if (cleaned.isEmpty()) return new String[0];
+        String[] tokens = cleaned.split("\\s+");
+        if (!reqClean.isEmpty() && tokens.length >= 2) {
+            StringBuilder acc = new StringBuilder();
+            int k = 0;
+            while (k < tokens.length && acc.length() < reqClean.length()) {
+                acc.append(tokens[k]);
+                k++;
+            }
+            if (acc.toString().equals(reqClean) && k < tokens.length) {
+                return Arrays.copyOfRange(tokens, k, tokens.length);
+            }
+        }
+        return tokens;
+    }
+
+    private static boolean isSpacedOtherCanHeader(String line, String srcClean, String reqClean) {
+        if (srcClean.length() != 3) return false;
+        String[] tokens = cleanLineTokens(line, reqClean);
+        if (tokens.length < 2) return false;
+        String first = tokens[0];
+        if (first.length() != 3 || first.equals(srcClean) || !first.matches("[0-7][0-9A-F]{2}")) {
+            return false;
+        }
+        int rem = tokens.length - 1;
+        String second = tokens[1];
+        if (second.length() == 1 && second.charAt(0) >= '1' && second.charAt(0) <= '8') {
+            int dlc = second.charAt(0) - '0';
+            if (rem - 1 != dlc) return false;
+            for (int i = 2; i < tokens.length; i++) {
+                if (!tokens[i].matches("[0-9A-F]{2}")) return false;
+            }
+            return true;
+        }
+        if (rem >= 1 && rem <= 8) {
+            for (int i = 1; i < tokens.length; i++) {
+                if (!tokens[i].matches("[0-9A-F]{2}")) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isSpacedHeaderlessBytes(String line, String reqClean) {
+        String[] tokens = cleanLineTokens(line, reqClean);
+        if (tokens.length < 2) return false;
+        for (String tok : tokens) {
+            if (!tok.matches("[0-9A-F]{2}")) return false;
+        }
+        return true;
+    }
+
     private static boolean isOtherCanHeader(String s, String srcClean) {
         if (srcClean.length() != 3 || s.startsWith(srcClean)) return false;
         if (!s.matches("[0-7][0-9A-F]{2}[0-9A-F]+")) return false;
         if (s.length() % 2 == 1 && s.length() >= 7 && s.length() <= 19) return true;
-        if (s.length() >= 6 && s.length() <= 20) {
-            char dlc = s.charAt(3);
-            if (dlc >= '1' && dlc <= '8' && s.length() == 4 + (dlc - '0') * 2) return true;
-        }
+        if (s.length() == 20 && s.charAt(3) == '8') return true;
         return s.matches("7E[89A-F][0-9A-F]{4,}");
     }
 
@@ -166,7 +224,7 @@ final class IsoTp {
 
     /**
      * Parses a raw single-frame CAN reply returned under ATCAF0 (with or without the 3-char CAN header).
-     * Skips echoed requests, TesterPresent (3E/7E) frames, mismatched CAN headers (#40, #216),
+     * Skips echoed requests, TesterPresent (3E/7E) frames, mismatched CAN headers (#40, #216, #235),
      * and ResponsePending (7F xx 78) frames when a final reply follows.
      * Returns null if no frame is present, or "7Fxx78" if only ResponsePending was seen.
      */
@@ -202,7 +260,8 @@ final class IsoTp {
                             && s.length() == 1 + (s.charAt(0) - '0') * 2) {
                         s = s.substring(1);
                     }
-                } else if (isOtherCanHeader(s, srcClean)) {
+                } else if (isSpacedOtherCanHeader(line, srcClean, reqClean)
+                        || (!isSpacedHeaderlessBytes(line, reqClean) && isOtherCanHeader(s, srcClean))) {
                     continue;
                 }
             }
