@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Pure-JVM OpenStreetMap tile cache & HTTP fetch coordinator (#144, #145, #146, #148).
@@ -38,14 +39,14 @@ import java.util.concurrent.TimeUnit;
  * Design guarantees:
  *  - Strictly opt-in: disabling road maps cancels queued worker tasks and rechecks the active
  *    preference immediately before opening any HTTP connection in both async view fetches and
- *    synchronous PDF export loops (#144).
+ *    synchronous PDF export loops (#144, #243).
  *  - Multi-listener per-tile fan-out with owner-scoped detach cleanup and completion callbacks on
  *    both success and failure (#145).
  *  - Shared IN_FLIGHT deduplication and FAILED_AT retry backoff across async view fetches and
  *    synchronous PDF exports, plus an overall export deadline clamping per-tile timeouts (#146).
  *  - HTTP freshness metadata (Cache-Control / Expires) and conditional validators (ETag /
  *    Last-Modified) stored in sidecar .meta files separately from access history, with 7-day
- *    fallback retention, 304 Not Modified revalidation, and expired-first bounded disk pruning (#148).
+ *    fallback retention, 304 Not Modified revalidation, and expired-first bounded disk pruning (#148, #242).
  */
 final class TileCacheCore {
     static final String USER_AGENT =
@@ -61,6 +62,7 @@ final class TileCacheCore {
     static final int READ_TIMEOUT_MS = 6000;
     static final int MAX_TILE_BYTES = 512 * 1024;
     static final int MIN_TILE_BYTES = 16;
+    private static final AtomicLong TMP_SEQ = new AtomicLong();
 
     interface Clock {
         long nowMs();
@@ -208,6 +210,26 @@ final class TileCacheCore {
                 && bytes[6] == 0x1A && bytes[7] == 0x0A;
     }
 
+    /** Joins all response header lines matching targetName case-insensitively with ", " (#253). */
+    static String joinHeaderValues(Map<String, List<String>> headerFields, String targetName) {
+        if (headerFields == null || targetName == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, List<String>> e : headerFields.entrySet()) {
+            String k = e.getKey();
+            if (k == null || !k.equalsIgnoreCase(targetName)) continue;
+            List<String> vals = e.getValue();
+            if (vals == null) continue;
+            for (String v : vals) {
+                if (v == null) continue;
+                String t = v.trim();
+                if (t.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(t);
+            }
+        }
+        return sb.toString();
+    }
+
     static final TileFetcher DEFAULT_FETCHER = new TileFetcher() {
         @Override
         public FetchResponse fetch(int z, int x, int y, String etag, String lastModified,
@@ -219,7 +241,9 @@ final class TileCacheCore {
                 conn.setConnectTimeout(Math.max(100, connectTimeoutMs));
                 conn.setReadTimeout(Math.max(100, readTimeoutMs));
                 conn.setRequestProperty("User-Agent", USER_AGENT);
-                conn.setRequestProperty("Accept", "image/png,image/*;q=0.8");
+                // #260: Request PNG explicitly and ask proxies not to transcode to WebP/JPEG.
+                conn.setRequestProperty("Accept", "image/png");
+                conn.setRequestProperty("Cache-Control", "no-transform");
                 if (etag != null && !etag.isEmpty()) {
                     conn.setRequestProperty("If-None-Match", etag);
                 }
@@ -227,7 +251,11 @@ final class TileCacheCore {
                     conn.setRequestProperty("If-Modified-Since", lastModified);
                 }
                 int code = conn.getResponseCode();
-                String cc = conn.getHeaderField("Cache-Control");
+                // #253: Collect all Cache-Control header lines so earlier no-store/no-cache directives are preserved.
+                String cc = joinHeaderValues(conn.getHeaderFields(), "Cache-Control");
+                if (cc.isEmpty()) {
+                    cc = conn.getHeaderField("Cache-Control");
+                }
                 String exp = conn.getHeaderField("Expires");
                 String respEtag = conn.getHeaderField("ETag");
                 String respLm = conn.getHeaderField("Last-Modified");
@@ -277,6 +305,8 @@ final class TileCacheCore {
     static TileCacheCore shared() { return SHARED; }
 
     private final Object lock = new Object();
+    // #242: Dedicated disk lock (always acquired outside `lock`, never during HTTP I/O).
+    private final Object diskLock = new Object();
     private final TileFetcher fetcher;
     private final Clock clock;
     private final ExecutorService executor;
@@ -391,16 +421,18 @@ final class TileCacheCore {
      */
     void invalidateCorruptDiskTile(File cacheDir, String key) {
         if (key == null) return;
-        if (cacheDir != null) {
-            File tileDir = new File(cacheDir, TILE_DIR_NAME);
-            File pngFile = new File(tileDir, key + ".png");
-            File metaFile = new File(tileDir, key + ".meta");
-            if (pngFile.exists()) pngFile.delete();
-            if (metaFile.exists()) metaFile.delete();
-        }
-        synchronized (lock) {
-            accessHistoryMono.remove(key);
-            failedAtMono.put(key, Long.valueOf(clock.monoMs()));
+        synchronized (diskLock) {
+            if (cacheDir != null) {
+                File tileDir = new File(cacheDir, TILE_DIR_NAME);
+                File pngFile = new File(tileDir, key + ".png");
+                File metaFile = new File(tileDir, key + ".meta");
+                if (pngFile.exists()) pngFile.delete();
+                if (metaFile.exists()) metaFile.delete();
+            }
+            synchronized (lock) {
+                accessHistoryMono.remove(key);
+                failedAtMono.put(key, Long.valueOf(clock.monoMs()));
+            }
         }
     }
 
@@ -575,7 +607,11 @@ final class TileCacheCore {
                     readMs = (int) Math.min(READ_TIMEOUT_MS, Math.max(100L, rem));
                 }
                 result = loadOrFetchInternal(cacheDir, key, z, x, y, true, gen, connectMs, readMs);
-                if (result == null && deadlineClamped && deadlineMonoMs > 0L && clock.monoMs() >= deadlineMonoMs) {
+                if (!roadMapEnabled || ownedEntry.cancelled || gen != currentGeneration()) {
+                    // #243: Opt-out happened while fetch was in flight — discard result without poisoning backoff.
+                    skipBackoff = true;
+                    result = null;
+                } else if (result == null && deadlineClamped && deadlineMonoMs > 0L && clock.monoMs() >= deadlineMonoMs) {
                     // #202: Deadline-clamped timeout should not poison shared 30s failure backoff.
                     skipBackoff = true;
                 }
@@ -633,6 +669,9 @@ final class TileCacheCore {
         try {
             FetchResponse resp = fetcher.fetch(z, x, y, reqEtag, reqLm, connectTimeoutMs, readTimeoutMs);
             if (resp == null) return null;
+            // #243: Recheck opt-out after network fetch before touching disk or returning tile data.
+            if (!roadMapEnabled || expectedGen != currentGeneration()) return null;
+
             long respNow = clock.nowMs();
             File tileDir = new File(cacheDir, TILE_DIR_NAME);
             File pngFile = new File(tileDir, key + ".png");
@@ -644,14 +683,25 @@ final class TileCacheCore {
                 String newEtag = !resp.etag.isEmpty() ? resp.etag : cached.etag;
                 String newLm = !resp.lastModified.isEmpty() ? resp.lastModified : cached.lastModified;
                 TileMeta refreshedMeta = new TileMeta(respNow, newExpires, newEtag, newLm);
-                if (!noStore) {
-                    if (!pngFile.isFile()) {
-                        // #225: Concurrent prune evicted expired .png during 304 revalidation — rewrite both atomically.
-                        writeTileAndMetaAtomic(tileDir, pngFile, metaFile, cached.bytes, refreshedMeta);
+                synchronized (diskLock) {
+                    if (!roadMapEnabled || expectedGen != currentGeneration()) return null;
+                    if (noStore) {
+                        // #260: Honor Cache-Control: no-store on 304 by evicting existing disk files & access history.
+                        if (pngFile.exists()) pngFile.delete();
+                        if (metaFile.exists()) metaFile.delete();
+                        removeAccess(key);
                     } else {
-                        writeMetaAtomic(tileDir, metaFile, refreshedMeta);
+                        boolean persisted;
+                        if (!pngFile.isFile()) {
+                            // #225: Concurrent prune evicted expired .png during 304 revalidation — rewrite both atomically.
+                            persisted = writeTileAndMetaAtomic(tileDir, pngFile, metaFile, cached.bytes, refreshedMeta);
+                        } else {
+                            persisted = writeMetaAtomic(tileDir, metaFile, refreshedMeta);
+                        }
+                        if (persisted) {
+                            recordAccess(key);
+                        }
                     }
-                    recordAccess(key);
                 }
                 return new TileData(cached.bytes, respNow, newExpires, newEtag, newLm);
             }
@@ -660,14 +710,19 @@ final class TileCacheCore {
                     && isValidPng(resp.body)) {
                 long expiresAt = computeExpiresAtMs(respNow, resp.cacheControl, resp.expiresHeader, fallbackTtlMs);
                 TileMeta meta = new TileMeta(respNow, expiresAt, resp.etag, resp.lastModified);
-                if (noStore) {
-                    // #203: Never persist Cache-Control: no-store tiles to disk.
-                    if (pngFile.exists()) pngFile.delete();
-                    if (metaFile.exists()) metaFile.delete();
-                } else {
-                    writeTileAndMetaAtomic(tileDir, pngFile, metaFile, resp.body, meta);
-                    recordAccess(key);
-                    pruneDiskCacheIfNeeded(tileDir);
+                synchronized (diskLock) {
+                    if (!roadMapEnabled || expectedGen != currentGeneration()) return null;
+                    if (noStore) {
+                        // #203, #260: Never persist Cache-Control: no-store tiles and evict any prior copy + access history.
+                        if (pngFile.exists()) pngFile.delete();
+                        if (metaFile.exists()) metaFile.delete();
+                        removeAccess(key);
+                    } else {
+                        if (writeTileAndMetaAtomic(tileDir, pngFile, metaFile, resp.body, meta)) {
+                            recordAccess(key);
+                            pruneDiskCacheLocked(tileDir);
+                        }
+                    }
                 }
                 return new TileData(resp.body, respNow, expiresAt, meta.etag, meta.lastModified);
             }
@@ -683,6 +738,12 @@ final class TileCacheCore {
         }
     }
 
+    private void removeAccess(String key) {
+        synchronized (lock) {
+            accessHistoryMono.remove(key);
+        }
+    }
+
     private Long sessionAccessMonoFor(String key) {
         synchronized (lock) {
             return accessHistoryMono.get(key);
@@ -691,26 +752,28 @@ final class TileCacheCore {
 
     TileData readDiskTile(File cacheDir, String key) {
         if (cacheDir == null || key == null) return null;
-        File tileDir = new File(cacheDir, TILE_DIR_NAME);
-        File pngFile = new File(tileDir, key + ".png");
-        File metaFile = new File(tileDir, key + ".meta");
-        if (!pngFile.isFile() || pngFile.length() < MIN_TILE_BYTES || pngFile.length() > MAX_TILE_BYTES) {
-            return null;
+        synchronized (diskLock) {
+            File tileDir = new File(cacheDir, TILE_DIR_NAME);
+            File pngFile = new File(tileDir, key + ".png");
+            File metaFile = new File(tileDir, key + ".meta");
+            if (!pngFile.isFile() || pngFile.length() < MIN_TILE_BYTES || pngFile.length() > MAX_TILE_BYTES) {
+                return null;
+            }
+            byte[] bytes = readAllBytes(pngFile, MAX_TILE_BYTES);
+            if (bytes == null || bytes.length < MIN_TILE_BYTES || !isValidPng(bytes)) {
+                pngFile.delete();
+                if (metaFile.exists()) metaFile.delete(); // #225: remove paired meta alongside corrupt png
+                return null;
+            }
+            TileMeta meta = readMeta(metaFile);
+            if (meta == null) {
+                long stored = pngFile.lastModified();
+                if (stored <= 0L) stored = clock.nowMs();
+                meta = new TileMeta(stored, stored + fallbackTtlMs, "", "");
+            }
+            // Explicitly do NOT touch pngFile.setLastModified() here so reads preserve HTTP expiry (#148).
+            return new TileData(bytes, meta.storedAtMs, meta.expiresAtMs, meta.etag, meta.lastModified);
         }
-        byte[] bytes = readAllBytes(pngFile, MAX_TILE_BYTES);
-        if (bytes == null || bytes.length < MIN_TILE_BYTES || !isValidPng(bytes)) {
-            pngFile.delete();
-            if (metaFile.exists()) metaFile.delete(); // #225: remove paired meta alongside corrupt png
-            return null;
-        }
-        TileMeta meta = readMeta(metaFile);
-        if (meta == null) {
-            long stored = pngFile.lastModified();
-            if (stored <= 0L) stored = clock.nowMs();
-            meta = new TileMeta(stored, stored + fallbackTtlMs, "", "");
-        }
-        // Explicitly do NOT touch pngFile.setLastModified() here so reads preserve HTTP expiry (#148).
-        return new TileData(bytes, meta.storedAtMs, meta.expiresAtMs, meta.etag, meta.lastModified);
     }
 
     static boolean hasNoStoreDirective(String cacheControl) {
@@ -755,14 +818,18 @@ final class TileCacheCore {
             }
         }
         if (expiresHeader != null && !expiresHeader.trim().isEmpty()) {
-            long parsed = parseHttpDateMs(expiresHeader.trim());
-            if (parsed >= 0L) return parsed;
+            Long parsed = parseHttpDateMs(expiresHeader.trim());
+            // #252: Per RFC 9111 §5.3, invalid Expires ("0", "-1", malformed) or pre-1970 dates are already expired.
+            if (parsed == null || parsed.longValue() <= 0L) {
+                return nowMs;
+            }
+            return parsed.longValue();
         }
         return nowMs + fallbackTtlMs;
     }
 
-    static long parseHttpDateMs(String header) {
-        if (header == null || header.isEmpty()) return -1L;
+    static Long parseHttpDateMs(String header) {
+        if (header == null || header.isEmpty()) return null;
         String[] patterns = {
                 "EEE, dd MMM yyyy HH:mm:ss zzz",
                 "EEEE, dd-MMM-yy HH:mm:ss zzz",
@@ -774,10 +841,10 @@ final class TileCacheCore {
             fmt.setLenient(false);
             try {
                 Date d = fmt.parse(header);
-                if (d != null) return d.getTime();
+                if (d != null) return Long.valueOf(d.getTime());
             } catch (ParseException ignored) {}
         }
-        return -1L;
+        return null;
     }
 
     private static byte[] readAllBytes(File f, int maxBytes) {
@@ -824,10 +891,15 @@ final class TileCacheCore {
     private static boolean writeTileAndMetaAtomic(File tileDir, File pngFile, File metaFile,
                                                   byte[] png, TileMeta meta) {
         try {
-            if (!tileDir.exists() && !tileDir.mkdirs()) return false;
+            if (!tileDir.isDirectory() && !tileDir.mkdirs() && !tileDir.isDirectory()) return false;
             // #225: Do not overwrite .meta if writing .png failed.
             if (!writeBytesAtomic(tileDir, pngFile, png)) return false;
-            return writeMetaAtomic(tileDir, metaFile, meta);
+            if (!writeMetaAtomic(tileDir, metaFile, meta)) {
+                // #254: Remove stale .meta if .png was replaced but writing the new .meta failed.
+                if (metaFile.exists()) metaFile.delete();
+                return false;
+            }
+            return true;
         } catch (RuntimeException ignored) {
             return false;
         }
@@ -846,8 +918,10 @@ final class TileCacheCore {
         File tmp = null;
         boolean renamed = false;
         try {
-            if (!dir.exists() && !dir.mkdirs()) return false;
-            tmp = new File(dir, "." + dest.getName() + "." + System.nanoTime() + ".tmp");
+            // #254: Tolerate concurrent mkdirs() by rechecking dir.isDirectory().
+            if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) return false;
+            tmp = new File(dir, "." + dest.getName() + "." + System.nanoTime()
+                    + "-" + TMP_SEQ.incrementAndGet() + ".tmp");
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(bytes);
                 fos.flush();
@@ -888,11 +962,17 @@ final class TileCacheCore {
     }
 
     /**
-     * Enforces bounded tile count and byte budget on disk (#148, #192, #225).
+     * Enforces bounded tile count and byte budget on disk (#148, #192, #225, #242).
      * Sweeps orphaned .meta and stale .tmp files, evicts expired tiles first, then partitions fresh
      * tiles so unseen prior-session tiles are always evicted before tiles accessed in this session.
      */
     void pruneDiskCacheIfNeeded(File tileDir) {
+        synchronized (diskLock) {
+            pruneDiskCacheLocked(tileDir);
+        }
+    }
+
+    private void pruneDiskCacheLocked(File tileDir) {
         if (tileDir == null || !tileDir.isDirectory()) return;
         File[] all = tileDir.listFiles();
         if (all == null) return;
@@ -963,9 +1043,7 @@ final class TileCacheCore {
             if (count <= maxDiskTiles && totalBytes <= maxDiskBytes) break;
             c.png.delete();
             if (c.meta.exists()) c.meta.delete();
-            synchronized (lock) {
-                accessHistoryMono.remove(c.key);
-            }
+            removeAccess(c.key);
             count--;
             totalBytes -= c.bytes;
         }

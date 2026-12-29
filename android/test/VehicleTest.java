@@ -3562,7 +3562,8 @@ public final class VehicleTest {
         runV150AuditTests(t0);
         runV151TripBundleTests(t0);
         runV151AuditTests(t0);
-        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), v1.4.1 calibrations, map & audit (#125-#150), v1.5.0 features + audit (#151-#171), v1.5.1 Trip Report ZIP bundle, and v1.5.1 full audit (#173-#233) checks passed");
+        runV151PostMergeAuditTests(t0);
+        System.out.println("All Phase 1, Phase 2, v1.1.2, v1.2.0 (#28-#69), v1.3.0 features, v1.3 audit (#71-#81), v1.3.1 reports & audit (#85-#96), v1.4.0 Trip Recorder + audit (#97-#122), v1.4.1 calibrations, map & audit (#125-#150), v1.5.0 features + audit (#151-#171), v1.5.1 Trip Report ZIP bundle, and v1.5.1 full audit (#173-#261) checks passed");
     }
 
     // ========================================================================================================
@@ -7087,6 +7088,564 @@ public final class VehicleTest {
             tsh.attach(tlNew);
             tsh.deferCompletion(tlOld, tripComp[0]);
             assert tripHanded[0] == tripComp[0] : "#198 TripSessionHost.deferCompletion must hand off to newer listener";
+        }
+    }
+
+    // ========================================================================================================
+    // 37. v1.5.1 Post-Merge Audit Regression Suite (#235-#260)
+    // ========================================================================================================
+    private static void runV151PostMergeAuditTests(long t0) throws Exception {
+        // 37a (#235, #236). IsoTp headerless Mode 21 replies preserved; short ATD1 DLC 1..7 assembled; other CAN IDs dropped
+        {
+            assert "6101AA".equals(IsoTp.assembleOrRaw("61 01 AA", "7E8", "2101")) : "#235 61 01 AA";
+            assert "61021234".equals(IsoTp.assembleOrRaw("61 02 12 34", "7E8", "2102")) : "#235 61 02 12 34";
+            assert "6103123456".equals(IsoTp.assembleOrRaw("61 03 12 34 56", "7E8", "2103")) : "#235 61 03 12 34 56";
+            assert "61081122334455667788".equals(
+                    IsoTp.assembleOrRaw("61 08 11 22 33 44 55 66 77 88", "7E8", "2108")) : "#235 61 08 8B";
+            assert "50021234".equals(IsoTp.assembleOrRaw("50 02 12 34", "504", "1002")) : "#235 50 02";
+            assert "6101AA".equals(IsoTp.assembleOrRaw("6101AA", "7E8", "2101")) : "#235 ATS0 6101AA";
+            assert IsoTp.parseRawReply("7E9 3 02 50 92", "7E8", "1092") == null : "#235 spaced ATD1 other ECU dropped";
+            assert IsoTp.parseRawReply("505 4 03 7F 21 31", "504", "2110") == null : "#235 spaced ATD1 505 dropped";
+            assert IsoTp.parseRawReply("50580250920000000000", "504", "1092") == null : "#235 ATS0 ATD1-8 505 dropped";
+
+            assert "5092".equals(IsoTp.assembleOrRaw("504 3 02 50 92", "504", "1092"))
+                    : "#236 ATD1 DLC 3 short frame must assemble";
+            assert "7F2131".equals(IsoTp.assembleOrRaw("7E8 4 03 7F 21 31", "7E8", "2110"))
+                    : "#236 ATD1 DLC 4 short frame must assemble";
+        }
+
+        // 37b (#237, #256). Etacs.writeCustom: no unframed 1081 on ATCAF0 recovery failure; honest uncertain reporting on lost confirmation + mutation
+        {
+            byte[] targetCus = EtacsCatalog.parseHex(DATA_NOT_AUTO);
+            byte[] freshCus = EtacsCatalog.parseHex(DATA);
+            final List<String> sent237 = new ArrayList<>();
+            Etacs.Exchange mock237 = cmd -> {
+                sent237.add(cmd);
+                if ("ATCAF1".equals(cmd) && sent237.contains("ATCAF0")) return "ERROR";
+                if (cmd.startsWith("AT")) return "OK";
+                if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+                if ("1A87".equals(cmd)) return framesFor("504", ID);
+                if ("1A9C".equals(cmd)) return framesFor("504", SW);
+                if ("1A90".equals(cmd)) return framesFor("504", VIN_HEX);
+                if ("21B2".equals(cmd)) return framesFor("504", "61B2" + DATA);
+                if (cmd.startsWith("10")) return "5040230000000000000";
+                if (cmd.startsWith("2")) return "504027BB20000000000";
+                return "OK";
+            };
+            Etacs et237 = new Etacs(mock237, mock237, s -> {}, NO_SLEEP, (v, p, bk, d) -> "backup.bin");
+            Etacs.WriteOutcome out237 = et237.writeCustom("8637A644", targetCus, freshCus, true);
+            assert !out237.ok && out237.uncertain : "#237 format recovery failure must be uncertain: " + out237.summary;
+            assert !sent237.contains("1081") : "#237 must NOT send raw 1081 under ATCAF0: " + sent237;
+
+            // #256: Lost/pending confirmation on 3B B2 + mutated 21 B2 read-back must set uncertain=true and not say rejected
+            final String mutatedHex = "000102100405060708090A0B0C0D0E0F101112131415161718";
+            final int[] b2Count = {0};
+            Etacs.Exchange mock256 = cmd -> {
+                if (cmd.startsWith("AT")) return "OK";
+                if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+                if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+                if ("1A87".equals(cmd)) return framesFor("504", ID);
+                if ("1A9C".equals(cmd)) return framesFor("504", SW);
+                if ("1A90".equals(cmd)) return framesFor("504", VIN_HEX);
+                if ("21B2".equals(cmd)) {
+                    b2Count[0]++;
+                    return framesFor("504", "61B2" + (b2Count[0] == 1 ? DATA : mutatedHex));
+                }
+                if ("1800FF00".equals(cmd)) return singleFrameFor("504", "5800");
+                if ("023E02".equals(cmd) || "3E02".equals(cmd)) return "504 03 7F 3B 78\rNO DATA";
+                return "NO DATA";
+            };
+            Etacs et256 = new Etacs(mock256, mock256, s -> {}, NO_SLEEP, (v, p, bk, d) -> "backup.bin");
+            Etacs.WriteOutcome out256 = et256.writeCustom("8637A644", targetCus, freshCus, true);
+            assert !out256.ok && out256.wrote && out256.uncertain
+                    && !out256.summary.contains("ETACS rejected")
+                    : "#256 mutated read-back with 7F 3B 78 must be uncertain and not 'rejected': " + out256.summary;
+        }
+
+        // 37c (#238). Etacs.writeVariant must NOT treat 7F 11 78 on 11 01 reboot as definitive reboot rejection
+        {
+            byte[] targetVar = EtacsCatalog.parseHex(VARIANT_EDITED);
+            byte[] freshVar = EtacsCatalog.parseHex(VARIANT_DATA);
+            final boolean[] rebooted = {false};
+            final int[] postSessCalls = {0};
+            Etacs.Exchange mock238 = cmd -> {
+                if (cmd.startsWith("AT")) return "OK";
+                if ("1092".equals(cmd)) {
+                    if (rebooted[0]) {
+                        postSessCalls[0]++;
+                        return postSessCalls[0] == 1 ? "NO DATA" : singleFrameFor("504", "5092");
+                    }
+                    return singleFrameFor("504", "5092");
+                }
+                if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+                if ("1A87".equals(cmd)) return framesFor("504", ID);
+                if ("1A9C".equals(cmd)) return framesFor("504", SW);
+                if ("1A90".equals(cmd)) return framesFor("504", VIN_HEX);
+                if ("21B0".equals(cmd)) {
+                    return framesFor("504", "61B0" + (rebooted[0] ? VARIANT_EDITED : VARIANT_DATA) + VARIANT_TRAILER);
+                }
+                if ("21B2".equals(cmd)) return framesFor("504", "61B2" + DATA);
+                if ("8502FF0002".equals(cmd) || "8502FF0001".equals(cmd)) return "NO DATA";
+                if ("2701".equals(cmd)) return singleFrameFor("504", "670111223344");
+                if (cmd.startsWith("2702")) return singleFrameFor("504", "670234");
+                if ("023E02".equals(cmd)) return "504 02 7B B0";
+                if ("1101".equals(cmd)) {
+                    rebooted[0] = true;
+                    return "504 03 7F 11 78\rNO DATA";
+                }
+                if ("1800FF00".equals(cmd)) return singleFrameFor("504", "5800");
+                return "NO DATA";
+            };
+            Etacs et238 = new Etacs(mock238, mock238, s -> {}, NO_SLEEP, (v, p, bk, d) -> "backup.bin");
+            Etacs.WriteOutcome out238 = et238.writeVariant("8637A644", targetVar, freshVar, true, null, null);
+            assert out238.ok && out238.rebooted && out238.verified && postSessCalls[0] >= 2
+                    : "#238 7F 11 78 on 11 01 must proceed to reboot reconnect loop: " + out238.summary;
+        }
+
+        // 37d (#247). MultiEcuScan.clearModuleDtcs aborts without sending 14 xx on unresolved 7F 10 78 or mismatched 50 xx
+        {
+            for (String badSess : new String[]{"7F1078", "5001"}) {
+                final List<String> sent247 = new ArrayList<>();
+                Etacs.Exchange ex247 = cmd -> {
+                    sent247.add(cmd);
+                    if (cmd.startsWith("AT")) return "OK";
+                    if ("1003".equals(cmd) || "1092".equals(cmd)) return singleFrameFor("7E8", badSess);
+                    return "NO DATA";
+                };
+                MultiEcuScan mes = new MultiEcuScan(ex247, ex247, s -> {});
+                MultiEcuScan.ClearResult cr = mes.clearModuleDtcs("Engine", "7E0", "7E8", true);
+                assert !cr.ok : "#247 must fail clear on " + badSess;
+                for (String c : sent247) {
+                    assert !c.startsWith("14") : "#247 must NOT send 14 xx after " + badSess + ", sent: " + sent247;
+                }
+            }
+        }
+
+        // 37e (#246). EnhancedEngineScan & EtacsLiveData live-watch finally distinguishes cooperative Stop vs real transport IOException
+        {
+            final boolean[] cancel246a = {false};
+            final int[] polls246a = {0};
+            final EnhancedEngineScan.Report[] lastEng = {null};
+            Etacs.Exchange engStopEx = cmd -> {
+                if (cmd.startsWith("AT")) return "OK";
+                if ("2101".equals(cmd)) {
+                    polls246a[0]++;
+                    if (polls246a[0] == 1) return singleFrameFor("7E8", "61011234");
+                    cancel246a[0] = true;
+                    throw new java.io.InterruptedIOException("cancelled");
+                }
+                return "NO DATA";
+            };
+            EnhancedEngineScan engStop = new EnhancedEngineScan(engStopEx, engStopEx, s -> {},
+                    () -> cancel246a[0], ms -> {}, () -> 1000L);
+            engStop.setUpdateListener(r -> lastEng[0] = r);
+            try { engStop.run(EnhancedEngineScan.ProbeScope.LIVE_WATCH, "2026-12-29", "ELM", ""); }
+            catch (java.io.InterruptedIOException expected) {}
+            assert lastEng[0] != null && !lastEng[0].liveActive && !lastEng[0].interrupted
+                    && !lastEng[0].statusNote.toLowerCase(Locale.ROOT).contains("transport error")
+                    : "#246 cooperative Stop in EnhancedEngineScan must not report transport error: "
+                    + (lastEng[0] == null ? "null" : lastEng[0].statusNote);
+
+            final int[] polls246b = {0};
+            final EnhancedEngineScan.Report[] lastEngErr = {null};
+            Etacs.Exchange engErrEx = cmd -> {
+                if (cmd.startsWith("AT")) return "OK";
+                if ("2101".equals(cmd)) {
+                    polls246b[0]++;
+                    if (polls246b[0] == 1) return singleFrameFor("7E8", "61011234");
+                    throw new IOException("BT drop");
+                }
+                return "NO DATA";
+            };
+            EnhancedEngineScan engErr = new EnhancedEngineScan(engErrEx, engErrEx, s -> {},
+                    () -> false, ms -> {}, () -> 1000L);
+            engErr.setUpdateListener(r -> lastEngErr[0] = r);
+            try { engErr.run(EnhancedEngineScan.ProbeScope.LIVE_WATCH, "2026-12-29", "ELM", ""); }
+            catch (IOException expected) {}
+            assert lastEngErr[0] != null && !lastEngErr[0].liveActive && lastEngErr[0].interrupted
+                    && lastEngErr[0].statusNote.contains("Interrupted by transport error")
+                    : "#246 transport IOException in EnhancedEngineScan must set interrupted=true";
+
+            final boolean[] cancel246c = {false};
+            final int[] etPolls = {0};
+            final EtacsLiveData.Report[] lastEtStop = {null};
+            EtacsLiveData etStop = new EtacsLiveData(cmd -> {
+                if (cmd.startsWith("AT")) return "OK";
+                if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+                if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+                if ("2105".equals(cmd)) {
+                    etPolls[0]++;
+                    if (etPolls[0] == 1) return singleFrameFor("504", "6105AABB");
+                    cancel246c[0] = true;
+                    throw new java.io.InterruptedIOException("cancelled");
+                }
+                return "NO DATA";
+            }, cmd -> "1081".equals(cmd) ? singleFrameFor("504", "5081") : "OK",
+                    s -> {}, () -> cancel246c[0], ms -> {}, () -> 1000L);
+            etStop.setUpdateListener(r -> lastEtStop[0] = r);
+            try { etStop.run(EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29", "ELM", ""); }
+            catch (java.io.InterruptedIOException expected) {}
+            assert lastEtStop[0] != null && !lastEtStop[0].liveActive && !lastEtStop[0].interrupted
+                    && !lastEtStop[0].statusNote.toLowerCase(Locale.ROOT).contains("transport error")
+                    : "#246 cooperative Stop in EtacsLiveData must not report transport error";
+
+            final int[] etPollsErr = {0};
+            final EtacsLiveData.Report[] lastEtErr = {null};
+            EtacsLiveData etErr = new EtacsLiveData(cmd -> {
+                if (cmd.startsWith("AT")) return "OK";
+                if ("1092".equals(cmd)) return singleFrameFor("504", "5092");
+                if ("1081".equals(cmd)) return singleFrameFor("504", "5081");
+                if ("2105".equals(cmd)) {
+                    etPollsErr[0]++;
+                    if (etPollsErr[0] == 1) return singleFrameFor("504", "6105AABB");
+                    throw new IOException("BT drop");
+                }
+                return "NO DATA";
+            }, cmd -> "1081".equals(cmd) ? singleFrameFor("504", "5081") : "OK",
+                    s -> {}, () -> false, ms -> {}, () -> 1000L);
+            etErr.setUpdateListener(r -> lastEtErr[0] = r);
+            try { etErr.run(EtacsLiveData.ScanMode.ETACS_LIVE_WATCH, "2026-12-29", "ELM", ""); }
+            catch (IOException expected) {}
+            assert lastEtErr[0] != null && !lastEtErr[0].liveActive && lastEtErr[0].interrupted
+                    && lastEtErr[0].statusNote.contains("Interrupted by transport error")
+                    : "#246 transport IOException in EtacsLiveData must set interrupted=true";
+        }
+
+        // 37f (#239, #240). TripRecorder 3-fix GPS teleport re-anchor under 2 Hz OBD + no movingTimeMs double-count
+        {
+            // #239: Start at 59.330, jump ~2 km north (59.348, same 10m acc), feed 20 2Hz OBD polls with 10 1Hz GPS fixes
+            TripRecorder rec239 = new TripRecorder(t0, t0, "2026-12-29 10:00:00 +0000", "1.5.1");
+            rec239.record(t0, t0, "2026-12-29 10:00:00 +0000",
+                    Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "", false)),
+                    gpsFix(t0, 59.3300, 18.0700, 20.0, 50.0, 10.0f));
+            for (int i = 1; i <= 20; i++) {
+                long pollMs = t0 + i * 500L;
+                int gpsSec = (i + 1) / 2; // 1 Hz GPS held across pairs of 2 Hz OBD polls
+                long fixMs = t0 + gpsSec * 1000L;
+                double lat = 59.3480 + gpsSec * 0.00012; // ~13 m/s north
+                rec239.record(pollMs, pollMs, "2026-12-29 10:00:01 +0000",
+                        Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "", false)),
+                        gpsFix(fixMs, lat, 18.0700, 20.0, 50.0, 10.0f));
+            }
+            TripRecorder.TripSummary sum239 = rec239.buildSummary("Done", t0 + 10_000L, t0 + 10_000L, "end");
+            assert sum239.gpsFixCount >= 8 : "#239 3-fix re-anchor deadlocked under 2Hz OBD, gpsFixCount=" + sum239.gpsFixCount;
+
+            // #240: 3 samples at 60 km/h; sample 2 has OBD speed absent on new GPS fix F1 (16.7 m ahead)
+            TripRecorder rec240 = new TripRecorder(t0, t0, "2026-12-29 10:00:00 +0000", "1.5.1");
+            TripRecorder.GpsFix f0 = gpsFix(t0, 59.330000, 18.070000, 20.0, 60.0, 5.0f);
+            TripRecorder.GpsFix f1 = gpsFix(t0 + 1000L, 59.330150, 18.070000, 20.0, 60.0, 5.0f); // ~16.68 m north
+            rec240.record(t0, t0, "2026-12-29 10:00:00 +0000",
+                    Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "", false)), f0);
+            rec240.record(t0 + 500L, t0 + 500L, "2026-12-29 10:00:00 +0000",
+                    Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "60 km/h", "", false)), f0);
+            rec240.record(t0 + 1000L, t0 + 1000L, "2026-12-29 10:00:01 +0000",
+                    Collections.<VehicleCheck.TelemetryItem>emptyList(), f1);
+            TripRecorder.TripSummary sum240 = rec240.buildSummary("Done", t0 + 1000L, t0 + 1000L, "end");
+            assert sum240.durationMs == 1000L && sum240.movingTimeMs == 1000L
+                    && sum240.movingTimeMs + sum240.idleTimeMs <= sum240.durationMs
+                    && sum240.avgMovingSpeedKmh > 55.0 && sum240.avgMovingSpeedKmh < 65.0
+                    : "#240 movingTimeMs double-counted: dur=" + sum240.durationMs
+                    + " moving=" + sum240.movingTimeMs + " avg=" + sum240.avgMovingSpeedKmh;
+        }
+
+        // 37g (#241, #255). TripVaultArchive manifest budget near 64 MiB & corrupt manifest-listed trip rejection
+        {
+            File dir255Src = java.nio.file.Files.createTempDirectory("dc-v255-src").toFile();
+            File dir255Dst = java.nio.file.Files.createTempDirectory("dc-v255-dst").toFile();
+            try {
+                for (int i = 0; i < 2; i++) {
+                    long ts = t0 + i * 60_000L;
+                    TripRecorder r = new TripRecorder(ts, ts, "2026-12-29 10:0" + i + ":00 +0000", "1.5.1");
+                    r.record(ts, ts, "2026-12-29 10:0" + i + ":00 +0000",
+                            Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "", false)), null);
+                    TripRecorder.TripSummary s = r.buildSummary("Done", ts + 1000L, ts + 1000L, "end");
+                    TripRecorder.saveToDirectory(dir255Src, s);
+                }
+                File expZip = new File(dir255Src, "vault.zip");
+                TripVaultArchive.ExportResult expRes = TripVaultArchive.exportZipToFile(dir255Src, expZip);
+                assert expRes.exportedCount == 2 && !expRes.incomplete;
+
+                // Rewrite zip replacing 2nd .dctrip with truncated #DCTRIP-3 missing #END
+                ByteArrayOutputStream tampered = new ByteArrayOutputStream();
+                int tripIdx = 0;
+                try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(new FileInputStream(expZip));
+                     java.util.zip.ZipOutputStream zout = new java.util.zip.ZipOutputStream(tampered)) {
+                    java.util.zip.ZipEntry ze;
+                    byte[] buf = new byte[4096];
+                    while ((ze = zin.getNextEntry()) != null) {
+                        zout.putNextEntry(new java.util.zip.ZipEntry(ze.getName()));
+                        if (ze.getName().endsWith(TripRecorder.FILE_EXT) && (++tripIdx) == 2) {
+                            zout.write("#DCTRIP-3\n#META\tstartedIso\t2026-12-29 10:01:00 +0000\n"
+                                    .getBytes(StandardCharsets.UTF_8));
+                        } else {
+                            int n;
+                            while ((n = zin.read(buf)) != -1) zout.write(buf, 0, n);
+                        }
+                        zout.closeEntry();
+                    }
+                }
+                TripVaultArchive.ImportResult imp255 = TripVaultArchive.importZip(
+                        new ByteArrayInputStream(tampered.toByteArray()), dir255Dst);
+                assert imp255.importedCount == 1 && imp255.rejectedInvalid == 1
+                        && !imp255.manifestVerified && imp255.incomplete
+                        : "#255 corrupt manifest-listed trip must NOT report manifestVerified=true / incomplete=false: "
+                        + imp255.summary;
+            } finally {
+                deleteRec(dir255Src);
+                deleteRec(dir255Dst);
+            }
+
+            // #241: Self-exported archive near 64 MiB MAX_TOTAL_BYTES must reserve manifest.txt bytes so importZip never hits MAX_TOTAL_BYTES
+            File dir241Src = java.nio.file.Files.createTempDirectory("dc-v241-src").toFile();
+            File dir241Dst = java.nio.file.Files.createTempDirectory("dc-v241-dst").toFile();
+            try {
+                // Build 4 valid #DCTRIP-3 files each 16 MiB - 64 B -> 4 files = 64 MiB - 256 B (< 64 MiB, but + manifest > 64 MiB!)
+                StringBuilder padChunk = new StringBuilder(65536);
+                for (int i = 0; i < 65536; i++) padChunk.append('A');
+                padChunk.append('\n');
+                byte[] padLine = padChunk.toString().getBytes(StandardCharsets.UTF_8);
+                for (int k = 0; k < 4; k++) {
+                    long ts = t0 + (k + 10) * 60_000L;
+                    TripRecorder r = new TripRecorder(ts, ts, "2026-12-29 10:" + (10 + k) + ":00 +0000", "1.5.1");
+                    r.record(ts, ts, "2026-12-29 10:" + (10 + k) + ":00 +0000",
+                            Collections.singletonList(new VehicleCheck.TelemetryItem("Vehicle speed", "50 km/h", "", false)), null);
+                    File saved = TripRecorder.saveToDirectory(dir241Src, r.buildSummary("Done", ts + 1000L, ts + 1000L, "end"));
+                    String text = new String(java.nio.file.Files.readAllBytes(saved.toPath()), StandardCharsets.UTF_8);
+                    int chIdx = text.indexOf("\n#CHANNELS\n");
+                    assert chIdx > 0 : "#241 expected #CHANNELS marker";
+                    byte[] head = text.substring(0, chIdx + 1).getBytes(StandardCharsets.UTF_8);
+                    byte[] tail = text.substring(chIdx + 1).getBytes(StandardCharsets.UTF_8);
+                    long targetSize = (16L * 1024L * 1024L) - 64L;
+                    long needPad = targetSize - head.length - tail.length;
+                    try (FileOutputStream fos = new FileOutputStream(saved)) {
+                        fos.write(head);
+                        long rem = needPad;
+                        while (rem >= padLine.length) {
+                            fos.write(padLine);
+                            rem -= padLine.length;
+                        }
+                        if (rem > 1) {
+                            byte[] small = new byte[(int) rem];
+                            Arrays.fill(small, (byte) 'A');
+                            small[small.length - 1] = '\n';
+                            fos.write(small);
+                        }
+                        fos.write(tail);
+                    }
+                }
+                File zip241 = new File(dir241Src, "near64m.zip");
+                TripVaultArchive.ExportResult exp241 = TripVaultArchive.exportZipToFile(dir241Src, zip241);
+                // Because 4 files + manifest.txt would exceed 64 MiB, #241 must cap at 3 files + manifest.txt
+                assert exp241.exportedCount == 3 : "#241 expected 3 exported to preserve manifest budget, got " + exp241.exportedCount;
+                TripVaultArchive.ImportResult imp241 = TripVaultArchive.importZip(new FileInputStream(zip241), dir241Dst);
+                assert imp241.importedCount == 3
+                        && !imp241.summary.contains("archive exceeded import limits")
+                        : "#241 self-exported archive near 64 MiB must not hit import limit on manifest.txt: " + imp241.summary;
+            } finally {
+                deleteRec(dir241Src);
+                deleteRec(dir241Dst);
+            }
+        }
+
+        // 37h (#250, #257, #258). TripReport.writeBundleZip atomic preservation + HTML lat2y clamp & OSM tile retry
+        {
+            File dir250 = java.nio.file.Files.createTempDirectory("dc-v250").toFile();
+            try {
+                File dest = new File(dir250, "existing.zip");
+                try (FileOutputStream fos = new FileOutputStream(dest)) {
+                    fos.write("KEEP-EXISTING-ARCHIVE".getBytes(StandardCharsets.UTF_8));
+                }
+                boolean threw250 = false;
+                try {
+                    TripReport.writeBundleZip(null, null, dest);
+                } catch (IOException expected) {
+                    threw250 = true;
+                }
+                assert threw250 && dest.isFile() && dest.length() == "KEEP-EXISTING-ARCHIVE".length()
+                        : "#250 failed writeBundleZip must preserve existing destFile";
+            } finally {
+                deleteRec(dir250);
+            }
+
+            TripRecorder rHtml = new TripRecorder(t0, t0, "2026-12-29 10:00:00 +0000", "1.5.1");
+            rHtml.record(t0, t0, "2026-12-29 10:00:00 +0000", Collections.<VehicleCheck.TelemetryItem>emptyList(),
+                    gpsFix(t0, 90.0, 18.0, 0.0, 0.0, 5.0f));
+            rHtml.record(t0 + 1000L, t0 + 1000L, "2026-12-29 10:00:01 +0000", Collections.<VehicleCheck.TelemetryItem>emptyList(),
+                    gpsFix(t0 + 1000L, -90.0, 18.0, 0.0, 0.0, 5.0f));
+            String html257 = new String(
+                    TripReport.htmlBytes(rHtml.buildSummary("Done", t0 + 1000L, t0 + 1000L, "end")),
+                    StandardCharsets.UTF_8);
+            assert html257.contains("Math.max(-85.05112878,Math.min(85.05112878,lat))")
+                    : "#258 lat2y must clamp latitude to Web Mercator bounds";
+            assert html257.contains("if(e && e.failed)tileCache.delete(k)") && html257.contains("tileFailed=0")
+                    : "#257 tileBtn.onclick must clear failed tileCache entries and reset tileFailed on Off->On";
+        }
+
+        // 37i (#242, #243, #252, #253, #254, #260). TileCacheCore concurrency, opt-out, RFC 9111 Expires, multi-CC, no-store 304
+        {
+            long now = 1_700_000_000_000L;
+            long fb = TileCacheCore.DEFAULT_FALLBACK_TTL_MS;
+            assert TileCacheCore.computeExpiresAtMs(now, null, "0", fb) <= now : "#252 Expires: 0 must be expired";
+            assert TileCacheCore.computeExpiresAtMs(now, null, "-1", fb) <= now : "#252 Expires: -1 must be expired";
+            assert TileCacheCore.computeExpiresAtMs(now, null, "not-a-date", fb) <= now : "#252 malformed Expires must be expired";
+            assert TileCacheCore.computeExpiresAtMs(now, null, "Wed, 31 Dec 1969 23:59:59 GMT", fb) <= now
+                    : "#252 pre-1970 Expires must be expired";
+            assert TileCacheCore.computeExpiresAtMs(now, null, "", fb) == now + fb : "#252 empty Expires uses fallback";
+
+            Map<String, List<String>> hdrs = new LinkedHashMap<>();
+            hdrs.put("Cache-Control", Collections.singletonList("no-store"));
+            hdrs.put("cache-control", Collections.singletonList("max-age=3600"));
+            String joinedCc = TileCacheCore.joinHeaderValues(hdrs, "Cache-Control");
+            assert TileCacheCore.hasNoStoreDirective(joinedCc)
+                    && TileCacheCore.computeExpiresAtMs(now, joinedCc, null, fb) == now
+                    : "#253 multi-line Cache-Control must preserve earlier no-store: " + joinedCc;
+
+            File cacheDir = java.nio.file.Files.createTempDirectory("dc-v242-tile").toFile();
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+            try {
+                final byte[] pngBytes = new byte[64];
+                System.arraycopy(new byte[]{(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}, 0, pngBytes, 0, 8);
+
+                // #243: Opting out mid-fetch must return null and write nothing to disk
+                final TileCacheCore[] ref243 = {null};
+                TileCacheCore core243 = new TileCacheCore(
+                        (z, x, y, etag, ims, ct, rt) -> {
+                            ref243[0].setRoadMapEnabled(false);
+                            return new TileCacheCore.FetchResponse(200, pngBytes, "max-age=3600", "", "\"v1\"", "");
+                        },
+                        new TileCacheCore.Clock() {
+                            @Override public long nowMs() { return now; }
+                            @Override public long monoMs() { return 1000L; }
+                        }, pool, 50, 1024L * 1024L, fb, 30_000L);
+                ref243[0] = core243;
+                core243.setRoadMapEnabled(true);
+                TileCacheCore.TileData td243 = core243.fetchTileSync(cacheDir, 10, 1, 1, true, 5000L);
+                File tileDir = new File(cacheDir, TileCacheCore.TILE_DIR_NAME);
+                assert td243 == null && !new File(tileDir, "10_1_1.png").exists() && !new File(tileDir, "10_1_1.meta").exists()
+                        : "#243 mid-fetch opt-out must return null and write nothing to disk";
+
+                // #260: HTTP 304 with Cache-Control: no-store must delete existing .png and .meta
+                final long[] fakeNow = {now};
+                final int[] calls260 = {0};
+                TileCacheCore core260 = new TileCacheCore(
+                        (z, x, y, etag, ims, ct, rt) -> {
+                            calls260[0]++;
+                            if (calls260[0] == 1) {
+                                return new TileCacheCore.FetchResponse(200, pngBytes, "max-age=10", "", "\"e1\"", "");
+                            }
+                            return new TileCacheCore.FetchResponse(304, null, "no-store", "", "\"e1\"", "");
+                        },
+                        new TileCacheCore.Clock() {
+                            @Override public long nowMs() { return fakeNow[0]; }
+                            @Override public long monoMs() { return fakeNow[0] - now; }
+                        }, pool, 50, 1024L * 1024L, fb, 30_000L);
+                core260.setRoadMapEnabled(true);
+                assert core260.fetchTileSync(cacheDir, 10, 2, 2, true, 0L) != null;
+                assert new File(tileDir, "10_2_2.png").isFile() && new File(tileDir, "10_2_2.meta").isFile();
+                fakeNow[0] += 20_000L; // expire first tile
+                assert core260.fetchTileSync(cacheDir, 10, 2, 2, true, 0L) != null;
+                assert !new File(tileDir, "10_2_2.png").exists() && !new File(tileDir, "10_2_2.meta").exists()
+                        : "#260 HTTP 304 no-store must evict existing disk .png and .meta";
+
+                // #242 + #254: Concurrent first-run writes + pruning leave zero orphaned .meta files
+                File freshCache = java.nio.file.Files.createTempDirectory("dc-v242-conc").toFile();
+                try {
+                    TileCacheCore coreConc = new TileCacheCore(
+                            (z, x, y, etag, ims, ct, rt) ->
+                                    new TileCacheCore.FetchResponse(200, pngBytes, "max-age=3600", "", "\"c" + x + "\"", ""),
+                            new TileCacheCore.Clock() {
+                                @Override public long nowMs() { return now; }
+                                @Override public long monoMs() { return System.nanoTime() / 1_000_000L; }
+                            }, pool, 4, 1024L * 1024L, fb, 30_000L);
+                    coreConc.setRoadMapEnabled(true);
+                    List<java.util.concurrent.Future<TileCacheCore.TileData>> futs = new ArrayList<>();
+                    for (int i = 0; i < 16; i++) {
+                        final int tx = i;
+                        futs.add(pool.submit(() -> coreConc.fetchTileSync(freshCache, 10, tx, 1, true, 0L)));
+                    }
+                    for (java.util.concurrent.Future<TileCacheCore.TileData> f : futs) {
+                        assert f.get() != null : "#242/#254 concurrent tile fetch must succeed";
+                    }
+                    File concDir = new File(freshCache, TileCacheCore.TILE_DIR_NAME);
+                    coreConc.pruneDiskCacheIfNeeded(concDir);
+                    File[] rem = concDir.listFiles();
+                    int pngCnt = 0, metaCnt = 0;
+                    if (rem != null) {
+                        for (File rf : rem) {
+                            if (rf.getName().endsWith(".png")) pngCnt++;
+                            if (rf.getName().endsWith(".meta")) {
+                                metaCnt++;
+                                String k = rf.getName().substring(0, rf.getName().length() - 5);
+                                assert new File(concDir, k + ".png").isFile()
+                                        : "#242 orphaned .meta found after concurrent writes/prunes: " + rf.getName();
+                            }
+                        }
+                    }
+                    assert pngCnt > 0 && pngCnt <= 4 && metaCnt == pngCnt
+                            : "#242/#254 expected <=4 paired tiles, got png=" + pngCnt + " meta=" + metaCnt;
+                } finally {
+                    deleteRec(freshCache);
+                }
+            } finally {
+                pool.shutdownNow();
+                deleteRec(cacheDir);
+            }
+        }
+
+        // 37j (#244, #245, #249, #259). RetainedDiagnostics unique ZIP naming, active streaming protection, retained HTML/Bundle exports & cancellation
+        {
+            File dir244 = java.nio.file.Files.createTempDirectory("dc-v244").toFile();
+            try {
+                File z1 = RetainedDiagnostics.createPendingZipFile(dir244);
+                File z2 = RetainedDiagnostics.createPendingZipFile(dir244);
+                File b1 = RetainedDiagnostics.createPendingTripBundleZipFile(dir244);
+                File b2 = RetainedDiagnostics.createPendingTripBundleZipFile(dir244);
+                assert !z1.getName().equals(z2.getName()) && !b1.getName().equals(b2.getName())
+                        : "#244 process-scoped staged ZIP filenames must never collide";
+
+                // #245: Active streaming ZIP is preserved across cleanupStalePendingZips(dir, null, null)
+                try (FileOutputStream fos = new FileOutputStream(b1)) {
+                    fos.write("STREAMING-ZIP".getBytes(StandardCharsets.UTF_8));
+                }
+                try (FileOutputStream fos = new FileOutputStream(b2)) {
+                    fos.write("STALE-ZIP".getBytes(StandardCharsets.UTF_8));
+                }
+                RetainedDiagnostics.retainActiveStreamingZip(b1);
+                try {
+                    RetainedDiagnostics.cleanupStalePendingZips(dir244, null, null);
+                    assert b1.isFile() && !b2.exists()
+                            : "#245 active streaming ZIP must survive cleanup while stale ZIP is deleted";
+                } finally {
+                    RetainedDiagnostics.releaseActiveStreamingZip(b1);
+                }
+                RetainedDiagnostics.cleanupStalePendingZips(dir244, null, null);
+                assert !b1.exists() : "#245 released ZIP must be cleaned up";
+
+                // #249 + #259: Retained async HTML & Bundle ZIP exports cancel superseded PendingPdfExport and vice versa
+                RetainedDiagnostics rd = new RetainedDiagnostics();
+                long pdfId = rd.beginPendingPdfExport("T1", "trip.pdf");
+                long htmlId = rd.beginPendingTripExport(RetainedDiagnostics.AsyncExportKind.HTML, "T1", "trip.html", null);
+                assert !rd.completePendingPdfExport(pdfId, new byte[]{1, 2, 3})
+                        : "#259 starting HTML export must cancel superseded PendingPdfExport";
+                assert rd.completePendingTripHtml(htmlId, "<html>ok</html>".getBytes(StandardCharsets.UTF_8), "Ready");
+                RetainedDiagnostics.PendingTripExport readyHtml = rd.consumeReadyPendingTripExport();
+                assert readyHtml != null && readyHtml.kind == RetainedDiagnostics.AsyncExportKind.HTML
+                        && "trip.html".equals(readyHtml.fileName) && rd.consumeReadyPendingTripExport() == null
+                        : "#249 retained HTML export must be consumed once on resume";
+
+                File stagedBundle = RetainedDiagnostics.createPendingTripBundleZipFile(dir244);
+                try (FileOutputStream fos = new FileOutputStream(stagedBundle)) {
+                    fos.write("BUNDLE-BYTES".getBytes(StandardCharsets.UTF_8));
+                }
+                long bunId = rd.beginPendingTripExport(
+                        RetainedDiagnostics.AsyncExportKind.BUNDLE_ZIP, "T1", "trip.zip", stagedBundle);
+                assert rd.completePendingTripBundle(bunId, stagedBundle, "Ready (5 files)");
+                rd.cancelAllPendingTripExports();
+                assert rd.consumeReadyPendingTripExport() == null && !stagedBundle.exists()
+                        : "#249/#259 cancelAllPendingTripExports must clear ready bundle and delete staged file";
+            } finally {
+                deleteRec(dir244);
+            }
         }
     }
 

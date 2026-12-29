@@ -1,6 +1,7 @@
 package app.asx.adaptercheck;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -241,11 +242,16 @@ final class EtacsLiveData {
         }
 
         Report stopped(String note) {
-            if (!liveActive && (note == null || note.isEmpty())) return this;
+            return stopped(note, interrupted);
+        }
+
+        Report stopped(String note, boolean markInterrupted) {
+            boolean effInterrupted = interrupted || markInterrupted;
+            if (!liveActive && effInterrupted == interrupted && (note == null || note.isEmpty())) return this;
             String effNote = (note != null && !note.isEmpty()) ? note
                     : (statusNote.isEmpty() ? "Live monitor stopped (" + cycleCount + " cycles)." : statusNote);
             return new Report(timestamp, adapterInfo, maskedVin, mode, cycleCount, freshReplyCount,
-                    false, interrupted, effNote, modules, toggles, totalObservedToggles);
+                    false, effInterrupted, effNote, modules, toggles, totalObservedToggles);
         }
 
         int totalRespondingPids() {
@@ -495,6 +501,8 @@ final class EtacsLiveData {
         boolean interrupted = false;
         Report finalReport = null;
         Report lastEmittedReport = null;
+        boolean userCancelled = false;
+        boolean transportFailed = false;
 
         try {
             watchBody: {
@@ -774,6 +782,13 @@ final class EtacsLiveData {
                     completedCycles, finalFresh, false, stoppedMidCycle, stopNote,
                     Collections.singletonList(finalBlock), toggles, totalObservedToggles);
             }
+        } catch (IOException ex) {
+            if (cancel.cancelled() && ex instanceof InterruptedIOException) {
+                userCancelled = true;
+            } else {
+                transportFailed = true;
+            }
+            throw ex;
         } finally {
             boolean closedOk = true;
             if (openedKwp) {
@@ -788,17 +803,28 @@ final class EtacsLiveData {
                 }
                 emit(finalReport);
             } else if (!closedOk || lastEmittedReport != null) {
-                // #232: Preserve unconfirmed-close warning even when an IOException interrupts the run.
+                // #232, #246: Distinguish cooperative Stop from transport failures and mark interrupted=true on errors.
+                boolean cooperativeStop = userCancelled || (cancel.cancelled() && !transportFailed);
+                String baseNote;
+                boolean markInterrupted;
+                if (cooperativeStop) {
+                    int cycles = lastEmittedReport != null ? lastEmittedReport.cycleCount : 0;
+                    baseNote = "Live monitor stopped after " + cycles + " cycle" + (cycles == 1 ? "" : "s") + ".";
+                    markInterrupted = false;
+                } else {
+                    baseNote = "Interrupted by transport error.";
+                    markInterrupted = true;
+                }
                 String errNote = !closedOk
-                        ? "Interrupted by transport error. ETACS session close (10 81) unconfirmed."
-                        : "Interrupted by transport error.";
+                        ? baseNote + " ETACS session close (10 81) unconfirmed."
+                        : baseNote;
                 if (lastEmittedReport != null) {
-                    emit(lastEmittedReport.stopped(errNote));
+                    emit(lastEmittedReport.stopped(errNote, markInterrupted));
                 } else {
                     ModuleBlock errBlock = new ModuleBlock("ETACS", tx, rx, ModuleStatus.NO_DATA,
                             part, sw, errNote, 0, Collections.<LivePid>emptyList());
                     emit(new Report(timestamp, adapterInfo, vin, ScanMode.ETACS_LIVE_WATCH,
-                            0, 0, false, true, errNote,
+                            0, 0, false, markInterrupted || !closedOk, errNote,
                             Collections.singletonList(errBlock), toggles, totalObservedToggles));
                 }
             }

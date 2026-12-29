@@ -601,6 +601,7 @@ final class Etacs {
             if (reply != null) log.append("Write reply · ").append(reply).append('\n');
 
             if (!tx.formatRestored) {
+                extendedSession = false;
                 return finishWrite(false, tx.transmitted, false, false, true,
                         "Adapter rejected CAN formatting recovery (ATCAF1/ATR1) after write attempt. Write state is uncertain — power-cycle the adapter and re-read ETACS.",
                         null);
@@ -628,25 +629,46 @@ final class Etacs {
                         "Custom coding written and verified by read-back.", updated);
             }
 
+            boolean definitiveNrc = reply != null && reply.startsWith("7F") && !IsoTp.isPending(reply);
+
             if (readBackPresent) {
                 boolean changedOnEcu = !Arrays.equals(after, fresh);
                 result = formatCaptureSummary(result, new byte[0], new byte[0], after, dtcs);
                 Capture actual = new Capture(partNo, swPart, diagVersion, vin, null, null, after, dtcs,
                         "Live Custom (read-back mismatch)", true, true);
-                String msg = ack
-                        ? "Verification FAILED: ETACS accepted 3B B2, but live 21 B2 read-back does not match target bytes. Re-read ETACS before editing."
-                        : "ETACS rejected Custom write" + formatNrc(reply) + ".";
-                return finishWrite(false, changedOnEcu, false, false, false, msg, actual);
+                if (ack) {
+                    return finishWrite(false, changedOnEcu, false, false, false,
+                            "Verification FAILED: ETACS accepted 3B B2, but live 21 B2 read-back does not match target bytes. Re-read ETACS before editing.",
+                            actual);
+                }
+                if (changedOnEcu) {
+                    String msg = definitiveNrc
+                            ? "WARNING: ETACS rejected Custom write" + formatNrc(reply)
+                                + ", but live 21 B2 read-back differs from both original and target bytes. Re-read ETACS before editing."
+                            : "WARNING: Custom write was not confirmed" + formatNrc(reply)
+                                + " and live 21 B2 read-back differs from both original and target bytes. Re-read ETACS before editing.";
+                    return finishWrite(false, true, false, false, true, msg, actual);
+                }
+                String msg = definitiveNrc
+                        ? "ETACS rejected Custom write" + formatNrc(reply) + " — live read-back confirmed Custom is unchanged."
+                        : "ETACS did not confirm Custom write" + formatNrc(reply) + " — live read-back confirmed Custom is unchanged.";
+                return finishWrite(false, false, false, false, false, msg, actual);
             }
 
             // Read-back unavailable: do NOT claim success and do NOT fabricate a live capture from target bytes.
             result = formatCaptureSummary(result, new byte[0], new byte[0], new byte[0], dtcs);
-            String msg = ack
-                    ? "Verification UNCERTAIN: ETACS accepted 3B B2, but live 21 B2 read-back was unavailable. Re-read ETACS before editing."
-                    : "ETACS rejected Custom write" + formatNrc(reply) + " and read-back was unavailable. Re-read ETACS to verify state.";
+            String msg;
+            if (ack) {
+                msg = "Verification UNCERTAIN: ETACS accepted 3B B2, but live 21 B2 read-back was unavailable. Re-read ETACS before editing.";
+            } else if (definitiveNrc) {
+                msg = "ETACS rejected Custom write" + formatNrc(reply) + " and read-back was unavailable. Re-read ETACS to verify state.";
+            } else {
+                msg = "Verification UNCERTAIN: Custom write was transmitted without final confirmation" + formatNrc(reply)
+                        + " and live 21 B2 read-back was unavailable. Re-read ETACS before editing.";
+            }
             return finishWrite(false, ack || tx.transmitted, false, false, true, msg, null);
         } finally {
-            if (extendedSession) closeExtendedSession();
+            if (extendedSession && !rawFormattingActive) closeExtendedSession();
         }
     }
 
@@ -906,7 +928,7 @@ final class Etacs {
             } catch (IllegalArgumentException ex) {
                 resetReply = IsoTp.parseRawReply(resetRaw, "504", "1101");
             }
-            boolean resetRejected = resetReply != null && resetReply.startsWith("7F11");
+            boolean resetRejected = resetReply != null && resetReply.startsWith("7F11") && !IsoTp.isPending(resetReply);
             if (resetRejected) {
                 log.append("ETACS rejected reboot (11 01)").append(formatNrc(resetReply)).append('\n');
             } else {
@@ -1014,7 +1036,7 @@ final class Etacs {
                     log.append("WARNING: could not re-enable DTC storage\n");
                 }
             }
-            if (extendedSession) closeExtendedSession();
+            if (extendedSession && !rawFormattingActive) closeExtendedSession();
         }
     }
 

@@ -116,7 +116,6 @@ final class TripReport {
         if (parent != null && !parent.exists() && !parent.mkdirs()) {
             throw new IOException("Could not create cache directory.");
         }
-        if (destFile.exists()) destFile.delete();
         File tmp = new File(parent, "." + destFile.getName() + "." + System.nanoTime() + ".tmp");
         List<String> entries;
         try {
@@ -132,7 +131,6 @@ final class TripReport {
             return new BundleResult(entries.size(), destFile.length(), entries);
         } catch (IOException | RuntimeException e) {
             if (tmp.exists()) tmp.delete();
-            if (destFile.exists()) destFile.delete();
             throw (e instanceof IOException) ? (IOException) e : new IOException(e.getMessage(), e);
         }
     }
@@ -1057,7 +1055,7 @@ final class TripReport {
             + "function fmtDur(s){s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),r=s%60;return h?`${h}h ${String(m).padStart(2,'0')}m ${String(r).padStart(2,'0')}s`:m?`${m}m ${String(r).padStart(2,'0')}s`:`${r}s`;}\n"
             + "function heatRgb(t){t=Math.max(0,Math.min(1,t));let r,g,b;if(t<0.33){const u=t/0.33;r=31*(1-u)+15*u;g=112*(1-u)+158*u;b=217*(1-u)+107*u;}else if(t<0.67){const u=(t-0.33)/0.34;r=15*(1-u)+235*u;g=158*(1-u)+153*u;b=107*(1-u)+20*u;}else{const u=(t-0.67)/0.33;r=235*(1-u)+209*u;g=153*(1-u)+36*u;b=20*(1-u)+36*u;}return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;}\n"
             + "function lon2x(lon,z){return (lon+180)/360*Math.pow(2,z);}\n"
-            + "function lat2y(lat,z){const rad=lat*Math.PI/180;return (1-Math.log(Math.tan(rad)+1/Math.cos(rad))/Math.PI)/2*Math.pow(2,z);}\n"
+            + "function lat2y(lat,z){const c=Math.max(-85.05112878,Math.min(85.05112878,lat)),rad=c*Math.PI/180;return (1-Math.log(Math.tan(rad)+1/Math.cos(rad))/Math.PI)/2*Math.pow(2,z);}\n"
             + "function nearestLon(lon,ref){let d=lon-ref,w=((d+180)%360+360)%360-180;if(w===-180&&d>0)w=180;return ref+w;}\n"
             + "function nearestIdxByTime(targetT){\n"
             + "  if(!pts.length) return 0;\n"
@@ -1082,7 +1080,7 @@ final class TripReport {
             + "    else{osmNote.textContent='Showing live OpenStreetMap road tiles.';}\n"
             + "  }\n"
             + "}\n"
-            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;updateOsmUi();renderMap();};}\n"
+            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;if(osmMode){for(const [k,e] of [...tileCache.entries()]){if(e && e.failed)tileCache.delete(k);}tileFailed=0;}updateOsmUi();renderMap();};}\n"
             + "updateOsmUi();\n"
             + "// Build fixed-slot HUD cards ONCE so box count and page height NEVER jump while scrubbing timelines\n"
             + "const hudCards=[];\n"

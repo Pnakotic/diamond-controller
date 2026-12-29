@@ -86,7 +86,6 @@ public final class MainActivity extends Activity {
     private boolean pendingExportOriginal;
     private int pendingExportReq;
     private String pendingExportFileName = "";
-    private long zipOpSeq;
     private File pendingVaultZipFile;
     private File pendingTripBundleZipFile;
     private AlertDialog activeDialog;
@@ -790,17 +789,26 @@ public final class MainActivity extends Activity {
                 activeBatteryReport = batteryWasRunning ? diagSnap.battery.stopped() : diagSnap.battery;
                 activeAdapterProfile = diagSnap.adapterProfile;
                 activeInspection = diagSnap.inspection;
-                activeReadinessAssist = diagSnap.readinessAssist != null && diagSnap.readinessAssist.running
+                boolean readinessWasRunning = diagSnap.readinessAssist != null && diagSnap.readinessAssist.running;
+                activeReadinessAssist = readinessWasRunning
                         ? diagSnap.readinessAssist.stopped() : diagSnap.readinessAssist;
                 activeTelemetry = diagSnap.telemetry;
                 activeLiveLog = diagSnap.liveLog;
                 activeTripSummary = diagSnap.tripSummary;
-                activeEnhancedEngine = diagSnap.enhancedEngine != null && diagSnap.enhancedEngine.liveActive
+                boolean enhancedWasRunning = diagSnap.enhancedEngine != null && diagSnap.enhancedEngine.liveActive;
+                activeEnhancedEngine = enhancedWasRunning
                         ? diagSnap.enhancedEngine.stopped("Live watch stopped when the screen closed.") : diagSnap.enhancedEngine;
-                activeEtacsLive = diagSnap.etacsLive != null && diagSnap.etacsLive.liveActive
+                boolean etacsLiveWasRunning = diagSnap.etacsLive != null && diagSnap.etacsLive.liveActive;
+                activeEtacsLive = etacsLiveWasRunning
                         ? diagSnap.etacsLive.stopped("Live watch stopped when the screen closed.") : diagSnap.etacsLive;
                 if (batteryWasRunning && activeBatteryReport != null) {
                     summaryText = activeBatteryReport.text;
+                } else if (readinessWasRunning && activeReadinessAssist != null) {
+                    summaryText = activeReadinessAssist.text;
+                } else if (enhancedWasRunning && activeEnhancedEngine != null) {
+                    summaryText = activeEnhancedEngine.text;
+                } else if (etacsLiveWasRunning && activeEtacsLive != null) {
+                    summaryText = activeEtacsLive.text;
                 } else if (saved.getBoolean("summaryFromRetained", false)) {
                     String restoredSum = restoredSummaryFromRetained();
                     if (!restoredSum.isEmpty()) summaryText = restoredSum;
@@ -876,7 +884,7 @@ public final class MainActivity extends Activity {
         lastScanAdapterInfo = "";
         showRawLog = false;
         RetainedDiagnostics.shared().clear();
-        RetainedDiagnostics.shared().cancelPendingPdfExport(0L);
+        RetainedDiagnostics.shared().cancelAllPendingTripExports();
         RetainedDiagnostics.clearPendingCsv(getCacheDir());
         RetainedDiagnostics.clearPendingHtml(getCacheDir());
         RetainedDiagnostics.clearPendingPdf(getCacheDir());
@@ -3618,13 +3626,17 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle b) {
         boolean writeRunning = WriteSessionHost.shared().isRunning();
         boolean tripRunning = TripSessionHost.shared().isRunning();
-        BatteryTest.Report savedBattery = activeBatteryReport != null && activeBatteryReport.running
+        boolean batteryWasRunning = activeBatteryReport != null && activeBatteryReport.running;
+        boolean readinessWasRunning = activeReadinessAssist != null && activeReadinessAssist.running;
+        boolean enhancedWasRunning = activeEnhancedEngine != null && activeEnhancedEngine.liveActive;
+        boolean etacsLiveWasRunning = activeEtacsLive != null && activeEtacsLive.liveActive;
+        BatteryTest.Report savedBattery = batteryWasRunning
                 ? activeBatteryReport.stopped() : activeBatteryReport;
-        ReadinessAssistant.Report savedReadinessAssist = activeReadinessAssist != null && activeReadinessAssist.running
+        ReadinessAssistant.Report savedReadinessAssist = readinessWasRunning
                 ? activeReadinessAssist.stopped() : activeReadinessAssist;
-        EnhancedEngineScan.Report savedEnhanced = activeEnhancedEngine != null && activeEnhancedEngine.liveActive
+        EnhancedEngineScan.Report savedEnhanced = enhancedWasRunning
                 ? activeEnhancedEngine.stopped("Live watch stopped when the screen closed.") : activeEnhancedEngine;
-        EtacsLiveData.Report savedEtacsLive = activeEtacsLive != null && activeEtacsLive.liveActive
+        EtacsLiveData.Report savedEtacsLive = etacsLiveWasRunning
                 ? activeEtacsLive.stopped("Live watch stopped when the screen closed.") : activeEtacsLive;
         long diagToken = RetainedDiagnostics.shared().save(
                 activeHealthReport, activeReadiness, activeTelemetry, activeLiveLog,
@@ -3632,8 +3644,17 @@ public final class MainActivity extends Activity {
                 activeAdapterProfile, activeInspection, savedReadinessAssist,
                 activeTripSummary, savedEnhanced, savedEtacsLive);
 
-        String sumToSave = (activeBatteryReport != null && activeBatteryReport.running && savedBattery != null)
-                ? savedBattery.text : summaryText;
+        // #251: Keep summaryText synchronized with whichever live report transitioned to stopped.
+        String sumToSave = summaryText;
+        if (batteryWasRunning && savedBattery != null) {
+            sumToSave = savedBattery.text;
+        } else if (readinessWasRunning && savedReadinessAssist != null) {
+            sumToSave = savedReadinessAssist.text;
+        } else if (enhancedWasRunning && savedEnhanced != null) {
+            sumToSave = savedEnhanced.text;
+        } else if (etacsLiveWasRunning && savedEtacsLive != null) {
+            sumToSave = savedEtacsLive.text;
+        }
         boolean oversizeSummary = sumToSave != null && sumToSave.length() > MAX_BUNDLE_SUMMARY_CHARS;
         String boundedSummary = oversizeSummary
                 ? (sumToSave.substring(0, MAX_BUNDLE_SUMMARY_CHARS) + "\n… [truncated for saved state]")
@@ -3706,7 +3727,7 @@ public final class MainActivity extends Activity {
             if (snap.pendingCompletion != null) {
                 handleWriteCompletion(snap.pendingCompletion);
                 if (session == null) refresh(true);
-                if (!isSessionActive()) launchPendingPdfExportIfReady();
+                if (!isSessionActive()) launchPendingTripExportsIfReady();
                 return;
             }
         }
@@ -3721,12 +3742,12 @@ public final class MainActivity extends Activity {
         if (pendingTrip != null) {
             handleTripCompletion(pendingTrip);
             if (session == null) refresh(true);
-            if (!isSessionActive()) launchPendingPdfExportIfReady();
+            if (!isSessionActive()) launchPendingTripExportsIfReady();
             return;
         }
         if (session == null) refresh(false);
         if (!isSessionActive()) {
-            launchPendingPdfExportIfReady();
+            launchPendingTripExportsIfReady();
         }
     }
 
@@ -4016,45 +4037,39 @@ public final class MainActivity extends Activity {
 
     private void exportTripBundleZip(TripRecorder.TripSummary trip) {
         if (trip == null || !canPresentDialog() || isSessionActive()) return;
-        final int opToken = ++libraryScanToken;
-        final long myZipOp = ++zipOpSeq;
         final boolean useRoadMap = tripRoadMapEnabled && trip.hasGpsTrack();
         final int expectedFiles = trip.hasGpsTrack() ? 5 : 4;
+        final String fileName = TripReport.suggestedBundleZipName(trip);
         setStatusText(useRoadMap
                 ? "Packaging all " + expectedFiles + " trip report files (.zip) with road map…"
                 : "Packaging all " + expectedFiles + " trip report files (.zip)…");
         final Context appCtx = getApplicationContext();
-        final File bundleCache = RetainedDiagnostics.createPendingTripBundleZipFile(getCacheDir(), myZipOp);
+        final File bundleCache = RetainedDiagnostics.createPendingTripBundleZipFile(getCacheDir());
+        final long exportId = RetainedDiagnostics.shared().beginPendingTripExport(
+                RetainedDiagnostics.AsyncExportKind.BUNDLE_ZIP, trip.tripId, fileName, bundleCache);
         new Thread(() -> {
             try {
                 PdfReportWriter.MapBackgroundImage bgMap = useRoadMap
                         ? OsmTileCache.buildPdfMapImage(appCtx, trip, true) : null;
                 TripReport.BundleResult res = TripReport.writeBundleZip(trip, bgMap, bundleCache);
+                String sizeLabel = res.zipBytes >= 1024L * 1024L
+                        ? String.format(Locale.ROOT, "%.1f MB", res.zipBytes / (1024.0 * 1024.0))
+                        : String.format(Locale.ROOT, "%.0f KB", Math.max(1.0, res.zipBytes / 1024.0));
+                String readyStatus = "Ready (" + res.fileCount + " files · " + sizeLabel
+                        + ") — choose where to save " + fileName + "…";
+                if (!RetainedDiagnostics.shared().completePendingTripBundle(exportId, bundleCache, readyStatus)) {
+                    RetainedDiagnostics.deleteFileQuietly(bundleCache);
+                    return;
+                }
                 ui.post(() -> {
-                    if (opToken != libraryScanToken || !canPresentDialog() || isSessionActive()) {
-                        RetainedDiagnostics.deleteFileQuietly(bundleCache);
-                        return;
-                    }
-                    if (pendingTripBundleZipFile != null && !pendingTripBundleZipFile.equals(bundleCache)) {
-                        RetainedDiagnostics.deleteFileQuietly(pendingTripBundleZipFile);
-                    }
-                    pendingTripBundleZipFile = bundleCache;
-                    String fileName = TripReport.suggestedBundleZipName(trip);
-                    pendingBytes = null;
-                    pendingExportOriginal = false;
-                    pendingExportReq = REQ_SAVE_TRIP_BUNDLE_ZIP;
-                    pendingExportFileName = fileName;
-                    String sizeLabel = res.zipBytes >= 1024L * 1024L
-                            ? String.format(Locale.ROOT, "%.1f MB", res.zipBytes / (1024.0 * 1024.0))
-                            : String.format(Locale.ROOT, "%.0f KB", Math.max(1.0, res.zipBytes / 1024.0));
-                    setStatusText("Ready (" + res.fileCount + " files · " + sizeLabel
-                            + ") — choose where to save " + fileName + "…");
-                    createDocument(REQ_SAVE_TRIP_BUNDLE_ZIP, "application/zip", fileName);
+                    if (isFinishing() || isDestroyed() || !resumed || isSessionActive()) return;
+                    launchPendingTripExportsIfReady();
                 });
             } catch (IOException | RuntimeException e) {
+                RetainedDiagnostics.shared().cancelPendingTripExport(exportId);
                 RetainedDiagnostics.deleteFileQuietly(bundleCache);
                 ui.post(() -> {
-                    if (opToken != libraryScanToken || isFinishing() || isDestroyed()) return;
+                    if (isFinishing() || isDestroyed() || isSessionActive()) return;
                     setStatusText("Failed to package trip report archive.");
                     Toast.makeText(this, "Could not package trip report archive: " + e.getMessage(),
                             Toast.LENGTH_LONG).show();
@@ -4067,27 +4082,44 @@ public final class MainActivity extends Activity {
         if (trip == null || !canPresentDialog() || isSessionActive()) return;
         final String fileName = trip.suggestedFileName(".html");
         if (tripRoadMapEnabled && trip.hasGpsTrack()) {
-            final int opToken = ++libraryScanToken;
             setStatusText("Preparing Interactive HTML5 Trip Report with offline OpenStreetMap…");
+            final long exportId = RetainedDiagnostics.shared().beginPendingTripExport(
+                    RetainedDiagnostics.AsyncExportKind.HTML, trip.tripId, fileName, null);
             final Context appCtx = getApplicationContext();
             new Thread(() -> {
-                PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(appCtx, trip, true);
-                byte[] bytes = TripReport.htmlBytes(trip, bgMap);
-                ui.post(() -> {
-                    if (opToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
-                    pendingBytes = bytes;
-                    RetainedDiagnostics.writePendingHtml(getCacheDir(), bytes, REQ_SAVE_HTML);
-                    pendingExportOriginal = false;
-                    pendingExportReq = REQ_SAVE_HTML;
-                    pendingExportFileName = fileName;
-                    setStatusText(bgMap != null && bgMap.isValid()
+                try {
+                    PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(appCtx, trip, true);
+                    byte[] bytes = TripReport.htmlBytes(trip, bgMap);
+                    String readyStatus = bgMap != null && bgMap.isValid()
                             ? "Ready (with embedded offline OSM map) — choose where to save " + fileName + "…"
-                            : "Ready — choose where to save " + fileName + "…");
-                    createDocument(REQ_SAVE_HTML, "text/html", fileName);
-                });
+                            : "Ready — choose where to save " + fileName + "…";
+                    if (!RetainedDiagnostics.shared().completePendingTripHtml(exportId, bytes, readyStatus)) {
+                        if (bytes == null || bytes.length == 0) {
+                            ui.post(() -> {
+                                if (!isFinishing() && !isDestroyed() && !isSessionActive()) {
+                                    setStatusText("Failed to prepare Interactive HTML5 Trip Report.");
+                                }
+                            });
+                        }
+                        return;
+                    }
+                    ui.post(() -> {
+                        if (isFinishing() || isDestroyed() || !resumed || isSessionActive()) return;
+                        launchPendingTripExportsIfReady();
+                    });
+                } catch (RuntimeException e) {
+                    RetainedDiagnostics.shared().cancelPendingTripExport(exportId);
+                    ui.post(() -> {
+                        if (!isFinishing() && !isDestroyed() && !isSessionActive()) {
+                            setStatusText("Failed to prepare Interactive HTML5 Trip Report.");
+                            Toast.makeText(this, "Could not generate HTML trip report.", Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
             }, "trip-html-map").start();
             return;
         }
+        RetainedDiagnostics.shared().cancelAllPendingTripExports();
         byte[] bytes = TripReport.htmlBytes(trip);
         pendingBytes = bytes;
         RetainedDiagnostics.writePendingHtml(getCacheDir(), bytes, REQ_SAVE_HTML);
@@ -4120,7 +4152,7 @@ public final class MainActivity extends Activity {
                     }
                     ui.post(() -> {
                         if (isFinishing() || isDestroyed() || !resumed || isSessionActive()) return;
-                        launchPendingPdfExportIfReady();
+                        launchPendingTripExportsIfReady();
                     });
                 } catch (RuntimeException e) {
                     RetainedDiagnostics.shared().cancelPendingPdfExport(exportId);
@@ -4134,6 +4166,7 @@ public final class MainActivity extends Activity {
             }, "trip-pdf-map").start();
             return;
         }
+        RetainedDiagnostics.shared().cancelAllPendingTripExports();
         byte[] bytes = TripReport.pdfBytes(trip);
         pendingBytes = bytes;
         RetainedDiagnostics.writePendingPdf(getCacheDir(), bytes, REQ_SAVE_PDF);
@@ -4143,19 +4176,58 @@ public final class MainActivity extends Activity {
         createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
     }
 
-    private void launchPendingPdfExportIfReady() {
+    private void launchPendingTripExportsIfReady() {
+        if (launchPendingPdfExportIfReady()) return;
+        RetainedDiagnostics.PendingTripExport ready = RetainedDiagnostics.shared().consumeReadyPendingTripExport();
+        if (ready != null) {
+            if (ready.kind == RetainedDiagnostics.AsyncExportKind.HTML) {
+                pendingBytes = ready.payloadBytes;
+                RetainedDiagnostics.writePendingHtml(getCacheDir(), ready.payloadBytes, REQ_SAVE_HTML);
+                pendingExportOriginal = false;
+                pendingExportReq = REQ_SAVE_HTML;
+                pendingExportFileName = ready.fileName;
+                if (!ready.readyStatus.isEmpty()) setStatusText(ready.readyStatus);
+                createDocument(REQ_SAVE_HTML, "text/html", ready.fileName);
+                return;
+            }
+            if (ready.kind == RetainedDiagnostics.AsyncExportKind.BUNDLE_ZIP) {
+                if (pendingTripBundleZipFile != null && !pendingTripBundleZipFile.equals(ready.stagedFile)) {
+                    RetainedDiagnostics.deleteFileQuietly(pendingTripBundleZipFile);
+                }
+                pendingTripBundleZipFile = ready.stagedFile;
+                pendingBytes = null;
+                pendingExportOriginal = false;
+                pendingExportReq = REQ_SAVE_TRIP_BUNDLE_ZIP;
+                pendingExportFileName = ready.fileName;
+                if (!ready.readyStatus.isEmpty()) setStatusText(ready.readyStatus);
+                createDocument(REQ_SAVE_TRIP_BUNDLE_ZIP, "application/zip", ready.fileName);
+                return;
+            }
+        }
+        if (!RetainedDiagnostics.shared().hasActiveAsyncTripExport() && status != null) {
+            String curStatus = status.getText() != null ? status.getText().toString() : "";
+            if (curStatus.startsWith("Packaging all ") || curStatus.startsWith("Preparing Interactive HTML5")
+                    || curStatus.startsWith("Preparing PDF Trip Report")) {
+                setStatusText("");
+            }
+        }
+    }
+
+    private boolean launchPendingPdfExportIfReady() {
         RetainedDiagnostics.PendingPdfExport ready = RetainedDiagnostics.shared().consumeReadyPendingPdfExport();
-        if (ready == null || ready.pdfBytes == null || ready.pdfBytes.length == 0) return;
+        if (ready == null || ready.pdfBytes == null || ready.pdfBytes.length == 0) return false;
         pendingBytes = ready.pdfBytes;
         RetainedDiagnostics.writePendingPdf(getCacheDir(), ready.pdfBytes, REQ_SAVE_PDF);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_PDF;
         pendingExportFileName = ready.fileName;
         createDocument(REQ_SAVE_PDF, "application/pdf", pendingExportFileName);
+        return true;
     }
 
     private void exportTripMarkdown(TripRecorder.TripSummary trip) {
         if (trip == null) return;
+        RetainedDiagnostics.shared().cancelAllPendingTripExports();
         byte[] bytes = TripReport.markdownBytes(trip);
         pendingBytes = bytes;
         RetainedDiagnostics.writePendingMarkdown(getCacheDir(), bytes, REQ_SAVE_MD);
@@ -4167,6 +4239,7 @@ public final class MainActivity extends Activity {
 
     private void exportTripCsv(TripRecorder.TripSummary trip) {
         if (trip == null) return;
+        RetainedDiagnostics.shared().cancelAllPendingTripExports();
         byte[] bytes = TripReport.csvBytes(trip);
         pendingBytes = bytes;
         RetainedDiagnostics.writePendingCsv(getCacheDir(), bytes, REQ_SAVE_CSV);
@@ -4178,6 +4251,7 @@ public final class MainActivity extends Activity {
 
     private void exportTripGpx(TripRecorder.TripSummary trip) {
         if (trip == null) return;
+        RetainedDiagnostics.shared().cancelAllPendingTripExports();
         byte[] bytes = TripReport.gpxBytes(trip);
         pendingBytes = bytes;
         RetainedDiagnostics.writePendingGpx(getCacheDir(), bytes, REQ_SAVE_GPX);
@@ -4401,6 +4475,10 @@ public final class MainActivity extends Activity {
         Uri uri = data.getData();
         String currentSummary = summaryText;
         Etacs.Capture currentCap = editor.activeCapture;
+        if (isStreamedZip && ownedZipCache != null) {
+            // #245: Protect actively streaming ZIP from concurrent clearDiagnosticResults() / onDestroy() cleanup.
+            RetainedDiagnostics.retainActiveStreamingZip(ownedZipCache);
+        }
         new Thread(() -> {
             try {
                 if (isSaveReq) {
@@ -4603,7 +4681,10 @@ public final class MainActivity extends Activity {
                 else if (request == REQ_SAVE_TRENDS_MD) RetainedDiagnostics.clearPendingTrendsMarkdown(getCacheDir());
                 else if (request == REQ_SAVE_GPX) RetainedDiagnostics.clearPendingGpx(getCacheDir());
                 else if (request == REQ_SAVE_ENHANCED_TXT) RetainedDiagnostics.clearPendingText(getCacheDir());
-                if (ownedZipCache != null) RetainedDiagnostics.deleteFileQuietly(ownedZipCache);
+                if (ownedZipCache != null) {
+                    RetainedDiagnostics.releaseActiveStreamingZip(ownedZipCache);
+                    RetainedDiagnostics.deleteFileQuietly(ownedZipCache);
+                }
             }
         }, "report-file").start();
     }
@@ -5309,10 +5390,9 @@ public final class MainActivity extends Activity {
     private void exportTripVaultZip() {
         if (!canPresentDialog() || isSessionActive()) return;
         final int opToken = ++libraryScanToken;
-        final long myZipOp = ++zipOpSeq;
         setStatusText("Packaging Trip Vault backup (.zip)…");
         File dir = tripsDir();
-        final File zipCache = RetainedDiagnostics.createPendingZipFile(getCacheDir(), myZipOp);
+        final File zipCache = RetainedDiagnostics.createPendingZipFile(getCacheDir());
         new Thread(() -> {
             try {
                 TripVaultArchive.ExportResult res = TripVaultArchive.exportZipToFile(dir, zipCache);
@@ -5677,7 +5757,7 @@ public final class MainActivity extends Activity {
         if (session != null) session.detachForDestroy();
         if (isFinishing()) {
             RetainedDiagnostics.shared().clear();
-            RetainedDiagnostics.shared().cancelPendingPdfExport(0L);
+            RetainedDiagnostics.shared().cancelAllPendingTripExports();
             RetainedDiagnostics.clearPendingCsv(getCacheDir());
             RetainedDiagnostics.clearPendingUnappliedCuf(getCacheDir());
             RetainedDiagnostics.clearPendingHtml(getCacheDir());

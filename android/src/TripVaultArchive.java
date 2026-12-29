@@ -227,11 +227,25 @@ final class TripVaultArchive {
         manifest.append("Diamond Controller v").append(InspectionReport.APP_VERSION).append(" — Trip Vault Backup\n");
         manifest.append("Format: #DCTRIP-3 archive\n");
         StringBuilder manifestBody = new StringBuilder();
+        // #241: Reserve exact manifest byte budget so totalUncompressed + manifestBytes <= MAX_TOTAL_BYTES on import.
+        String maxHeader = manifest.toString()
+                + "Trips: " + Math.min(MAX_ENTRIES, valid.size()) + "\n"
+                + "Omitted: excess=" + valid.size()
+                + ", oversize=" + skippedOversize
+                + ", partial=" + skippedDamaged + "\n\n";
+        long reservedHeaderBytes = maxHeader.getBytes(StandardCharsets.UTF_8).length + 32L;
+        long manifestBodyBytes = 0L;
 
         byte[] buf = new byte[8192];
         try (ZipOutputStream zos = new ZipOutputStream(out)) {
             for (ExportCandidate c : valid) {
-                if (written >= MAX_ENTRIES || (totalUncompressed + c.size) > MAX_TOTAL_BYTES) {
+                String manifestLine = c.safeName + '\t' + c.summary.startedIso + '\t'
+                        + c.summary.profileKey + '\t' + c.summary.headline() + '\n';
+                long lineBytes = manifestLine.getBytes(StandardCharsets.UTF_8).length;
+                long projectedManifestBytes = reservedHeaderBytes + manifestBodyBytes + lineBytes;
+                if (written >= MAX_ENTRIES
+                        || projectedManifestBytes > MAX_MANIFEST_BYTES
+                        || (totalUncompressed + c.size + projectedManifestBytes) > MAX_TOTAL_BYTES) {
                     skippedExcess++;
                     continue;
                 }
@@ -249,8 +263,8 @@ final class TripVaultArchive {
                 zos.closeEntry();
                 written++;
                 totalUncompressed += c.size;
-                manifestBody.append(c.safeName).append('\t').append(c.summary.startedIso).append('\t')
-                        .append(c.summary.profileKey).append('\t').append(c.summary.headline()).append('\n');
+                manifestBody.append(manifestLine);
+                manifestBodyBytes += lineBytes;
             }
             if (written > 0) {
                 manifest.append("Trips: ").append(written).append('\n');
@@ -425,6 +439,7 @@ final class TripVaultArchive {
         int duplicates = 0;
         int rejected = 0;
         int tripEntriesSeen = 0;
+        int validTripEntries = 0;
         int nonTripEntriesSeen = 0;
         boolean hitLimit = false;
         boolean streamInterrupted = false;
@@ -575,7 +590,6 @@ final class TripVaultArchive {
                         continue;
                     }
                     totalBytes += entryBytes;
-                    seenTripNames.add(safeName);
 
                     // Validate using streaming summary loader (no Sample heap bloat, #156).
                     TripRecorder.TripSummary parsed = TripRecorder.loadSummaryOnly(tmp);
@@ -585,6 +599,9 @@ final class TripVaultArchive {
                     }
 
                     if (!parsed.tripId.isEmpty() && existingCompleteTripIds.contains(parsed.tripId)) {
+                        // #255: Record verified manifest presence only after validation succeeds.
+                        seenTripNames.add(safeName);
+                        validTripEntries++;
                         duplicates++;
                         continue;
                     }
@@ -625,6 +642,8 @@ final class TripVaultArchive {
                     if (!parsed.tripId.isEmpty()) {
                         existingCompleteTripIds.add(parsed.tripId);
                     }
+                    seenTripNames.add(safeName);
+                    validTripEntries++;
                     imported++;
                 } finally {
                     // #182: Guarantee temporary staging file is ALWAYS deleted on any exit path.
@@ -650,14 +669,14 @@ final class TripVaultArchive {
             streamInterrupted = true;
         }
 
-        // #176: Verify archive completion (EOCD) and reconcile against manifest.txt.
+        // #176, #255: Verify archive completion (EOCD) and reconcile validated trips against manifest.txt.
         boolean truncatedZip = !hitLimit && !streamInterrupted && !sniffer.sawEocd;
         boolean manifestMismatch = false;
         int exportOmitted = 0;
         boolean manifestVerified = false;
         if (!hitLimit && !streamInterrupted && !truncatedZip && manifest != null) {
             exportOmitted = manifest.totalOmitted();
-            boolean countOk = (manifest.declaredTrips == tripEntriesSeen);
+            boolean countOk = (manifest.declaredTrips == validTripEntries) && (rejected == 0);
             boolean namesOk = manifest.tripNames.isEmpty() || manifest.tripNames.equals(seenTripNames);
             if (!countOk || !namesOk) {
                 manifestMismatch = true;

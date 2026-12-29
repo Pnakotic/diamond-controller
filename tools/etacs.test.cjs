@@ -432,4 +432,37 @@ check(elements.result.textContent.includes('WARNING (Before): Unsupported ETACS 
   && elements.result.textContent.includes('WARNING (After): Unsupported ETACS part 8637A322'),
   '#219 compare.html must show unsupported-part warning on Compare: ' + elements.result.textContent);
 
-console.log('ETACS comparison, .kon/.cuf CRC, 172-field Variant, and #73/#80/#218/#219 audit tests passed.');
+// #261: Valid-CRC .kon/.cuf with empty ETACS part number must still emit inspection-only & mismatch warnings
+const blankPartKonA = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '', varHexA);
+const blankPartKonB = encodeSyntheticCodingFile('JMBXNGA2WCZ000001', '', varHexB);
+const decBlank = Etacs.decodeCodingFile(blankPartKonA, 'blank.kon');
+check(decBlank.sourceType === 'coding_file' && decBlank.part === '' && !decBlank.supportedPart && decBlank.integrityValid,
+  '#261 fixture must decode as valid-CRC coding_file with empty part');
+
+elements.clear.onclick();
+elements.bank.value = 'AUTO';
+elements.fileBefore.files = [{name: 'blank.kon', bytes: blankPartKonA}];
+elements.fileBefore.onchange();
+elements.decode.onclick();
+check(elements.result.textContent.includes('ETACS part: (MISSING — UNSUPPORTED / inspection only)'),
+  '#261 Decode must warn on missing ETACS part: ' + elements.result.textContent);
+
+elements.fileAfter.files = [{name: 'blank2.kon', bytes: blankPartKonB}];
+elements.fileAfter.onchange();
+elements.compare.onclick();
+check(elements.result.textContent.includes('WARNING (Before): Missing ETACS part number')
+  && elements.result.textContent.includes('WARNING (After): Missing ETACS part number'),
+  '#261 Compare must warn on missing ETACS part for both files: ' + elements.result.textContent);
+
+elements.clear.onclick();
+elements.bank.value = 'AUTO';
+elements.fileBefore.files = [{name: 'known.kon', bytes: konA}];
+elements.fileBefore.onchange();
+elements.fileAfter.files = [{name: 'blank.kon', bytes: blankPartKonA}];
+elements.fileAfter.onchange();
+elements.compare.onclick();
+check(elements.result.textContent.includes('WARNING (After): Missing ETACS part number')
+  && elements.result.textContent.includes('WARNING: ETACS part number mismatch (8637A644 vs missing)'),
+  '#261 Compare must warn on known vs missing ETACS part mismatch: ' + elements.result.textContent);
+
+console.log('ETACS comparison, .kon/.cuf CRC, 172-field Variant, and #73/#80/#218/#219/#261 audit tests passed.');

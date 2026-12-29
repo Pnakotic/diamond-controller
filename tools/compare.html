@@ -189,7 +189,11 @@ function headerFor(parsed, bank, bytes) {
   lines.push('Bank: ' + bank + ' (' + bytes.length + ' bytes · CRC ' + Etacs.crc16(hex) + ')');
   if (parsed.fileName) lines.push('File: ' + parsed.fileName);
   if (parsed.sourceType === 'raw_hex') lines.push('Source: Raw hex (unverified)');
-  if (parsed.part) lines.push('ETACS part: ' + parsed.part + (parsed.supportedPart ? ' (supported)' : ' (UNSUPPORTED — inspection only)'));
+  if (parsed.part) {
+    lines.push('ETACS part: ' + parsed.part + (parsed.supportedPart ? ' (supported)' : ' (UNSUPPORTED — inspection only)'));
+  } else if (parsed.sourceType === 'coding_file') {
+    lines.push('ETACS part: (MISSING — UNSUPPORTED / inspection only)');
+  }
   if (parsed.maskedVin) lines.push('VIN (masked): ' + parsed.maskedVin);
   for (const line of integrityLines(parsed, bank, '')) lines.push(line);
   return lines.join('\n');
@@ -238,12 +242,19 @@ byId('compare').onclick = () => {
     ];
     if (parsedA.part && !parsedA.supportedPart) {
       warnings.push('WARNING (Before): Unsupported ETACS part ' + parsedA.part + ' — decoded field names are based on 8637A64x and are for inspection only.');
+    } else if (parsedA.sourceType === 'coding_file' && !parsedA.part) {
+      warnings.push('WARNING (Before): Missing ETACS part number in coding file — decoded field names are based on 8637A64x and are for inspection only.');
     }
     if (parsedB.part && !parsedB.supportedPart) {
       warnings.push('WARNING (After): Unsupported ETACS part ' + parsedB.part + ' — decoded field names are based on 8637A64x and are for inspection only.');
+    } else if (parsedB.sourceType === 'coding_file' && !parsedB.part) {
+      warnings.push('WARNING (After): Missing ETACS part number in coding file — decoded field names are based on 8637A64x and are for inspection only.');
     }
     if (parsedA.part && parsedB.part && parsedA.part !== parsedB.part) {
       warnings.push('WARNING: Different ETACS part numbers (' + parsedA.part + ' vs ' + parsedB.part + ').');
+    } else if ((parsedA.part && parsedB.sourceType === 'coding_file' && !parsedB.part)
+        || (parsedB.part && parsedA.sourceType === 'coding_file' && !parsedA.part)) {
+      warnings.push('WARNING: ETACS part number mismatch (' + (parsedA.part || 'missing') + ' vs ' + (parsedB.part || 'missing') + ').');
     }
     if (warnings.length) {
       parts.push(warnings.join('\n'));
