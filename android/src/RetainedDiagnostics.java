@@ -24,6 +24,8 @@ final class RetainedDiagnostics {
     static final String PENDING_PDF_FILE = "pending_inspection_report.pdf";
     static final String PENDING_MD_FILE = "pending_inspection_report.md";
     static final String PENDING_GPX_FILE = "pending_trip_track.gpx";
+    static final String PENDING_TXT_FILE = "pending_diag_export.txt";
+    static final String PENDING_ZIP_FILE = "pending_vault_backup.zip";
     private static final String CACHE_MAGIC = "DC_CACHE_V1:";
 
     static final class Snapshot {
@@ -38,12 +40,15 @@ final class RetainedDiagnostics {
         final InspectionReport.Report inspection;
         final ReadinessAssistant.Report readinessAssist;
         final TripRecorder.TripSummary tripSummary;
+        final EnhancedEngineScan.Report enhancedEngine;
+        final EtacsLiveData.Report etacsLive;
 
         Snapshot(long token, MultiEcuScan.Report health, ObdReadiness.Report readiness,
                  VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
                  ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
                  AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
-                 ReadinessAssistant.Report readinessAssist, TripRecorder.TripSummary tripSummary) {
+                 ReadinessAssistant.Report readinessAssist, TripRecorder.TripSummary tripSummary,
+                 EnhancedEngineScan.Report enhancedEngine, EtacsLiveData.Report etacsLive) {
             this.token = token;
             this.health = health;
             this.readiness = readiness;
@@ -55,6 +60,8 @@ final class RetainedDiagnostics {
             this.inspection = inspection;
             this.readinessAssist = readinessAssist;
             this.tripSummary = tripSummary;
+            this.enhancedEngine = enhancedEngine;
+            this.etacsLive = etacsLive;
         }
     }
 
@@ -174,15 +181,26 @@ final class RetainedDiagnostics {
                            ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
                            AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
                            ReadinessAssistant.Report readinessAssist, TripRecorder.TripSummary tripSummary) {
+        return save(health, readiness, telemetry, liveLog, vehicleInfo, battery,
+                adapterProfile, inspection, readinessAssist, tripSummary, null, null);
+    }
+
+    synchronized long save(MultiEcuScan.Report health, ObdReadiness.Report readiness,
+                           VehicleCheck.TelemetryFrame telemetry, LiveSessionLog liveLog,
+                           ObdVehicleInfo.Report vehicleInfo, BatteryTest.Report battery,
+                           AdapterProfiler.Report adapterProfile, InspectionReport.Report inspection,
+                           ReadinessAssistant.Report readinessAssist, TripRecorder.TripSummary tripSummary,
+                           EnhancedEngineScan.Report enhancedEngine, EtacsLiveData.Report etacsLive) {
         if (health == null && readiness == null && telemetry == null && liveLog == null
                 && vehicleInfo == null && battery == null && adapterProfile == null
-                && inspection == null && readinessAssist == null && tripSummary == null) {
+                && inspection == null && readinessAssist == null && tripSummary == null
+                && enhancedEngine == null && etacsLive == null) {
             current = null;
             return 0L;
         }
         long token = nextToken++;
         current = new Snapshot(token, health, readiness, telemetry, liveLog, vehicleInfo, battery,
-                adapterProfile, inspection, readinessAssist, tripSummary);
+                adapterProfile, inspection, readinessAssist, tripSummary, enhancedEngine, etacsLive);
         return token;
     }
 
@@ -289,6 +307,26 @@ final class RetainedDiagnostics {
     }
     static void clearPendingGpx(File cacheDir) {
         clearCacheFile(cacheDir, PENDING_GPX_FILE);
+    }
+
+    static boolean writePendingText(File cacheDir, byte[] txtBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_TXT_FILE, txtBytes, reqCode);
+    }
+    static byte[] readPendingText(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_TXT_FILE, 8 * 1024 * 1024, expectedReqCode);
+    }
+    static void clearPendingText(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_TXT_FILE);
+    }
+
+    static boolean writePendingZip(File cacheDir, byte[] zipBytes, int reqCode) {
+        return writeCacheFile(cacheDir, PENDING_ZIP_FILE, zipBytes, reqCode);
+    }
+    static byte[] readPendingZip(File cacheDir, int expectedReqCode) {
+        return readCacheFile(cacheDir, PENDING_ZIP_FILE, 64 * 1024 * 1024, expectedReqCode);
+    }
+    static void clearPendingZip(File cacheDir) {
+        clearCacheFile(cacheDir, PENDING_ZIP_FILE);
     }
 
     /**

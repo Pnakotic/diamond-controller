@@ -407,6 +407,8 @@ final class TripRecorder {
         final String savedFileName;
         final boolean compacted;
         final boolean truncated;
+        final String notes;
+        final String tags;
 
         TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
                     String adapterInfo, String profileKey, String maskedVin, String supportedPids,
@@ -437,7 +439,7 @@ final class TripRecorder {
                     fuelCoveragePct, fuelCoveragePct, gpsCoveragePct,
                     speedZoneMs, rpmBandMs,
                     channels, alertEvents, alertEvents == null ? 0 : alertEvents.size(),
-                    samples, savedFileName, compacted, truncated);
+                    samples, savedFileName, compacted, truncated, "", "");
         }
 
         TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
@@ -455,6 +457,39 @@ final class TripRecorder {
                     long[] speedZoneMs, long[] rpmBandMs,
                     Map<String, ChannelStats> channels, List<AlertEvent> alertEvents, int totalObservedAlerts,
                     List<Sample> samples, String savedFileName, boolean compacted, boolean truncated) {
+            this(tripId, appVersion, startedIso, endedIso, stopReason,
+                    adapterInfo, profileKey, maskedVin, supportedPids,
+                    startMilSummary, endMilSummary, fuelType,
+                    durationMs, movingTimeMs, idleTimeMs,
+                    totalSamples, gpsFixCount, sampleRateHz,
+                    gpsDistanceKm, obdDistanceKm, distanceKm, distanceSource,
+                    avgSpeedKmh, avgMovingSpeedKmh, maxSpeedKmh, maxGpsSpeedKmh,
+                    hasSpeedoOffset, speedoOffsetPct,
+                    hasAltitude, elevationGainM, elevationLossM,
+                    minAltitudeM, maxAltitudeM,
+                    estimatedFuelLiters, avgFuelL100Km, fuelSource,
+                    fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
+                    speedZoneMs, rpmBandMs,
+                    channels, alertEvents, totalObservedAlerts,
+                    samples, savedFileName, compacted, truncated, "", "");
+        }
+
+        TripSummary(String tripId, String appVersion, String startedIso, String endedIso, String stopReason,
+                    String adapterInfo, String profileKey, String maskedVin, String supportedPids,
+                    String startMilSummary, String endMilSummary, FuelType fuelType,
+                    long durationMs, long movingTimeMs, long idleTimeMs,
+                    int totalSamples, int gpsFixCount, double sampleRateHz,
+                    double gpsDistanceKm, double obdDistanceKm, double distanceKm, String distanceSource,
+                    double avgSpeedKmh, double avgMovingSpeedKmh, double maxSpeedKmh, double maxGpsSpeedKmh,
+                    boolean hasSpeedoOffset, double speedoOffsetPct,
+                    boolean hasAltitude, double elevationGainM, double elevationLossM,
+                    double minAltitudeM, double maxAltitudeM,
+                    double estimatedFuelLiters, double avgFuelL100Km, String fuelSource,
+                    int fuelCoveragePct, int pairedFuelDistCoveragePct, int gpsCoveragePct,
+                    long[] speedZoneMs, long[] rpmBandMs,
+                    Map<String, ChannelStats> channels, List<AlertEvent> alertEvents, int totalObservedAlerts,
+                    List<Sample> samples, String savedFileName, boolean compacted, boolean truncated,
+                    String notes, String tags) {
             this.tripId = tripId == null ? "" : tripId;
             this.appVersion = appVersion == null ? InspectionReport.APP_VERSION : appVersion;
             this.startedIso = startedIso == null ? "" : startedIso;
@@ -512,6 +547,8 @@ final class TripRecorder {
             this.savedFileName = savedFileName == null ? "" : savedFileName;
             this.compacted = compacted || (totalSamples > this.samples.size() && !truncated);
             this.truncated = truncated;
+            this.notes = notes == null ? "" : notes.trim();
+            this.tags = normalizeTags(tags);
         }
 
         TripSummary withSavedFileName(String fileName) {
@@ -522,7 +559,24 @@ final class TripRecorder {
                     maxSpeedKmh, maxGpsSpeedKmh, hasSpeedoOffset, speedoOffsetPct,
                     hasAltitude, elevationGainM, elevationLossM, minAltitudeM, maxAltitudeM,
                     estimatedFuelLiters, avgFuelL100Km, fuelSource, fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
-                    speedZoneMs, rpmBandMs, channels, alertEvents, totalObservedAlerts, samples, fileName, compacted, truncated);
+                    speedZoneMs, rpmBandMs, channels, alertEvents, totalObservedAlerts, samples, fileName, compacted, truncated,
+                    notes, tags);
+        }
+
+        TripSummary withNotesAndTags(String newNotes, String newTags) {
+            return new TripSummary(tripId, appVersion, startedIso, endedIso, stopReason,
+                    adapterInfo, profileKey, maskedVin, supportedPids, startMilSummary, endMilSummary, fuelType,
+                    durationMs, movingTimeMs, idleTimeMs, totalSamples, gpsFixCount, sampleRateHz,
+                    gpsDistanceKm, obdDistanceKm, distanceKm, distanceSource, avgSpeedKmh, avgMovingSpeedKmh,
+                    maxSpeedKmh, maxGpsSpeedKmh, hasSpeedoOffset, speedoOffsetPct,
+                    hasAltitude, elevationGainM, elevationLossM, minAltitudeM, maxAltitudeM,
+                    estimatedFuelLiters, avgFuelL100Km, fuelSource, fuelCoveragePct, pairedFuelDistCoveragePct, gpsCoveragePct,
+                    speedZoneMs, rpmBandMs, channels, alertEvents, totalObservedAlerts, samples, savedFileName, compacted, truncated,
+                    newNotes, newTags);
+        }
+
+        List<String> tagList() {
+            return splitTags(tags);
         }
 
         /** Formats vehicle title without duplicating maskedVin when profileKey already embeds it (#119). */
@@ -701,10 +755,20 @@ final class TripRecorder {
         final boolean complete;
         final boolean truncated;
         final long lastModified;
+        final String notes;
+        final String tags;
 
         SavedTripEntry(File file, String startedIso, String profileKey, String headline,
                        long durationMs, double distanceKm, int totalSamples, int retainedSamples,
                        int gpsFixCount, int alertCount, boolean complete, boolean truncated) {
+            this(file, startedIso, profileKey, headline, durationMs, distanceKm, totalSamples,
+                    retainedSamples, gpsFixCount, alertCount, complete, truncated, "", "");
+        }
+
+        SavedTripEntry(File file, String startedIso, String profileKey, String headline,
+                       long durationMs, double distanceKm, int totalSamples, int retainedSamples,
+                       int gpsFixCount, int alertCount, boolean complete, boolean truncated,
+                       String notes, String tags) {
             this.file = file;
             this.fileName = file.getName();
             this.startedIso = startedIso == null ? "" : startedIso;
@@ -719,6 +783,8 @@ final class TripRecorder {
             this.complete = complete;
             this.truncated = truncated;
             this.lastModified = file.lastModified();
+            this.notes = notes == null ? "" : notes.trim();
+            this.tags = normalizeTags(tags);
         }
     }
 
@@ -1461,16 +1527,34 @@ final class TripRecorder {
 
     static File saveToDirectory(File tripsDir, TripSummary trip) {
         if (tripsDir == null || trip == null) return null;
+        if (!tripsDir.exists() && !tripsDir.mkdirs()) return null;
+        if (!tripsDir.isDirectory()) return null;
+        String baseName = trip.suggestedFileName("");
+        File out = uniqueTripFile(tripsDir, baseName);
+        if (out == null) return null;
+        return writeTripFile(out, trip) ? out : null;
+    }
+
+    /**
+     * Atomically updates notes and tags on an existing saved .dctrip file in place,
+     * preserving the exact filename and every recorded sample, channel, and alert.
+     */
+    static boolean updateTripMetadata(File tripFile, String notes, String tags) {
+        if (tripFile == null || !tripFile.isFile()) return false;
+        TripSummary existing = loadFromFile(tripFile);
+        if (existing == null || existing.truncated) return false;
+        TripSummary updated = existing.withNotesAndTags(notes, tags);
+        return writeTripFile(tripFile, updated);
+    }
+
+    private static boolean writeTripFile(File out, TripSummary trip) {
+        if (out == null || trip == null) return false;
+        File dir = out.getParentFile();
+        if (dir == null) return false;
         File tmp = null;
         try {
-            if (!tripsDir.exists() && !tripsDir.mkdirs()) return null;
-            if (!tripsDir.isDirectory()) return null;
-
-            String baseName = trip.suggestedFileName("");
-            File out = uniqueTripFile(tripsDir, baseName);
-            if (out == null) return null;
-
-            tmp = new File(tripsDir, "." + out.getName() + "." + System.nanoTime() + ".tmp");
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            tmp = new File(dir, "." + out.getName() + "." + System.nanoTime() + ".tmp");
             try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8))) {
                 w.write(FORMAT_V3 + "\n");
                 writeMeta(w, "tripId", trip.tripId);
@@ -1518,6 +1602,12 @@ final class TripRecorder {
                 writeMeta(w, "totalObservedAlerts", Integer.toString(trip.totalObservedAlerts));
                 writeMeta(w, "speedZoneMs", trip.speedZoneMs[0] + "," + trip.speedZoneMs[1] + "," + trip.speedZoneMs[2] + "," + trip.speedZoneMs[3]);
                 writeMeta(w, "rpmBandMs", trip.rpmBandMs[0] + "," + trip.rpmBandMs[1] + "," + trip.rpmBandMs[2] + "," + trip.rpmBandMs[3]);
+                if (!trip.tags.isEmpty()) {
+                    writeMeta(w, "tags", trip.tags);
+                }
+                if (!trip.notes.isEmpty()) {
+                    w.write("notes\t" + encodeMultilineMeta(trip.notes) + "\n");
+                }
 
                 w.write("#CHANNELS\n");
                 for (ChannelStats cs : trip.channels.values()) {
@@ -1565,12 +1655,12 @@ final class TripRecorder {
 
             if (!tmp.renameTo(out)) {
                 tmp.delete();
-                return null;
+                return false;
             }
-            return out;
+            return true;
         } catch (IOException | RuntimeException e) {
             if (tmp != null && tmp.exists()) tmp.delete();
-            return null;
+            return false;
         }
     }
 
@@ -1675,7 +1765,8 @@ final class TripRecorder {
                 head = "[Partial / Truncated: " + sampleRows + " rows] " + head;
             }
             return new SavedTripEntry(f, meta.get("startedIso"), meta.get("profileKey"),
-                    head, dur, dist, total, sampleRows, gpsN, observedAlerts, complete, !complete);
+                    head, dur, dist, total, sampleRows, gpsN, observedAlerts, complete, !complete,
+                    decodeMultilineMeta(meta.get("notes")), meta.get("tags"));
         } catch (IOException | RuntimeException e) {
             return null;
         }
@@ -1853,7 +1944,8 @@ final class TripRecorder {
                     fuelCov, pairedCov,
                     (int) parseLong(meta.get("gpsCoveragePct"), 0L),
                     parseLongArray4(meta.get("speedZoneMs")), parseLongArray4(meta.get("rpmBandMs")),
-                    chMap, alerts, observedAlerts, loadedSamples, f.getName(), wasCompacted, truncated);
+                    chMap, alerts, observedAlerts, loadedSamples, f.getName(), wasCompacted, truncated,
+                    decodeMultilineMeta(meta.get("notes")), meta.get("tags"));
         } catch (IOException | RuntimeException e) {
             return null;
         }
@@ -1861,6 +1953,62 @@ final class TripRecorder {
 
     static boolean deleteTrip(File f) {
         return f != null && f.isFile() && f.delete();
+    }
+
+    static String normalizeTags(String raw) {
+        List<String> list = splitTags(raw);
+        if (list.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(list.get(i));
+        }
+        return sb.toString();
+    }
+
+    static List<String> splitTags(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return Collections.emptyList();
+        List<String> out = new ArrayList<>();
+        Set<String> seenLower = new HashSet<>();
+        for (String part : raw.split("[,;]")) {
+            String t = cleanTab(part).trim();
+            if (t.isEmpty()) continue;
+            if (t.length() > 32) t = t.substring(0, 32).trim();
+            String key = t.toLowerCase(Locale.ROOT);
+            if (!t.isEmpty() && seenLower.add(key)) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    static String encodeMultilineMeta(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\') sb.append("\\\\");
+            else if (c == '\n') sb.append("\\n");
+            else if (c == '\r') continue;
+            else if (c == '\t') sb.append(' ');
+            else sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    static String decodeMultilineMeta(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length()) {
+                char nxt = s.charAt(i + 1);
+                if (nxt == 'n') { sb.append('\n'); i++; continue; }
+                if (nxt == '\\') { sb.append('\\'); i++; continue; }
+            }
+            sb.append(c);
+        }
+        return sb.toString().trim();
     }
 
     // =========================================================================

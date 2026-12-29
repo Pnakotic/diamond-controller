@@ -98,6 +98,7 @@ final class MapProjection {
     static final class Viewport {
         final int zoom;
         final int tileZoom;
+        final double zoomScale;
         final double widthPx;
         final double heightPx;
         final double centerWorldX;
@@ -113,28 +114,34 @@ final class MapProjection {
 
         Viewport(int zoom, double widthPx, double heightPx,
                  double centerWorldX, double centerWorldY, double midLat) {
-            this(zoom, zoom, widthPx, heightPx, centerWorldX, centerWorldY, midLat,
+            this(zoom, zoom, 1.0, widthPx, heightPx, centerWorldX, centerWorldY, midLat,
                     (centerWorldX / (TILE_SIZE * (double) (1 << zoom))) * 360.0 - 180.0);
         }
 
         Viewport(int zoom, int tileZoom, double widthPx, double heightPx,
                  double centerWorldX, double centerWorldY, double midLat, double centerLon) {
+            this(zoom, tileZoom, 1.0, widthPx, heightPx, centerWorldX, centerWorldY, midLat, centerLon);
+        }
+
+        Viewport(int zoom, int tileZoom, double zoomScale, double widthPx, double heightPx,
+                 double centerWorldX, double centerWorldY, double midLat, double centerLon) {
             this.zoom = zoom;
             this.tileZoom = Math.max(MIN_ZOOM, Math.min(zoom, tileZoom));
+            this.zoomScale = Math.max(0.5, Math.min(16.0, zoomScale));
             this.widthPx = widthPx;
             this.heightPx = heightPx;
             this.centerWorldX = centerWorldX;
             this.centerWorldY = centerWorldY;
-            this.originWorldX = centerWorldX - widthPx * 0.5;
-            this.originWorldY = centerWorldY - heightPx * 0.5;
+            this.originWorldX = centerWorldX - (widthPx * 0.5) / this.zoomScale;
+            this.originWorldY = centerWorldY - (heightPx * 0.5) / this.zoomScale;
             this.midLat = midLat;
             this.centerLon = centerLon;
             int maxT = 1 << this.tileZoom;
-            double tilePx = tileDrawSizePx();
-            this.tileX0 = (int) Math.floor(originWorldX / tilePx);
-            this.tileX1 = (int) Math.floor((originWorldX + widthPx) / tilePx);
-            this.tileY0 = Math.max(0, (int) Math.floor(originWorldY / tilePx));
-            this.tileY1 = Math.min(maxT - 1, (int) Math.floor((originWorldY + heightPx) / tilePx));
+            double baseTileWorldPx = TILE_SIZE * (double) (1 << (this.zoom - this.tileZoom));
+            this.tileX0 = (int) Math.floor(originWorldX / baseTileWorldPx);
+            this.tileX1 = (int) Math.floor((originWorldX + widthPx / this.zoomScale) / baseTileWorldPx);
+            this.tileY0 = Math.max(0, (int) Math.floor(originWorldY / baseTileWorldPx));
+            this.tileY1 = Math.min(maxT - 1, (int) Math.floor((originWorldY + heightPx / this.zoomScale) / baseTileWorldPx));
         }
 
         /**
@@ -188,17 +195,74 @@ final class MapProjection {
 
             int budget = Math.max(1, maxTiles);
             int chosenTileZoom = routeZoom;
-            Viewport best = new Viewport(routeZoom, chosenTileZoom, widthPx, heightPx, cx, cy, midLat, centerLon);
+            Viewport best = new Viewport(routeZoom, chosenTileZoom, 1.0, widthPx, heightPx, cx, cy, midLat, centerLon);
             while (best.tileCount() > budget && chosenTileZoom > MIN_ZOOM) {
                 chosenTileZoom--;
-                best = new Viewport(routeZoom, chosenTileZoom, widthPx, heightPx, cx, cy, midLat, centerLon);
+                best = new Viewport(routeZoom, chosenTileZoom, 1.0, widthPx, heightPx, cx, cy, midLat, centerLon);
             }
             return best;
         }
 
-        /** Viewport pixels spanned by one tile at tileZoom (256 when tileZoom == zoom, 512 when tileZoom == zoom - 1, etc.). */
+        /**
+         * Applies interactive pinch-zoom (userScale in [1.0, 8.0]) and screen-pixel pan offset
+         * (+panX shifts map right, +panY shifts map down) while stepping integer zoom and tileZoom
+         * cleanly so high-detail street tiles load as the user zooms in.
+         */
+        Viewport transformed(double userScale, double panX, double panY, int maxTiles) {
+            double clampedScale = Math.max(1.0, Math.min(8.0, userScale));
+            if (Math.abs(clampedScale - 1.0) < 1e-4 && Math.abs(panX) < 1e-3 && Math.abs(panY) < 1e-3) {
+                return this;
+            }
+            int extraZ = (int) Math.floor(Math.log(clampedScale) / Math.log(2.0));
+            int newZoom = Math.min(MAX_ZOOM, zoom + Math.max(0, extraZ));
+            double zFactor = (double) (1 << (newZoom - zoom));
+            double remScale = clampedScale / zFactor;
+
+            double worldSize = TILE_SIZE * (double) (1 << newZoom);
+            double newCx = centerWorldX * zFactor - (panX / remScale);
+            double newCy = Math.max(0.0, Math.min(worldSize, centerWorldY * zFactor - (panY / remScale)));
+
+            double rawLon = (newCx / worldSize) * 360.0 - 180.0;
+            double newCenterLon = nearestLon(rawLon, centerLon);
+            double mercY = Math.PI * (1.0 - 2.0 * (newCy / worldSize));
+            double newMidLat = clampLat(Math.toDegrees(Math.atan(Math.sinh(mercY))));
+
+            int budget = Math.max(1, maxTiles);
+            int chosenTileZoom = newZoom;
+            Viewport best = new Viewport(newZoom, chosenTileZoom, remScale, widthPx, heightPx,
+                    newCx, newCy, newMidLat, newCenterLon);
+            while (best.tileCount() > budget && chosenTileZoom > MIN_ZOOM) {
+                chosenTileZoom--;
+                best = new Viewport(newZoom, chosenTileZoom, remScale, widthPx, heightPx,
+                        newCx, newCy, newMidLat, newCenterLon);
+            }
+            return best;
+        }
+
+        /**
+         * Returns the index of the route point {lat, lon, ...} closest to screen coordinates
+         * (tapX, tapY) within maxDistPx, or -1 if no point lies within hit radius.
+         */
+        int nearestPointIndex(List<double[]> latLonPts, double tapX, double tapY, double maxDistPx) {
+            if (latLonPts == null || latLonPts.isEmpty() || maxDistPx <= 0.0) return -1;
+            double bestDistSq = maxDistPx * maxDistPx;
+            int bestIdx = -1;
+            for (int i = 0; i < latLonPts.size(); i++) {
+                double[] p = latLonPts.get(i);
+                double dx = projectX(p[1]) - tapX;
+                double dy = projectY(p[0]) - tapY;
+                double dSq = dx * dx + dy * dy;
+                if (dSq <= bestDistSq) {
+                    bestDistSq = dSq;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+
+        /** Viewport pixels spanned by one tile at tileZoom. */
         double tileDrawSizePx() {
-            return TILE_SIZE * (double) (1 << (zoom - tileZoom));
+            return TILE_SIZE * (double) (1 << (zoom - tileZoom)) * zoomScale;
         }
 
         int tileCount() {
@@ -208,25 +272,27 @@ final class MapProjection {
 
         double projectX(double lon) {
             double adjLon = nearestLon(lon, centerLon);
-            return lonToWorldX(adjLon, zoom) - originWorldX;
+            return (lonToWorldX(adjLon, zoom) - originWorldX) * zoomScale;
         }
 
         double projectY(double lat) {
-            return latToWorldY(lat, zoom) - originWorldY;
+            return (latToWorldY(lat, zoom) - originWorldY) * zoomScale;
         }
 
         double tileLeftPx(int tx) {
-            return tx * tileDrawSizePx() - originWorldX;
+            double baseTileWorldPx = TILE_SIZE * (double) (1 << (zoom - tileZoom));
+            return (tx * baseTileWorldPx - originWorldX) * zoomScale;
         }
 
         double tileTopPx(int ty) {
-            return ty * tileDrawSizePx() - originWorldY;
+            double baseTileWorldPx = TILE_SIZE * (double) (1 << (zoom - tileZoom));
+            return (ty * baseTileWorldPx - originWorldY) * zoomScale;
         }
 
         /** Ground resolution in meters per viewport pixel at midLat. */
         double metersPerPx() {
             double cosLat = Math.max(0.15, Math.cos(Math.toRadians(midLat)));
-            return (156543.03392 * cosLat) / (double) (1 << zoom);
+            return (156543.03392 * cosLat) / ((double) (1 << zoom) * zoomScale);
         }
     }
 }

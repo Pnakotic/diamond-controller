@@ -125,6 +125,12 @@ final class TripReport {
         if (!boostNote.isEmpty()) {
             pdf.drawKeyValue("Boost measurement note", boostNote);
         }
+        if (!t.tags.isEmpty()) {
+            pdf.drawKeyValue("Tags", t.tags);
+        }
+        if (!t.notes.isEmpty()) {
+            pdf.drawKeyValue("Notes", t.notes);
+        }
 
         // Route Heatmaps (Vector GPS Track + optional embedded OSM street background)
         if (t.hasGpsTrack()) {
@@ -358,6 +364,17 @@ final class TripReport {
         if (!boostNote.isEmpty()) {
             h.append("<div style=\"background:#fffbeb;border:1px solid #f59e0b;color:#78350f;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:12.5px\"><strong>Boost measurement range note:</strong> ")
              .append(InspectionReport.escapeHtml(boostNote)).append("</div>\n");
+        }
+        if (!t.tags.isEmpty() || !t.notes.isEmpty()) {
+            h.append("<div style=\"background:#fff;border:1px solid #d5e2e8;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:13px;color:#17323d\">");
+            if (!t.tags.isEmpty()) {
+                h.append("<div><strong>Tags:</strong> ").append(InspectionReport.escapeHtml(t.tags)).append("</div>");
+            }
+            if (!t.notes.isEmpty()) {
+                h.append("<div style=\"margin-top:4px;white-space:pre-wrap\"><strong>Notes:</strong> ")
+                 .append(InspectionReport.escapeHtml(t.notes)).append("</div>");
+            }
+            h.append("</div>\n");
         }
 
         // Interactive Route Heatmap + Scrubber HUD
@@ -608,6 +625,12 @@ final class TripReport {
         String boostNote = t.boostMeasurementNote();
         if (!boostNote.isEmpty()) {
             md.append("| Boost measurement note | ").append(InspectionReport.escapeMd(boostNote)).append(" |\n");
+        }
+        if (!t.tags.isEmpty()) {
+            md.append("| Tags | ").append(InspectionReport.escapeMd(t.tags)).append(" |\n");
+        }
+        if (!t.notes.isEmpty()) {
+            md.append("| Notes | ").append(InspectionReport.escapeMd(t.notes.replace('\n', ' '))).append(" |\n");
         }
         md.append('\n');
 
