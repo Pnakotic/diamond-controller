@@ -57,7 +57,11 @@ final class TripReport {
     private TripReport() {}
 
     static byte[] htmlBytes(TripRecorder.TripSummary trip) {
-        return formatHtml(trip).getBytes(StandardCharsets.UTF_8);
+        return formatHtml(trip, null).getBytes(StandardCharsets.UTF_8);
+    }
+
+    static byte[] htmlBytes(TripRecorder.TripSummary trip, PdfReportWriter.MapBackgroundImage bgMap) {
+        return formatHtml(trip, bgMap).getBytes(StandardCharsets.UTF_8);
     }
 
     static byte[] pdfBytes(TripRecorder.TripSummary trip) {
@@ -144,7 +148,7 @@ final class TripReport {
         ZipOutputStream zos = new ZipOutputStream(out);
         zos.setLevel(Deflater.DEFAULT_COMPRESSION);
         try {
-            addBundleEntry(zos, trip.suggestedFileName(".html"), htmlBytes(trip), entryTimeMs, names);
+            addBundleEntry(zos, trip.suggestedFileName(".html"), htmlBytes(trip, bgMap), entryTimeMs, names);
             addBundleEntry(zos, trip.suggestedFileName(".pdf"), pdfBytes(trip, bgMap), entryTimeMs, names);
             addBundleEntry(zos, trip.suggestedFileName(".md"), markdownBytes(trip), entryTimeMs, names);
             addBundleEntry(zos, trip.suggestedFileName(".csv"), csvBytes(trip), entryTimeMs, names);
@@ -390,10 +394,16 @@ final class TripReport {
     // =========================================================================
 
     static String formatHtml(TripRecorder.TripSummary t) {
-        StringBuilder h = new StringBuilder(24576);
+        return formatHtml(t, null);
+    }
+
+    static String formatHtml(TripRecorder.TripSummary t, PdfReportWriter.MapBackgroundImage bgMap) {
+        boolean hasEmbeddedMap = bgMap != null && bgMap.isValid();
+        StringBuilder h = new StringBuilder(hasEmbeddedMap ? 65536 : 24576);
         String docTitle = "Diamond Controller Trip Report · " + t.profileKey + " · " + t.startedIso;
         h.append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
          .append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+         .append("<meta name=\"referrer\" content=\"no-referrer-when-downgrade\">\n")
          .append("<title>").append(InspectionReport.escapeHtml(docTitle)).append("</title>\n")
          .append("<style>\n")
          .append("*{box-sizing:border-box}body{margin:0 auto;padding:20px;max-width:1120px;font:14px/1.5 system-ui,-apple-system,sans-serif;color:#12242e;background:#f2f6f8}\n")
@@ -415,9 +425,14 @@ final class TripReport {
          .append(".grad{width:160px;height:10px;border-radius:5px;background:linear-gradient(90deg,#1f70d9,#0f9e6b,#eb9914,#d12424)}\n")
          .append(".scrubber{display:flex;align-items:center;gap:12px;margin-top:12px;padding:10px 14px;background:#f4f8fa;border:1px solid #d9e5ea;border-radius:10px}\n")
          .append(".scrubber input{flex:1;accent-color:#0b3b3c}\n")
+         .append("#scrubTime{min-width:72px;font-variant-numeric:tabular-nums}\n")
+         .append("#scrubMeta{min-width:190px;text-align:right;font-size:12px;color:#546a76;font-variant-numeric:tabular-nums;white-space:nowrap}\n")
          .append(".hud{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px;margin-top:10px}\n")
-         .append(".hud-item{background:#fafcfd;border:1px solid #e0eaee;border-radius:8px;padding:6px 10px}\n")
-         .append(".hud-item .hk{font-size:10.5px;color:#546a76;font-weight:700}.hud-item .hv{font-size:14px;font-weight:700;color:#10252f}\n")
+         .append(".hud-item{background:#fafcfd;border:1px solid #e0eaee;border-radius:8px;padding:6px 10px;min-height:48px}\n")
+         .append(".hud-item.held{background:#f4f7f9;border-color:#e5edf1}\n")
+         .append(".hud-item .hk{font-size:10.5px;color:#546a76;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n")
+         .append(".hud-item .hv{font-size:14px;font-weight:700;color:#10252f;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n")
+         .append(".hud-item.held .hv{color:#6a808c}\n")
          .append(".charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}\n")
          .append(".chart-card{border:1px solid #dce7ec;border-radius:10px;padding:10px 12px;background:#fafcfd}\n")
          .append(".chart-head{display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px}\n")
@@ -497,15 +512,23 @@ final class TripReport {
              .append("<div class=\"map-wrap\"><canvas id=\"routeMap\" class=\"map\"></canvas>\n")
              .append("<div class=\"legend\"><span id=\"legMin\">0</span><div class=\"grad\"></div><span id=\"legMax\">100</span>")
              .append("<span style=\"margin-left:auto\">A = Start · B = Finish · ◆ = Peak · ▲ = Alert</span>")
-             .append("<button class=\"pill\" id=\"tileToggle\" type=\"button\">OSM Road Map: Off (Offline Vector)</button></div>")
-             .append("<div style=\"font-size:11px;color:#546a76;padding:6px 12px\">Offline vector map by default (zero external requests). Enabling OSM Road Map sends route-area tile requests to tile.openstreetmap.org.")
-             .append(" <span id=\"osmAttr\" style=\"display:none\">Map data © <a href=\"https://www.openstreetmap.org/copyright\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:#0b3b3c\">OpenStreetMap contributors (ODbL · openstreetmap.org/copyright)</a>.</span></div></div>\n");
+             .append("<button class=\"pill\" id=\"tileToggle\" type=\"button\">")
+             .append(hasEmbeddedMap ? "OSM Road Map: On (Embedded Offline)" : "OSM Road Map: Off (Offline Vector)")
+             .append("</button></div>")
+             .append("<div style=\"font-size:11px;color:#546a76;padding:6px 12px\">")
+             .append("<span id=\"osmNote\">")
+             .append(hasEmbeddedMap
+                     ? "Embedded OpenStreetMap road background (works 100% offline with zero browser tile requests)."
+                     : "Offline vector map by default (zero external requests). Enabling OSM Road Map fetches route-area OpenStreetMap tiles.")
+             .append("</span>")
+             .append(" <span id=\"osmAttr\" style=\"display:").append(hasEmbeddedMap ? "inline" : "none")
+             .append("\">Map data © <a href=\"https://www.openstreetmap.org/copyright\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:#0b3b3c\">OpenStreetMap contributors (ODbL · openstreetmap.org/copyright)</a>.</span></div></div>\n");
         } else {
             h.append("<p>No GPS track recorded for this trip (OBD-only or fewer than 2 unique GPS fixes). Interactive charts and full sensor telemetry are shown below.</p>\n");
         }
         h.append("<div class=\"scrubber\"><strong id=\"scrubTime\">0s</strong>")
          .append("<input id=\"scrubRange\" type=\"range\" min=\"0\" max=\"0\" value=\"0\">")
-         .append("<span id=\"scrubMeta\" style=\"font-size:12px;color:#546a76\">Drag to inspect any second</span></div>\n")
+         .append("<span id=\"scrubMeta\">Drag to inspect any second</span></div>\n")
          .append("<div class=\"hud\" id=\"hudGrid\"></div>\n</section>\n");
 
         // Multi-Channel Synchronized Graphs
@@ -572,7 +595,7 @@ final class TripReport {
 
         // Embedded compact JSON payload + zero-dependency interactive Canvas renderer
         h.append("<script>\nconst TRIP = ");
-        appendTripJson(h, t);
+        appendTripJson(h, t, bgMap);
         h.append(";\n")
          .append(INTERACTIVE_TRIP_JS)
          .append("\n</script>\n</body>\n</html>\n");
@@ -600,7 +623,8 @@ final class TripReport {
         h.append("</div>\n");
     }
 
-    private static void appendTripJson(StringBuilder sb, TripRecorder.TripSummary t) {
+    private static void appendTripJson(StringBuilder sb, TripRecorder.TripSummary t,
+                                       PdfReportWriter.MapBackgroundImage bgMap) {
         List<String> metrics = t.availableHeatmapMetrics();
         int n = t.samples.size();
         boolean[] keep = new boolean[n];
@@ -634,8 +658,20 @@ final class TripReport {
                 }
             }
         }
-        sb.append("{\"hasGps\":").append(t.hasGpsTrack())
-          .append(",\"metrics\":[");
+        sb.append("{\"hasGps\":").append(t.hasGpsTrack());
+        if (bgMap != null && bgMap.isValid()) {
+            MapProjection.Viewport vp = bgMap.viewport;
+            sb.append(",\"bgMap\":{\"img\":\"data:image/jpeg;base64,");
+            appendBase64(sb, bgMap.jpegBytes);
+            sb.append("\",\"w\":").append(bgMap.widthPx)
+              .append(",\"h\":").append(bgMap.heightPx)
+              .append(",\"z\":").append(vp.zoom)
+              .append(",\"ox\":").append(String.format(Locale.ROOT, "%.4f", vp.originWorldX))
+              .append(",\"oy\":").append(String.format(Locale.ROOT, "%.4f", vp.originWorldY))
+              .append(",\"zs\":").append(String.format(Locale.ROOT, "%.6f", vp.zoomScale))
+              .append('}');
+        }
+        sb.append(",\"metrics\":[");
         for (int i = 0; i < metrics.size(); i++) {
             if (i > 0) sb.append(',');
             String m = metrics.get(i);
@@ -677,6 +713,26 @@ final class TripReport {
             sb.append("]}");
         }
         sb.append("]}");
+    }
+
+    private static final char[] B64_ALPHA =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+
+    /** API-23-compatible Base64 encoder (avoids java.util.Base64 which requires Android API 26+). */
+    private static void appendBase64(StringBuilder sb, byte[] data) {
+        if (data == null || data.length == 0) return;
+        int len = data.length;
+        sb.ensureCapacity(sb.length() + ((len + 2) / 3) * 4);
+        int i = 0;
+        while (i < len) {
+            int b0 = data[i++] & 0xFF;
+            int b1 = (i < len) ? (data[i++] & 0xFF) : -1;
+            int b2 = (i < len) ? (data[i++] & 0xFF) : -1;
+            sb.append(B64_ALPHA[b0 >> 2]);
+            sb.append(B64_ALPHA[((b0 & 0x03) << 4) | (b1 >= 0 ? (b1 >> 4) : 0)]);
+            sb.append(b1 >= 0 ? B64_ALPHA[((b1 & 0x0F) << 2) | (b2 >= 0 ? (b2 >> 6) : 0)] : '=');
+            sb.append(b2 >= 0 ? B64_ALPHA[b2 & 0x3F] : '=');
+        }
     }
 
     // =========================================================================
@@ -952,13 +1008,22 @@ final class TripReport {
         return sb.toString();
     }
 
-    // Zero-dependency interactive Canvas Route Heatmap (offline vector by default, #108) + opt-in OSM tile overlay + Synchronized Time-Based Charts (#112) + Scrubber HUD
+    // Zero-dependency interactive Canvas Route Heatmap (offline vector by default, embedded offline OSM when provided,
+    // or file://-compatible OSM tile overlay) + Synchronized Time-Based Charts (#112) + Fixed-Slot Sample-and-Hold HUD
     private static final String INTERACTIVE_TRIP_JS =
             "(function(){\n"
             + "const pts = TRIP.pts || [], metrics = TRIP.metrics || [], alerts = TRIP.alerts || [];\n"
+            + "const bgMap = TRIP.bgMap && TRIP.bgMap.img ? TRIP.bgMap : null;\n"
             + "const CHART_PL = 38, CHART_PR = 8, CHART_PT = 8, CHART_PB = 20;\n"
             + "let activeMetric = 0, selectedIdx = pts.length ? pts.length - 1 : 0, osmMode = false;\n"
+            + "let bgImg = null;\n"
+            + "if(bgMap){osmMode=true;bgImg=new Image();bgImg.onload=()=>{if(osmMode)renderMap();};bgImg.src=bgMap.img;}\n"
+            + "const isFileProto = (typeof window!=='undefined' && window.location && window.location.protocol==='file:');\n"
+            + "const tileTemplates = isFileProto\n"
+            + "  ? ['https://tile.openstreetmap.de/{z}/{x}/{y}.png','https://a.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png']\n"
+            + "  : ['https://tile.openstreetmap.org/{z}/{x}/{y}.png','https://tile.openstreetmap.de/{z}/{x}/{y}.png'];\n"
             + "const tileCache = new Map();\n"
+            + "let tileFailed = 0;\n"
             + "function fmtDur(s){s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),r=s%60;return h?`${h}h ${String(m).padStart(2,'0')}m ${String(r).padStart(2,'0')}s`:m?`${m}m ${String(r).padStart(2,'0')}s`:`${r}s`;}\n"
             + "function heatRgb(t){t=Math.max(0,Math.min(1,t));let r,g,b;if(t<0.33){const u=t/0.33;r=31*(1-u)+15*u;g=112*(1-u)+158*u;b=217*(1-u)+107*u;}else if(t<0.67){const u=(t-0.33)/0.34;r=15*(1-u)+235*u;g=158*(1-u)+153*u;b=107*(1-u)+20*u;}else{const u=(t-0.67)/0.33;r=235*(1-u)+209*u;g=153*(1-u)+36*u;b=20*(1-u)+36*u;}return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;}\n"
             + "function lon2x(lon,z){return (lon+180)/360*Math.pow(2,z);}\n"
@@ -974,10 +1039,58 @@ final class TripReport {
             + "if(scrub && pts.length){scrub.max=String(pts.length-1);scrub.value=String(selectedIdx);scrub.addEventListener('input',()=>{selectedIdx=Number(scrub.value);renderAll();});}\n"
             + "const pills=document.getElementById('metricPills');\n"
             + "if(pills){metrics.forEach((m,idx)=>{const b=document.createElement('button');b.type='button';b.className='pill'+(idx===0?' active':'');b.textContent=m.name;b.onclick=()=>{activeMetric=idx;[...pills.children].forEach((c,j)=>c.classList.toggle('active',j===idx));renderAll();};pills.appendChild(b);});}\n"
-            + "const tileBtn=document.getElementById('tileToggle'), osmAttr=document.getElementById('osmAttr');\n"
-            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;tileBtn.textContent=osmMode?'OSM Road Map: On (External Tiles)':'OSM Road Map: Off (Offline Vector)';if(osmAttr)osmAttr.style.display=osmMode?'inline':'none';renderMap();};}\n"
+            + "const tileBtn=document.getElementById('tileToggle'), osmAttr=document.getElementById('osmAttr'), osmNote=document.getElementById('osmNote');\n"
+            + "function updateOsmUi(){\n"
+            + "  if(tileBtn){\n"
+            + "    tileBtn.textContent=osmMode?(bgMap?'OSM Road Map: On (Embedded Offline)':'OSM Road Map: On (External Tiles)'):'OSM Road Map: Off (Offline Vector)';\n"
+            + "  }\n"
+            + "  if(osmAttr) osmAttr.style.display=osmMode?'inline':'none';\n"
+            + "  if(osmNote){\n"
+            + "    if(!osmMode){osmNote.textContent=bgMap?'Offline vector map selected (toggle On to show embedded OSM road map).':'Offline vector map by default (zero external requests). Enabling OSM Road Map fetches route-area OpenStreetMap tiles.';}\n"
+            + "    else if(bgMap){osmNote.textContent='Embedded OpenStreetMap road background (works 100% offline with zero browser tile requests).';}\n"
+            + "    else if(tileFailed>0){osmNote.textContent='Some external road tiles could not load (offline or blocked by network) — vector route remains visible.';}\n"
+            + "    else{osmNote.textContent='Showing live OpenStreetMap road tiles.';}\n"
+            + "  }\n"
+            + "}\n"
+            + "if(tileBtn){tileBtn.onclick=()=>{osmMode=!osmMode;updateOsmUi();renderMap();};}\n"
+            + "updateOsmUi();\n"
+            + "// Build fixed-slot HUD cards ONCE so box count and page height NEVER jump while scrubbing timelines\n"
+            + "const hudCards=[];\n"
+            + "if(hud){metrics.forEach(m=>{const d=document.createElement('div');d.className='hud-item';const hk=document.createElement('div');hk.className='hk';hk.textContent=m.name;const hv=document.createElement('div');hv.className='hv';hv.textContent='—';d.appendChild(hk);d.appendChild(hv);hud.appendChild(d);hudCards.push({el:d,hv,m});});}\n"
+            + "// Precompute sample-and-hold values for slow-tier sensors so every box stays populated smoothly\n"
+            + "const heldVals=new Array(pts.length);\n"
+            + "if(pts.length && metrics.length){\n"
+            + "  const lastV=new Array(metrics.length).fill(null), lastT=new Array(metrics.length).fill(0);\n"
+            + "  for(let i=0;i<pts.length;i++){\n"
+            + "    const p=pts[i], t=p.t||0, row=new Array(metrics.length);\n"
+            + "    for(let mi=0;mi<metrics.length;mi++){\n"
+            + "      const v=p.v[mi];\n"
+            + "      if(v!=null){lastV[mi]=v;lastT[mi]=t;row[mi]={v,fresh:true,ageS:0};}\n"
+            + "      else if(lastV[mi]!=null){row[mi]={v:lastV[mi],fresh:false,ageS:Math.max(0,Math.round(t-lastT[mi]))};}\n"
+            + "      else{row[mi]={v:null,fresh:false,ageS:-1};}\n"
+            + "    }\n"
+            + "    heldVals[i]=row;\n"
+            + "  }\n"
+            + "}\n"
             + "const mapCanvas=document.getElementById('routeMap');\n"
             + "let mapProject=null;\n"
+            + "function loadTile(key,z,wx,ty){\n"
+            + "  let entry=tileCache.get(key);\n"
+            + "  if(entry) return entry;\n"
+            + "  entry={img:new Image(),idx:0,ok:false,failed:false};\n"
+            + "  const tryLoad=()=>{\n"
+            + "    if(entry.idx>=tileTemplates.length){entry.failed=true;tileFailed++;updateOsmUi();return;}\n"
+            + "    const url=tileTemplates[entry.idx].replace('{z}',String(z)).replace('{x}',String(wx)).replace('{y}',String(ty));\n"
+            + "    const im=new Image();\n"
+            + "    im.referrerPolicy='no-referrer-when-downgrade';\n"
+            + "    im.onload=()=>{if(im.naturalWidth>0){entry.img=im;entry.ok=true;if(osmMode)renderMap();}else{entry.idx++;tryLoad();}};\n"
+            + "    im.onerror=()=>{entry.idx++;tryLoad();};\n"
+            + "    im.src=url;\n"
+            + "  };\n"
+            + "  tileCache.set(key,entry);\n"
+            + "  tryLoad();\n"
+            + "  return entry;\n"
+            + "}\n"
             + "function renderMap(){\n"
             + "  if(!mapCanvas || !TRIP.hasGps) return;\n"
             + "  const gpsPts=pts.map((p,i)=>({p,i})).filter(o=>typeof o.p.lat==='number');\n"
@@ -998,14 +1111,22 @@ final class TripReport {
             + "  for(let gx=W/4;gx<W;gx+=W/4){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke();}\n"
             + "  for(let gy=H/4;gy<H;gy+=H/4){ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke();}\n"
             + "  if(osmMode){\n"
-            + "    const x0=Math.floor(cx-W/512-1), x1=Math.ceil(cx+W/512+1), y0=Math.floor(cy-H/512-1), y1=Math.ceil(cy+H/512+1), maxT=Math.pow(2,zoom);\n"
-            + "    for(let tx=x0;tx<=x1;tx++){for(let ty=y0;ty<=y1;ty++){\n"
-            + "      if(ty<0||ty>=maxT) continue; const wx=((tx%maxT)+maxT)%maxT, key=`${zoom}/${wx}/${ty}`;\n"
-            + "      const dx=W/2+(tx-cx)*256, dy=H/2+(ty-cy)*256;\n"
-            + "      let img=tileCache.get(key);\n"
-            + "      if(!img){img=new Image();img.crossOrigin='anonymous';img.onload=()=>{if(osmMode)renderMap();};img.src=`https://tile.openstreetmap.org/${key}.png`;tileCache.set(key,img);}\n"
-            + "      if(img.complete && img.naturalWidth>0){ctx.globalAlpha=0.72;ctx.drawImage(img,dx,dy,256,256);ctx.globalAlpha=1;}\n"
-            + "    }}\n"
+            + "    if(bgMap && bgImg){\n"
+            + "      if(bgImg.complete && bgImg.naturalWidth>0){\n"
+            + "        const scaleF=Math.pow(2,zoom-bgMap.z);\n"
+            + "        const bx=W/2+((bgMap.ox/256)*scaleF-cx)*256, by=H/2+((bgMap.oy/256)*scaleF-cy)*256;\n"
+            + "        const bw=(bgMap.w/(bgMap.zs||1))*scaleF, bh=(bgMap.h/(bgMap.zs||1))*scaleF;\n"
+            + "        ctx.drawImage(bgImg,bx,by,bw,bh);\n"
+            + "      }\n"
+            + "    } else {\n"
+            + "      const x0=Math.floor(cx-W/512-1), x1=Math.ceil(cx+W/512+1), y0=Math.floor(cy-H/512-1), y1=Math.ceil(cy+H/512+1), maxT=Math.pow(2,zoom);\n"
+            + "      for(let tx=x0;tx<=x1;tx++){for(let ty=y0;ty<=y1;ty++){\n"
+            + "        if(ty<0||ty>=maxT) continue; const wx=((tx%maxT)+maxT)%maxT, key=`${zoom}/${wx}/${ty}`;\n"
+            + "        const dx=W/2+(tx-cx)*256, dy=H/2+(ty-cy)*256;\n"
+            + "        const entry=loadTile(key,zoom,wx,ty);\n"
+            + "        if(entry.ok && entry.img.complete && entry.img.naturalWidth>0){ctx.globalAlpha=0.78;ctx.drawImage(entry.img,dx,dy,256,256);ctx.globalAlpha=1;}\n"
+            + "      }}\n"
+            + "    }\n"
             + "  }\n"
             + "  const m=metrics[activeMetric]||{name:'Speed',unit:'km/h',min:0,max:100};\n"
             + "  const span=Math.max(1e-6,(m.max-m.min));\n"
@@ -1066,8 +1187,12 @@ final class TripReport {
             + "  const cur=pts[selectedIdx]; if(!cur) return;\n"
             + "  if(scrubTime) scrubTime.textContent=fmtDur(cur.t);\n"
             + "  if(scrubMeta) scrubMeta.textContent=(typeof cur.lat==='number'?`${cur.lat.toFixed(5)}, ${cur.lon.toFixed(5)}`:'OBD sample') + ` · #${selectedIdx+1}/${pts.length}`;\n"
-            + "  if(!hud) return; hud.textContent='';\n"
-            + "  metrics.forEach((m,mi)=>{const v=cur.v[mi]; if(v==null) return; const d=document.createElement('div'); d.className='hud-item'; const hk=document.createElement('div'); hk.className='hk'; hk.textContent=m.name; const hv=document.createElement('div'); hv.className='hv'; hv.textContent=`${v.toFixed(Math.abs(v)>=100?0:1)} ${m.unit}`; d.appendChild(hk); d.appendChild(hv); hud.appendChild(d);});\n"
+            + "  const row=heldVals[selectedIdx]; if(!row) return;\n"
+            + "  for(let mi=0;mi<hudCards.length;mi++){\n"
+            + "    const c=hudCards[mi], cell=row[mi];\n"
+            + "    if(!cell || cell.v==null){c.hv.textContent='—';c.el.classList.add('held');c.el.title='Not sampled yet at this timestamp';}\n"
+            + "    else{c.hv.textContent=`${cell.v.toFixed(Math.abs(cell.v)>=100?0:1)} ${c.m.unit}`;c.el.classList.toggle('held',!cell.fresh);c.el.title=cell.fresh?'Measured at this sample':`Held from ${cell.ageS}s earlier (slow-tier sensor)`;}\n"
+            + "  }\n"
             + "}\n"
             + "function renderAll(){renderMap();renderCharts();renderHud();}\n"
             + "window.addEventListener('resize',renderAll);\n"

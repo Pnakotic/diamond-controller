@@ -6609,6 +6609,67 @@ public final class VehicleTest {
             RetainedDiagnostics.clearPendingTripBundleZip(tmpDir);
             assert !bundleCache.exists() && vaultCache.isFile()
                     : "Clearing trip bundle cache must not remove vault backup cache";
+
+            // 35d. Interactive HTML5 embedded offline OSM map (single HTML + ZIP bundle) & API-23 Base64 mod-3 round-trip
+            MapProjection.Viewport vpHtml = MapProjection.Viewport.fit(
+                    59.329, 59.340, 18.068, 18.074, 1022.0, 372.0, 32.0, 24);
+            byte[] jpegMod1 = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10,
+                    'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, (byte) 0xFF, (byte) 0xD9};
+            byte[] jpegMod0 = Arrays.copyOf(jpegMod1, 21);
+            byte[] jpegMod2 = Arrays.copyOf(jpegMod1, 23);
+            jpegMod2[22] = (byte) 0xAB;
+            for (byte[] sampleJpeg : new byte[][]{jpegMod0, jpegMod1, jpegMod2}) {
+                PdfReportWriter.MapBackgroundImage bgHtml = new PdfReportWriter.MapBackgroundImage(sampleJpeg, 1022, 372, vpHtml);
+                String mappedHtml = TripReport.formatHtml(gpsTrip, bgHtml);
+                String expectedB64 = java.util.Base64.getEncoder().encodeToString(sampleJpeg);
+                String needle = "\"bgMap\":{\"img\":\"data:image/jpeg;base64," + expectedB64 + "\",\"w\":1022,\"h\":372,\"z\":" + vpHtml.zoom;
+                assert mappedHtml.contains(needle)
+                        : "HTML missing exact embedded bgMap payload for len=" + sampleJpeg.length;
+                assert mappedHtml.contains(",\"ox\":") && mappedHtml.contains(",\"oy\":") && mappedHtml.contains(",\"zs\":")
+                        : "HTML bgMap missing viewport coordinates";
+            }
+            PdfReportWriter.MapBackgroundImage bgBundle = new PdfReportWriter.MapBackgroundImage(jpegMod1, 1022, 372, vpHtml);
+            File mappedBundleZip = new File(tmpDir, "mapped_bundle.zip");
+            TripReport.BundleResult mappedRes = TripReport.writeBundleZip(gpsTrip, bgBundle, mappedBundleZip);
+            assert mappedRes.fileCount == 5 : "Expected 5 entries in mapped bundle, got " + mappedRes.fileCount;
+            Map<String, byte[]> mappedEntries = new LinkedHashMap<>();
+            try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new FileInputStream(mappedBundleZip))) {
+                java.util.zip.ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = zis.read(buf)) != -1) baos.write(buf, 0, n);
+                    mappedEntries.put(ze.getName(), baos.toByteArray());
+                    zis.closeEntry();
+                }
+            }
+            String bundledMappedHtml = new String(mappedEntries.get(gpsTrip.suggestedFileName(".html")), StandardCharsets.UTF_8);
+            String bundledMappedPdf = assertValidPdf(mappedEntries.get(gpsTrip.suggestedFileName(".pdf")), 2);
+            assert bundledMappedHtml.contains("\"bgMap\":{\"img\":\"data:image/jpeg;base64,"
+                    + java.util.Base64.getEncoder().encodeToString(jpegMod1) + "\"")
+                    : "Bundled HTML should embed offline bgMap";
+            assert bundledMappedPdf.contains("/Subtype /Image") && bundledMappedPdf.contains("/Filter /DCTDecode")
+                    : "Bundled PDF should embed offline bgMap";
+
+            // 35e. Interactive HTML5 OSM policy compatibility & fixed-slot HUD layout invariants
+            String standaloneHtml = TripReport.formatHtml(gpsTrip);
+            assert !standaloneHtml.contains("\"bgMap\":") : "Standalone HTML without bgMap must omit bgMap JSON";
+            assert standaloneHtml.contains("<meta name=\"referrer\" content=\"no-referrer-when-downgrade\">")
+                    : "HTML missing referrer policy meta tag";
+            assert !standaloneHtml.contains("crossOrigin='anonymous'") && !standaloneHtml.contains("crossOrigin=\"anonymous\"")
+                    : "HTML tile loader must not set crossOrigin='anonymous' (triggers Origin: null 403 on file://)";
+            assert standaloneHtml.contains("tile.openstreetmap.de")
+                    && standaloneHtml.contains("tile.openstreetmap.fr/osmfr")
+                    && standaloneHtml.contains("OSM Road Map: On (Embedded Offline)")
+                    : "HTML missing file:// OSM tile provider fallback or embedded offline mode";
+            assert standaloneHtml.contains("hudCards")
+                    && standaloneHtml.contains("heldVals")
+                    && standaloneHtml.contains(".hud-item.held")
+                    && standaloneHtml.contains("min-height:48px")
+                    && standaloneHtml.contains("min-width:72px")
+                    && standaloneHtml.contains("min-width:190px")
+                    : "HTML missing fixed-slot HUD layout and sample-and-hold stabilization";
         } finally {
             deleteRec(tmpDir);
         }

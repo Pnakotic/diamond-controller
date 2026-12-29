@@ -3833,7 +3833,9 @@ public final class MainActivity extends Activity {
             options.add("All 4 Files Archive (.zip) — HTML, PDF, MD & CSV in one download");
         }
         actions.add(() -> exportTripBundleZip(trip));
-        options.add("Interactive HTML5 Trip Report (.html) — map, heatmaps, charts & scrubber");
+        options.add(tripRoadMapEnabled && trip.hasGpsTrack()
+                ? "Interactive HTML5 Trip Report (.html) — offline OSM map, heatmaps & charts"
+                : "Interactive HTML5 Trip Report (.html) — map, heatmaps, charts & scrubber");
         actions.add(() -> exportTripHtml(trip));
         if (tripRoadMapEnabled && trip.hasGpsTrack()) {
             options.add("PDF Trip Report with Road Map (.pdf) — OSM streets, charts & sensor table");
@@ -3906,14 +3908,37 @@ public final class MainActivity extends Activity {
     }
 
     private void exportTripHtml(TripRecorder.TripSummary trip) {
-        if (trip == null) return;
+        if (trip == null || !canPresentDialog() || isSessionActive()) return;
+        final String fileName = trip.suggestedFileName(".html");
+        if (tripRoadMapEnabled && trip.hasGpsTrack()) {
+            final int opToken = ++libraryScanToken;
+            setStatusText("Preparing Interactive HTML5 Trip Report with offline OpenStreetMap…");
+            final Context appCtx = getApplicationContext();
+            new Thread(() -> {
+                PdfReportWriter.MapBackgroundImage bgMap = OsmTileCache.buildPdfMapImage(appCtx, trip, true);
+                byte[] bytes = TripReport.htmlBytes(trip, bgMap);
+                ui.post(() -> {
+                    if (opToken != libraryScanToken || !canPresentDialog() || isSessionActive()) return;
+                    pendingBytes = bytes;
+                    RetainedDiagnostics.writePendingHtml(getCacheDir(), bytes, REQ_SAVE_HTML);
+                    pendingExportOriginal = false;
+                    pendingExportReq = REQ_SAVE_HTML;
+                    pendingExportFileName = fileName;
+                    setStatusText(bgMap != null && bgMap.isValid()
+                            ? "Ready (with embedded offline OSM map) — choose where to save " + fileName + "…"
+                            : "Ready — choose where to save " + fileName + "…");
+                    createDocument(REQ_SAVE_HTML, "text/html", fileName);
+                });
+            }, "trip-html-map").start();
+            return;
+        }
         byte[] bytes = TripReport.htmlBytes(trip);
         pendingBytes = bytes;
         RetainedDiagnostics.writePendingHtml(getCacheDir(), bytes, REQ_SAVE_HTML);
         pendingExportOriginal = false;
         pendingExportReq = REQ_SAVE_HTML;
-        pendingExportFileName = trip.suggestedFileName(".html");
-        createDocument(REQ_SAVE_HTML, "text/html", pendingExportFileName);
+        pendingExportFileName = fileName;
+        createDocument(REQ_SAVE_HTML, "text/html", fileName);
     }
 
     private void exportTripPdf(TripRecorder.TripSummary trip, boolean includeRoadMap) {
