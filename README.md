@@ -3,7 +3,7 @@
 [![CI](https://github.com/Pnakotic/diamond-controller/actions/workflows/ci.yml/badge.svg)](https://github.com/Pnakotic/diamond-controller/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Pnakotic/diamond-controller?color=006857)](https://github.com/Pnakotic/diamond-controller/releases/latest)
 
-**Diamond Controller** is a lightweight, zero-dependency Android diagnostic and **ETACS Variant & Custom coding editor** for Mitsubishi ASX / RVR / Outlander Sport vehicles using the `8637A640`–`8637A647` ETACS family. It communicates directly over a standard **Bluetooth Classic (SPP) ELM327** adapter — no Windows laptop, proprietary dongle, or third-party cloud service required.
+**Diamond Controller** is a lightweight, zero-dependency Android diagnostic suite, **Continuous Live Trip Recorder (OBD-II + GPS)**, and **ETACS Variant & Custom coding editor** for Mitsubishi ASX / RVR / Outlander Sport vehicles using the `8637A640`–`8637A647` ETACS family. It communicates directly over a standard **Bluetooth Classic (SPP) ELM327** adapter — recording live multi-PID telemetry and GPS routes until ignition OFF, generating offline interactive HTML5/PDF/CSV/GPX trip reports and one-tap `.zip` bundles, tracking multi-trip fuel economy & DPF regeneration intervals, and editing ETACS coding with no Windows laptop, proprietary dongle, or third-party cloud service required.
 
 Verified end-to-end on a 2012 EUR LHD 4WD 1.8L DI-DC 6MT Mitsubishi ASX (`8637A644` / `8637A644-B`, diagnostic version `19`), including full 172-field Variant & 40-field Custom decoding, CRC-16 `.kon`/`.cuf` backup export, and live Custom coding writes (`Auto fold mirror` → `Not Auto`).
 
@@ -11,10 +11,25 @@ Verified end-to-end on a 2012 EUR LHD 4WD 1.8L DI-DC 6MT Mitsubishi ASX (`8637A6
 
 ## App Preview
 
-### Dashboard (Light & Dark Mode)
-Compact, collapsible sections (*Diagnostics*, *ETACS Coding*, *Backups & Offline Tools*) with native Light / Dark / Auto themes and automatic last-adapter memory.
+### Dashboard (Light & Dark Mode — `v1.5.1`)
+Compact, collapsible sections (*Diagnostics*, *ETACS Coding*, *Backups & Offline Tools*) with **Continuous Live Trip Recording (OBD + GPS)**, **4N13 Mode 21 Enhanced PIDs**, **ETACS & Body Live Data**, **Trip Vault**, **Multi-Trip Trends & DPF**, and native Light / Dark / Auto themes.
 
 ![Diamond Controller Dashboard — Light and Dark Themes](docs/images/app-dashboard.png)
+
+### Live Trip Recorder, Interactive Route Heatmap & One-Tap `.zip` Bundle
+Background foreground-service recording of all 32 supported OBD-II Mode `01` PIDs fused with phone GPS, real-time active DPF regeneration alerts (`≥ 550 °C`), smart 10-second ignition-OFF auto-stop (AS&G `0 RPM` safe), pinch-to-zoom & tap-to-inspect route heatmaps (offline vector or cached OSM tiles), searchable notes/tags, and **Download All 5 Report Files (`.zip`)** in one tap.
+
+![Live Trip Recording and Completed Trip Report with Interactive GPS Route Heatmap](docs/images/app-trip-recorder.png)
+
+### Interactive Offline HTML5 Trip Report (`.html`)
+Self-contained offline HTML5 report with metric heatmap switching, optional embedded OpenStreetMap background, synchronized timeline scrubber with fixed-slot sample-and-hold HUD cards, and multi-channel telemetry graphs — zero external dependencies required.
+
+![Interactive Offline HTML5 Trip Report](docs/images/trip-html-report.png)
+
+### 4N13 Enhanced Mode `21` Live Watch & Multi-Trip DPF Trends
+Strictly read-only Mitsubishi 4N13 Engine Mode `21` (`7E0 → 7E8`) probing & live byte/bit diff watch (`Δ B[i]: xx→yy`) alongside cross-trip fuel economy trends, DPF regeneration interval analytics, and portable Trip Vault `.zip` backups.
+
+![4N13 Mode 21 Live Byte/Bit Watch and Multi-Trip DPF Analytics](docs/images/app-mode21-trends.png)
 
 ### Complete Vehicle Inspection Report & ELM327 Adapter Bench
 One-tap 4-step stationary inspection with native **PDF (`.pdf`)**, offline **HTML5 (`.html`)**, **Markdown (`.md`)**, and plain-text export, Multi-ECU DTC hints, and a zero-bus-traffic ELM327 local capability & latency profiler.
